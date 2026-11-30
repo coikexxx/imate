@@ -239,6 +239,24 @@ pub fn active_instruction(conn: &Connection, project_id: &str) -> AppResult<Opti
     }
 }
 
+/// 轨迹面板优先展示当前未结束指令；若当前空闲，则回退到最近一条含任务的已完成指令，
+/// 避免组长签收完成后轨迹与核验结果立即消失。
+pub fn latest_display_instruction(conn: &Connection, project_id: &str) -> AppResult<Option<Instruction>> {
+    if let Some(active) = active_instruction(conn, project_id)? {
+        return Ok(Some(active));
+    }
+    Ok(conn.query_row(
+        &format!(
+            "SELECT {INSTRUCTION_COLUMNS} FROM instructions \
+             WHERE project_id = ?1 AND status = 'completed' \
+               AND EXISTS (SELECT 1 FROM tasks t WHERE t.instruction_id = instructions.id) \
+             ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ),
+        [project_id],
+        instruction_from_row,
+    ).optional()?)
+}
+
 pub fn list_tasks(conn: &Connection, instruction_id: &str) -> AppResult<Vec<TaskRecord>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {TASK_COLUMNS} FROM tasks WHERE instruction_id = ?1 ORDER BY order_index, created_at"
@@ -795,5 +813,33 @@ mod tests {
         let loaded = get_task(&conn, &inserted.tasks[0].id).unwrap();
         assert_eq!(loaded.deliverables.as_ref(), Some(&deliverables));
         assert_eq!(loaded.verification.as_ref(), Some(&verification));
+    }
+
+    #[test]
+    fn latest_display_instruction_keeps_completed_tasks_visible_when_idle() {
+        let (conn, project_id, leader_id, member_id) = setup();
+        assert!(latest_display_instruction(&conn, &project_id).unwrap().is_none());
+
+        let m1 = messages::insert(&conn, &project_id, "user", None, "instruction", "第一条团队任务").unwrap();
+        let team_inst = insert_instruction(&conn, &project_id, m1.id, "team", None, "triage").unwrap();
+        insert_batch(&conn, &team_inst.id, Some(&leader_id), "分工", &[NewTask {
+            assignee_agent_id: member_id.clone(),
+            title: "任务一".into(),
+            detail: "完成任务一".into(),
+            replaces_task_id: None,
+            deliverables: None,
+        }]).unwrap();
+        // 运行中返回活跃指令
+        assert_eq!(latest_display_instruction(&conn, &project_id).unwrap().unwrap().id, team_inst.id);
+
+        // 签收完成后仍保留最近一条含任务的已完成指令，供轨迹面板查看核验明细
+        conn.execute("UPDATE instructions SET status = 'completed' WHERE id = ?1", [&team_inst.id]).unwrap();
+        assert_eq!(latest_display_instruction(&conn, &project_id).unwrap().unwrap().id, team_inst.id);
+
+        // 后续发一条无任务的 direct 点名完成，不会抹掉上一条团队任务轨迹
+        let m2 = messages::insert(&conn, &project_id, "user", None, "chat", "@小二 你好").unwrap();
+        let direct_inst = insert_instruction(&conn, &project_id, m2.id, "direct", Some(&member_id), "direct").unwrap();
+        conn.execute("UPDATE instructions SET status = 'completed' WHERE id = ?1", [&direct_inst.id]).unwrap();
+        assert_eq!(latest_display_instruction(&conn, &project_id).unwrap().unwrap().id, team_inst.id);
     }
 }

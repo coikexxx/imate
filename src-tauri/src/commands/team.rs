@@ -427,7 +427,7 @@ pub(super) fn apply_team_outcome_with_verification(
 #[tauri::command]
 pub fn list_instructions(state: State<'_, AppState>, project_id: String) -> AppResult<Vec<crate::store::instructions::Instruction>> {
     let conn = state.db_lock()?;
-    Ok(crate::store::instructions::active_instruction(&conn, &project_id)?.into_iter().collect())
+    Ok(crate::store::instructions::latest_display_instruction(&conn, &project_id)?.into_iter().collect())
 }
 
 #[tauri::command]
