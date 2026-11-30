@@ -1,5 +1,6 @@
 pub mod prompts;
 pub mod protocol;
+pub mod retry;
 mod intervention;
 mod outcome;
 mod remedy;

@@ -179,10 +179,11 @@ pub(super) fn emit_unstarted_team_terminal(app: &tauri::AppHandle, project_id: &
     emit_run_finished(app, project_id, spec, &status, error);
 }
 
-/// 跑一个回合。会话在启动阶段被拒绝时重建一次再跑。
+/// 跑一个回合。会话在启动阶段被拒绝时重建一次；命中无副作用的瞬时上游/网络故障时有界退避重试。
 pub(super) async fn run_with_rebuild(
-    app: &tauri::AppHandle, project_id: &str, mut spec: crate::orchestrator::TurnSpec, hold: &str, cancellation: watch::Receiver<bool>,
+    app: &tauri::AppHandle, project_id: &str, mut spec: crate::orchestrator::TurnSpec, hold: &str, mut cancellation: watch::Receiver<bool>,
 ) -> (crate::orchestrator::TurnSpec, StepResult) {
+    let mut transient_attempt: u8 = 0;
     loop {
         let step = run_orchestrated(app, project_id, &spec, hold, cancellation.clone()).await;
         let rebuilt = match &step {
@@ -190,14 +191,36 @@ pub(super) async fn run_with_rebuild(
                 .and_then(|conn| crate::orchestrator::rebuild_turn(&conn, &spec.run_id, outcome).ok().flatten()),
             StepResult::NotStarted(_) => None,
         };
-        match rebuilt {
+        if let Some(next) = rebuilt {
             // rebuild_turn 第二次一定返回 None，这个循环最多多跑一圈。
-            Some(next) => {
-                emit_run_finished(app, project_id, &spec, "failed", Some("旧会话不可用，已清空并重开一次".into()));
-                spec = next;
-            }
-            None => return (spec, step),
+            emit_run_finished(app, project_id, &spec, "failed", Some("旧会话不可用，已清空并重开一次".into()));
+            spec = next;
+            transient_attempt = 0;
+            continue;
         }
+        if let StepResult::Outcome(outcome) = &step {
+            if let crate::orchestrator::retry::FailureClass::Transient { reason, delay_secs } =
+                crate::orchestrator::retry::classify_failure(outcome, transient_attempt)
+            {
+                transient_attempt += 1;
+                let notice = format!("检测到{reason}，{delay_secs} 秒后自动第 {transient_attempt} 次重试…");
+                if let Ok(conn) = app.state::<AppState>().db_lock() {
+                    if let Ok(message) = messages::insert(&conn, project_id, "system", None, "system", &notice) {
+                        emit_events(app, vec![("message:new", json!({
+                            "projectId": project_id, "runId": spec.run_id, "message": message
+                        }))]);
+                    }
+                }
+                if crate::orchestrator::retry::wait_with_cancellation(Duration::from_secs(delay_secs), &mut cancellation).await {
+                    continue;
+                }
+                let mut cancelled = outcome.clone();
+                cancelled.status = "cancelled".into();
+                cancelled.error = Some("回合已停止，文件修改不会自动撤销".into());
+                return (spec, StepResult::Outcome(cancelled));
+            }
+        }
+        return (spec, step);
     }
 }
 
