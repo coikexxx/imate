@@ -58,10 +58,23 @@ export function AgentForm({
 
   const [configs, setConfigs] = useState<CliConfig[]>([]);
   useEffect(() => {
-    api.listCliConfigs().then(setConfigs).catch(() => setConfigs([]));
+    let disposed = false;
+    api.listCliConfigs()
+      .then((list) => { if (!disposed) setConfigs(list); })
+      .catch(() => { if (!disposed) setConfigs([]); });
+    return () => {
+      disposed = true;
+    };
   }, []);
   useEffect(() => {
-    if (configs.length === 0 || initial) return;
+    if (initial) return;
+    if (configs.length === 0) {
+      if (!cli) {
+        const fallback = clis.find((c) => c.installed && c.supported)?.id ?? "";
+        if (fallback) setCli(fallback);
+      }
+      return;
+    }
     const allowed = selectableClis(configs).map((c) => c.id);
     const next = allowed.includes(cli) ? cli : allowed[0] ?? "";
     if (next === cli) return;
@@ -69,7 +82,7 @@ export function AgentForm({
     setModel("");
     setEffort((current) => keepEffortForCli(next, current));
     setPermission("");
-  }, [configs, initial, cli]);
+  }, [configs, clis, initial, cli]);
 
   const allowedIds = new Set(selectableClis(configs, initial?.cli).map((c) => c.id));
   const visibleClis = configs.length === 0 ? clis : clis.filter((c) => allowedIds.has(c.id));

@@ -186,7 +186,15 @@ export interface RunFinished {
   status: "ok" | "failed" | "timeout" | "cancelled"; error: string | null;
   replacement?: { runId: string; messageId: number };
 }
-export interface RuntimeSnapshot { projectId: string; runId: string; agentId: string; status: AgentStatus; seq: number; partialText: string }
+export interface RuntimeSnapshot {
+  projectId: string;
+  runId: string;
+  agentId: string;
+  messageId?: number | null;
+  status: AgentStatus;
+  seq: number;
+  partialText: string;
+}
 export interface CleanupNotice { runId: string; projectId: string | null; folderPath: string }
 export interface ProjectRuntime { active: RuntimeSnapshot | null; cleanupRequired: CleanupNotice[] }
 export interface SendMessageResponse { runId: string; userMessage: Message; agentMessageId: number }

@@ -174,4 +174,59 @@ describe("运行输出归并", () => {
     expect(store.getState().activeRunId).toBe("r");
     expect(store.getState().agentStatuses.a).toBe("working");
   });
+  it("团队运行期重新 hydrate 时不会把活动回合误绑到成员的上一条已完成历史消息", () => {
+    const store = createProjectStore();
+    const state = store.getState();
+    state.beginHydrate("甲");
+    const history = [
+      { ...message(10, "组长上一轮的完整答复", "agent"), senderAgentId: "leader-1" },
+    ];
+    state.hydrate("甲", history, {
+      active: {
+        projectId: "甲",
+        runId: "team-run-2",
+        agentId: "leader-1",
+        messageId: null,
+        status: "thinking",
+        seq: 0,
+        partialText: "",
+      },
+      cleanupRequired: [],
+    });
+    expect(store.getState().streams["team-run-2"].messageId).toBeNull();
+    // 直接点名快照显式携带 messageId 时应精确绑定占位消息
+    state.beginHydrate("甲");
+    state.hydrate("甲", [{ ...message(11, "", "assistant"), senderAgentId: "member-1" }], {
+      active: {
+        projectId: "甲",
+        runId: "direct-run-1",
+        agentId: "member-1",
+        messageId: 11,
+        status: "talking",
+        seq: 1,
+        partialText: "流式内容",
+      },
+      cleanupRequired: [],
+    });
+    expect(store.getState().streams["direct-run-1"].messageId).toBe(11);
+  });
+  it("并行回合先失败后成功时不吞掉失败提醒，且无 runId 的项目级终态不污染流与成员状态", () => {
+    const store = createProjectStore();
+    const state = store.getState();
+    state.beginHydrate("甲");
+    state.hydrate("甲", [], { active: null, cleanupRequired: [] });
+    state.setSending(true);
+    state.applyEvent("agent:status", { projectId: "甲", agentId: "a", runId: "r1", status: "working" });
+    state.applyEvent("agent:status", { projectId: "甲", agentId: "b", runId: "r2", status: "working" });
+    state.applyEvent("run:finished", { projectId: "甲", runId: "r1", agentId: "a", seq: 1, status: "failed", error: "成员 A 超时" });
+    expect(store.getState().sending).toBe(true);
+    state.applyEvent("run:finished", { projectId: "甲", runId: "r2", agentId: "b", seq: 1, status: "ok", error: null });
+    expect(store.getState().lastRun).toEqual({ runId: "r1", agentId: "a", status: "failed", error: "成员 A 超时" });
+    expect(store.getState().sending).toBe(false);
+    // 项目级调度结束信号（runId === ""）不写入 streams[""] 或 agentStatuses[""]
+    state.applyEvent("run:finished", { projectId: "甲", runId: "", agentId: "", seq: 1, status: "failed", error: "调度出错" });
+    expect(store.getState().streams[""]).toBeUndefined();
+    expect(store.getState().agentStatuses[""]).toBeUndefined();
+    expect(store.getState().lastRun).toEqual({ runId: "", agentId: "", status: "failed", error: "调度出错" });
+  });
 });

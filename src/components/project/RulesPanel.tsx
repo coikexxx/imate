@@ -41,6 +41,7 @@ export function RulesPanel({
       setRules(list);
       setSelected(target?.filename ?? null);
       setDraft(target?.content ?? "");
+      setStale(false);
     },
     [projectId],
   );
@@ -56,11 +57,28 @@ export function RulesPanel({
 
   useEffect(() => {
     if (refreshTick === 0 || ownChange.current) return;
+    let disposed = false;
     if (dirty) {
-      setStale(true);
-      return;
+      // 自身保存触发的异步 rules:changed 与磁盘内容一致，先核对磁盘是否真的发生变化再决定是否提示外部变更。
+      api.listRules(projectId)
+        .then((list) => {
+          if (disposed) return;
+          const disk = list.find((rule) => rule.filename === selected);
+          if (!disk || disk.content !== saved?.content) setStale(true);
+        })
+        .catch(() => {
+          if (!disposed) setStale(true);
+        });
+      return () => {
+        disposed = true;
+      };
     }
-    reload(selected).catch((e) => setError(String(e)));
+    reload(selected).catch((e) => {
+      if (!disposed) setError(String(e));
+    });
+    return () => {
+      disposed = true;
+    };
   }, [refreshTick]);
 
   const assistantReady = assistantAvailable(clis, closedCliIds);
@@ -93,6 +111,7 @@ export function RulesPanel({
   function choose(rule: RuleDoc) {
     setSelected(rule.filename);
     setDraft(rule.content);
+    setStale(false);
     setAssistantDraftPending(false);
   }
 
@@ -102,6 +121,7 @@ export function RulesPanel({
     run(async () => {
       await api.saveRule(projectId, filename, draft);
       await reload(filename);
+      setAssistantDraftPending(false);
     });
   }
 
@@ -225,10 +245,7 @@ export function RulesPanel({
                 className={compactButton}
                 variant="primary"
                 disabled={!dirty}
-                onClick={() => {
-                  save();
-                  setAssistantDraftPending(false);
-                }}
+                onClick={save}
               >
                 {assistantDraftPending ? "确认并保存草稿" : "保存"}
               </Button>

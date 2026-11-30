@@ -143,7 +143,8 @@ pub async fn run_turn_managed(
         Ok(command) => command, Err(e) => return RunOutcome::failed(e),
     };
     let mut command = Command::new(program);
-    command.args(args).current_dir(&request.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let stdin_stdio = if spec.stdin.is_some() { Stdio::piped() } else { Stdio::null() };
+    command.args(args).current_dir(&request.cwd).stdin(stdin_stdio).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(path) = spec.path_env { command.env("PATH", path); }
     for (key, value) in adapter.environment() {
         if let Some(value) = value { command.env(key, value); } else { command.env_remove(key); }
@@ -163,10 +164,13 @@ pub async fn run_turn_managed(
     let (tx, mut rx) = mpsc::channel(64);
     let stdout = tokio::spawn(read_stream(child.stdout.take().unwrap(), true, tx.clone()));
     let stderr = tokio::spawn(read_stream(child.stderr.take().unwrap(), false, tx.clone()));
-    let mut input = child.stdin.take().unwrap();
-    let stdin = tokio::spawn(async move {
-        let result = async { if let Some(prompt) = spec.stdin { input.write_all(prompt.as_bytes()).await?; } input.shutdown().await }.await;
-        drop(input); let _ = tx.send(StreamEvent::StdinDone(result)).await;
+    let stdin = spec.stdin.map(|prompt| {
+        let mut input = child.stdin.take().unwrap();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let result = async { input.write_all(prompt.as_bytes()).await?; input.shutdown().await }.await;
+            drop(input); let _ = tx.send(StreamEvent::StdinDone(result)).await;
+        })
     });
     let start = Instant::now(); let mut last_output = start;
     let mut tool_start: Option<Instant> = None;
@@ -312,7 +316,8 @@ pub async fn run_turn_managed(
         else { platform::terminate_tree(&mut child, pid, &_tree).await };
     if let Some(metadata) = platform::cleanup_diagnostic(&_tree) { append_diagnostic(diagnostic_path.as_ref(), &metadata); }
     // 等待取消完成，确保不留下读写任务或持有管道的 future。
-    for task in [stdout, stderr, stdin] { task.abort(); let _ = task.await; }
+    for task in [stdout, stderr] { task.abort(); let _ = task.await; }
+    if let Some(task) = stdin { task.abort(); let _ = task.await; }
     out.status = status.into();
     if !out.cleanup_complete {
         out.status = "failed".into();

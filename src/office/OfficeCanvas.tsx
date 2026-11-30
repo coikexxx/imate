@@ -106,6 +106,8 @@ function OfficeView({
         return;
       }
       if (last && now - last < 1000 / 30) return;
+      const nextRatio = Math.min(2, window.devicePixelRatio || 1);
+      if (nextRatio !== pixelRatio) resize();
       const delta = last ? Math.min(0.1, (now - last) / 1000) : 0;
       last = now;
       simulation.elapsed += delta;

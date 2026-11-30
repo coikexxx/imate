@@ -74,12 +74,31 @@ export default function Project() {
     reload().catch((e) => setError(String(e)));
   }, [reload]);
 
+  const syncProjectStatus = useCallback((status: ProjectStatus) => {
+    setDetail((current) =>
+      current && current.project.id === id && current.project.status !== status
+        ? { ...current, project: { ...current.project, status } }
+        : current,
+    );
+  }, [id]);
+
   useEffect(() => {
-    reload().catch((e) => setError(String(e)));
-    api.listClis().then(setClis);
-    api.listCliConfigs().then((configs) => setClosedClis(closedCliIds(configs))).catch(() => setClosedClis(new Set()));
-    api.listPersonaTemplates().then(setTemplates);
-  }, [reload]);
+    let disposed = false;
+    setDetail(null);
+    setError(null);
+    setEditing(null);
+    api.getProject(id)
+      .then((next) => { if (!disposed) setDetail(next); })
+      .catch((e) => { if (!disposed) setError(String(e)); });
+    api.listClis().then((list) => { if (!disposed) setClis(list); });
+    api.listCliConfigs()
+      .then((configs) => { if (!disposed) setClosedClis(closedCliIds(configs)); })
+      .catch(() => { if (!disposed) setClosedClis(new Set()); });
+    api.listPersonaTemplates().then((list) => { if (!disposed) setTemplates(list); });
+    return () => {
+      disposed = true;
+    };
+  }, [id]);
 
   useEffect(() => {
     let disposed = false;
@@ -134,7 +153,11 @@ export default function Project() {
   }
 
   const { project, agents } = detail;
-  const effectiveStatus: ProjectStatus = activeRunId ? "executing" : project.status;
+  const effectiveStatus: ProjectStatus = activeRunId
+    ? project.status === "discussing"
+      ? "discussing"
+      : "executing"
+    : project.status;
 
   async function saveAgent(input: AgentInput) {
     if (editing?.kind === "edit") await api.updateAgent(editing.agent.id, input);
@@ -249,12 +272,14 @@ export default function Project() {
               className={tab === "chat" ? "studio-work-panel" : "hidden"}
             >
               <ChatPanel
+                key={id}
                 projectId={id}
                 agents={agents}
                 folderExists={detail.folderExists}
                 mention={mention}
                 onMentionUsed={consumeMention}
                 onFinished={refreshAfterRun}
+                onStatusChange={syncProjectStatus}
               />
             </div>
 

@@ -44,6 +44,7 @@ export function FileTree({ projectId, changed, tick }: Props) {
   }
 
   function openFile(path: string) {
+    setError(null);
     api.openFile(projectId, path).catch((failure) => setError(String(failure)));
   }
 

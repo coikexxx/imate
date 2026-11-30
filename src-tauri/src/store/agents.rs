@@ -152,14 +152,16 @@ pub fn create(conn: &Connection, project_id: &str, input: &NewAgent) -> AppResul
     )?;
 
     let id = new_id();
+    let name_key = name.to_lowercase();
     conn.execute(
-        "INSERT INTO agents (id, project_id, name, role, persona, cli, model, is_leader, \
+        "INSERT INTO agents (id, project_id, name, name_key, role, persona, cli, model, is_leader, \
                             last_seen_message_id, seat_index, created_at, reasoning_effort, execution_permission) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             id,
             project_id,
             name,
+            name_key,
             role,
             input.persona,
             input.cli,
@@ -201,8 +203,9 @@ pub fn update(conn: &Connection, id: &str, input: &NewAgent) -> AppResult<Agent>
     }
 
     let persona_dirty = old.persona_dirty || old.persona != input.persona;
+    let name_key = name.to_lowercase();
     conn.execute(
-        "UPDATE agents SET name = ?1, role = ?2, persona = ?3, persona_dirty = ?4, \
+        "UPDATE agents SET name = ?1, name_key = ?12, role = ?2, persona = ?3, persona_dirty = ?4, \
                            session_id = CASE WHEN ?9 THEN NULL ELSE session_id END, \
                            cli = ?5, model = ?6, is_leader = ?7, reasoning_effort = ?8, execution_permission = ?10 \
          WHERE id = ?11",
@@ -217,7 +220,8 @@ pub fn update(conn: &Connection, id: &str, input: &NewAgent) -> AppResult<Agent>
             effort,
             reset_session,
             permission,
-            id
+            id,
+            name_key
         ],
     )?;
     projects::touch(conn, &old.project_id)?;
@@ -586,5 +590,16 @@ mod tests {
             Err(AppError::Invalid(_))
         ));
         assert!(matches!(delete(&conn, "nope"), Err(AppError::NotFound(_))));
+    }
+
+    #[test]
+    fn create_and_update_maintain_lowercase_name_key() {
+        let (conn, pid) = setup();
+        let leader = create(&conn, &pid, &input("Alice", true)).unwrap();
+        let key: Option<String> = conn.query_row("SELECT name_key FROM agents WHERE id = ?1", [&leader.id], |r| r.get(0)).unwrap();
+        assert_eq!(key.as_deref(), Some("alice"));
+        update(&conn, &leader.id, &input("BobSmith", true)).unwrap();
+        let updated_key: Option<String> = conn.query_row("SELECT name_key FROM agents WHERE id = ?1", [&leader.id], |r| r.get(0)).unwrap();
+        assert_eq!(updated_key.as_deref(), Some("bobsmith"));
     }
 }

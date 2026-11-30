@@ -147,8 +147,13 @@ export function CliDetail({ config, onBack, onSaved, onRefresh }: Props) {
         }),
       );
       onSaved(next);
+      setEnabled(next.enabled);
+      setCustomPath(next.customPath ?? "");
       setDefaultModel(next.defaultModel);
       setSaved(true);
+      if ((!config.installed && next.installed) || next.customPath !== config.customPath) {
+        void loadCandidates();
+      }
     } catch (failure) {
       setError(String(failure));
     } finally {

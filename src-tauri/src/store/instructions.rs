@@ -211,8 +211,24 @@ pub fn list_inputs(conn: &Connection, instruction_id: &str) -> AppResult<Vec<Ins
 }
 
 /// 新建指令。已有进行中的指令时拒绝；已有等待用户的指令时，在同一事务里将其改为放弃。
+#[cfg(test)]
 pub fn insert_instruction(
     conn: &Connection,
+    project_id: &str,
+    source_message_id: i64,
+    kind: &str,
+    target_agent_id: Option<&str>,
+    phase: &str,
+) -> AppResult<Instruction> {
+    let tx = conn.unchecked_transaction()?;
+    let inserted = insert_instruction_in(&tx, project_id, source_message_id, kind, target_agent_id, phase)?;
+    tx.commit()?;
+    Ok(inserted)
+}
+
+/// 在调用方已开启的事务内创建新指令。
+pub fn insert_instruction_in(
+    tx: &Connection,
     project_id: &str,
     source_message_id: i64,
     kind: &str,
@@ -225,13 +241,13 @@ pub fn insert_instruction(
     if !matches!(phase, "triage" | "discuss" | "decide" | "execute" | "review" | "intervention" | "direct") {
         return Err(invalid("指令阶段无效"));
     }
-    projects::get(conn, project_id)?;
-    let message = messages::get(conn, source_message_id)?;
+    projects::get(tx, project_id)?;
+    let message = messages::get(tx, source_message_id)?;
     if message.project_id != project_id {
         return Err(invalid("消息不属于该项目"));
     }
     if let Some(agent_id) = target_agent_id {
-        let agent = agents::get(conn, agent_id)?;
+        let agent = agents::get(tx, agent_id)?;
         if agent.project_id != project_id {
             return Err(invalid("目标成员不属于该项目"));
         }
@@ -239,8 +255,7 @@ pub fn insert_instruction(
         return Err(invalid("直接指令必须指定成员"));
     }
 
-    let tx = conn.unchecked_transaction()?;
-    if let Some(existing) = active_instruction(&tx, project_id)? {
+    if let Some(existing) = active_instruction(tx, project_id)? {
         if existing.status == "running" {
             return Err(invalid("该项目已有进行中的指令"));
         }
@@ -263,8 +278,7 @@ pub fn insert_instruction(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', 0, 0, ?7, ?7)",
         params![id, project_id, source_message_id, kind, target_agent_id, phase, now],
     )?;
-    tx.commit()?;
-    get(conn, &id)
+    get(tx, &id)
 }
 
 /// 运行中的补充或点名入队，不打断当前回合。
@@ -320,6 +334,20 @@ pub fn insert_batch(
     decision: &str,
     tasks: &[NewTask],
 ) -> AppResult<InsertedBatch> {
+    let tx = conn.unchecked_transaction()?;
+    let inserted = insert_batch_in(&tx, instruction_id, leader_agent_id, decision, tasks)?;
+    tx.commit()?;
+    Ok(inserted)
+}
+
+/// 在调用方已开启的事务内写入决议消息、全部任务和新批次。
+pub fn insert_batch_in(
+    tx: &Connection,
+    instruction_id: &str,
+    leader_agent_id: Option<&str>,
+    decision: &str,
+    tasks: &[NewTask],
+) -> AppResult<InsertedBatch> {
     if tasks.is_empty() || tasks.len() > 8 {
         return Err(invalid("任务数必须在 1 到 8 之间"));
     }
@@ -328,10 +356,9 @@ pub fn insert_batch(
         return Err(invalid("decision 不能为空"));
     }
 
-    let tx = conn.unchecked_transaction()?;
-    let instruction = get(&tx, instruction_id)?;
+    let instruction = get(tx, instruction_id)?;
     if let Some(leader_id) = leader_agent_id {
-        let leader = agents::get(&tx, leader_id)?;
+        let leader = agents::get(tx, leader_id)?;
         if leader.project_id != instruction.project_id {
             return Err(invalid("决议成员不属于该项目"));
         }
@@ -346,7 +373,7 @@ pub fn insert_batch(
         if detail.is_empty() {
             return Err(invalid("detail 不能为空"));
         }
-        let assignee = match agents::get(&tx, &task.assignee_agent_id) {
+        let assignee = match agents::get(tx, &task.assignee_agent_id) {
             Ok(agent) => agent,
             Err(AppError::NotFound(_)) => return Err(invalid(format!("成员「{}」无效", task.assignee_agent_id))),
             Err(error) => return Err(error),
@@ -358,7 +385,7 @@ pub fn insert_batch(
     }
 
     let decision_message = messages::insert(
-        &tx,
+        tx,
         &instruction.project_id,
         if leader_agent_id.is_some() { "agent" } else { "system" },
         leader_agent_id,
@@ -380,18 +407,17 @@ pub fn insert_batch(
     }
     for (id, (_, _, _, replaces)) in task_ids.iter().zip(prepared.iter()) {
         if let Some(replaced_id) = replaces {
-            supersede_in(&tx, replaced_id, id)?;
+            supersede_in(tx, replaced_id, id)?;
         }
     }
     tx.execute(
         "UPDATE instructions SET current_batch = ?1, updated_at = ?2 WHERE id = ?3",
         params![batch_id, now, instruction.id],
     )?;
-    tx.commit()?;
 
     let mut stored = Vec::with_capacity(task_ids.len());
     for id in &task_ids {
-        stored.push(get_task(conn, id)?);
+        stored.push(get_task(tx, id)?);
     }
     Ok(InsertedBatch { batch_id, decision_message_id: decision_message.id, tasks: stored })
 }

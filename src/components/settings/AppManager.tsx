@@ -13,7 +13,7 @@ export function AppManager() {
   const [configs, setConfigs] = useState<CliConfig[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
 
   const load = useCallback(async () => {
     try {
@@ -32,14 +32,18 @@ export function AppManager() {
   }
 
   async function toggle(config: CliConfig, enabled: boolean) {
-    setBusyId(config.id);
+    setBusyIds((current) => new Set(current).add(config.id));
     setError(null);
     try {
       replace(await api.saveCliConfig(config.id, toInput(config, { enabled })));
     } catch (failure) {
       setError(String(failure));
     } finally {
-      setBusyId(null);
+      setBusyIds((current) => {
+        const next = new Set(current);
+        next.delete(config.id);
+        return next;
+      });
     }
   }
 
@@ -91,7 +95,7 @@ export function AppManager() {
             <Row
               key={config.id}
               config={config}
-              busy={busyId === config.id}
+              busy={busyIds.has(config.id)}
               onOpen={() => openDetail(config.id)}
               onToggle={(next) => void toggle(config, next)}
             />

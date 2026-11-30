@@ -76,7 +76,17 @@ export function createProjectStore() {
         if (runtime.active) {
           const active = runtime.active;
           const previous = streams[active.runId];
-          const messageId = previous?.messageId ?? history.filter((m) => m.senderAgentId === active.agentId).slice(-1)[0]?.id ?? null;
+          // 优先使用后端显式下发的占位消息 ID；团队回合为 null，绝不误绑到该成员上一条已完成的历史消息。
+          const placeholder = history
+            .filter(
+              (m) =>
+                m.senderAgentId === active.agentId &&
+                m.content === "" &&
+                (m.modelInfo === null || m.modelInfo.runStatus === "running"),
+            )
+            .slice(-1)[0]?.id ?? null;
+          const messageId =
+            previous?.messageId ?? (active.messageId !== undefined ? active.messageId : placeholder);
           streams[active.runId] = { ...streamFor(projectId, active.runId, active.agentId), text: active.partialText,
             seq: active.seq, messageId, finished: previous?.finished ?? false, final: previous?.final ?? false };
           agentStatuses[active.agentId] = active.status;
@@ -137,6 +147,13 @@ export function createProjectStore() {
         }
         if (name === "rules:changed") return { rulesTick: state.rulesTick + 1 };
         const event = payload as ProjectEventMap["run:finished"];
+        // 项目级调度结束信号（无具体 runId，如回合上限触顶或调度异常）：只同步终态与发送锁，不污染成员状态或流表。
+        if (!event.runId) {
+          const lastRun: LastRun | null = event.status === "ok"
+            ? state.lastRun
+            : { runId: "", agentId: event.agentId, status: event.status, error: event.error };
+          return { lastRun, sending: state.liveRuns.length === 0 ? false : state.sending };
+        }
         const previous = streams[event.runId] ?? streamFor(event.projectId, event.runId, event.agentId);
         if (previous.finished) return {};
         const finished = { ...previous, seq: Math.max(previous.seq, event.seq), finished: true };
@@ -153,11 +170,13 @@ export function createProjectStore() {
         }
         streams[event.runId] = finished;
         agentStatuses[event.agentId] = event.status === "ok" || event.status === "cancelled" ? "idle" : "error";
-        const lastRun: LastRun | null = event.status === "ok" ? null
+        // 同批并行回合中若已有先结束的失败提醒，后续成员正常结束时不吞掉该提醒；开启新回合时再清除。
+        const lastRun: LastRun | null = event.status === "ok"
+          ? state.lastRun
           : { runId: event.runId, agentId: event.agentId, status: event.status, error: event.error };
         return { streams, agentStatuses, liveRuns: remaining,
           activeRunId: state.activeRunId === event.runId ? latestRun(remaining) : state.activeRunId,
-          lastRun, sending: false };
+          lastRun, sending: remaining.length === 0 ? false : state.sending };
       });
     },
     setError: (error) => set({ error }),

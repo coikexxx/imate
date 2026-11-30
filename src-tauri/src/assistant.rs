@@ -283,7 +283,7 @@ impl AppState {
         }
         tx.commit()?;
         runtime.remove(&key, &started.run_id);
-        if !outcome.cleanup_complete { runtime.reserve_directory(&started.folder, &started.run_id)?; }
+        if !outcome.cleanup_complete { runtime.block_directory(started.folder.clone(), &started.run_id); }
 
         let session_id = if !closed && outcome.cleanup_complete && outcome.status != "cancelled" { outcome.session_id.clone() } else { None };
         if closed { drafts.sessions.remove(&started.input.draft_id); }

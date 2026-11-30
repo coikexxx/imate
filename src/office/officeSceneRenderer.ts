@@ -400,6 +400,75 @@ function drawPill(
   }
 }
 
+export interface IsoSortableBox {
+  minCol: number;
+  maxCol: number;
+  minRow: number;
+  maxRow: number;
+  depth: number;
+}
+
+/**
+ * 等轴测二维包围盒拓扑排序（Kahn）：当 A 严格位于 B 的北侧或西侧且无反向先后时，A 必须先于 B 绘制，
+ * 避免宽家具（如 8 格南侧长岛）使用单点标量深度导致北侧/南侧角色穿模。重叠对象按 depth 稳定打破平局。
+ */
+export function sortIsoSceneItems<T extends IsoSortableBox>(items: readonly T[]): T[] {
+  const n = items.length;
+  const eps = 1e-4;
+  const adj: number[][] = Array.from({ length: n }, () => []);
+  const indegree = new Int32Array(n);
+
+  for (let i = 0; i < n; i += 1) {
+    const a = items[i];
+    for (let j = i + 1; j < n; j += 1) {
+      const b = items[j];
+      const aBehindB = a.maxCol <= b.minCol + eps || a.maxRow <= b.minRow + eps;
+      const bBehindA = b.maxCol <= a.minCol + eps || b.maxRow <= a.minRow + eps;
+      if (aBehindB && !bBehindA) {
+        adj[i].push(j);
+        indegree[j] += 1;
+      } else if (bBehindA && !aBehindB) {
+        adj[j].push(i);
+        indegree[i] += 1;
+      }
+    }
+  }
+
+  const ready: number[] = [];
+  for (let i = 0; i < n; i += 1) {
+    if (indegree[i] === 0) ready.push(i);
+  }
+  const byDepth = (a: number, b: number) => items[a].depth - items[b].depth || a - b;
+  ready.sort(byDepth);
+
+  const ordered: T[] = [];
+  const visited = new Uint8Array(n);
+  while (ready.length > 0) {
+    const idx = ready.shift()!;
+    visited[idx] = 1;
+    ordered.push(items[idx]);
+    let pushed = false;
+    for (const next of adj[idx]) {
+      indegree[next] -= 1;
+      if (indegree[next] === 0) {
+        ready.push(next);
+        pushed = true;
+      }
+    }
+    if (pushed) ready.sort(byDepth);
+  }
+  // 兜底：若几何退化出现极少数环，剩余节点按 depth 顺序补齐。
+  if (ordered.length < n) {
+    const rest: number[] = [];
+    for (let i = 0; i < n; i += 1) {
+      if (!visited[i]) rest.push(i);
+    }
+    rest.sort(byDepth);
+    for (const idx of rest) ordered.push(items[idx]);
+  }
+  return ordered;
+}
+
 /** 渲染完整 2.5D 等轴测微缩工作室：静物底图 + 深度排序立体家具与角色 + 屏幕空间清晰铭牌。 */
 export function drawOfficeScene(ctx: CanvasRenderingContext2D, options: DrawOptions): ActorHit[] {
   const { width, height, pixelRatio, viewport, actors, members, assets, tick, hoveredId, motion } = options;
@@ -416,7 +485,7 @@ export function drawOfficeScene(ctx: CanvasRenderingContext2D, options: DrawOpti
   // 1. 绘制 2× 预渲染建筑沙盘底座与地面材质
   ctx.drawImage(assets.baseCanvas, offsetX, offsetY, ROOM_WIDTH * scale, ROOM_HEIGHT * scale);
 
-  // 2. 在等轴测世界变换下，按 (col + row) 画家算法深度排序绘制全部立体座椅、家具与角色
+  // 2. 在等轴测世界变换下，按等轴测包围盒拓扑顺序绘制全部立体座椅、家具与角色
   const people = new Map(members.map((member) => [member.id, member]));
   const activeSeats = new Set<number>();
   let anyTalking = false;
@@ -425,17 +494,25 @@ export function drawOfficeScene(ctx: CanvasRenderingContext2D, options: DrawOpti
     if (actor.status === "talking") anyTalking = true;
   }
 
-  type Renderable = { depth: number; draw: () => void };
+  type Renderable = IsoSortableBox & { draw: () => void };
   const sceneItems: Renderable[] = [];
 
   for (const seat of WORK_SEATS) {
     sceneItems.push({
+      minCol: seat.col,
+      maxCol: seat.col + 1,
+      minRow: seat.row,
+      maxRow: seat.row + 1,
       depth: seat.col + seat.row + 0.85,
       draw: () => drawChair(ctx, seat.col, seat.row, seat.facing, "#596860"),
     });
   }
   for (const seat of MEETING_SEATS) {
     sceneItems.push({
+      minCol: seat.col,
+      maxCol: seat.col + 1,
+      minRow: seat.row,
+      maxRow: seat.row + 1,
       depth: seat.col + seat.row + 0.85,
       draw: () => drawChair(ctx, seat.col, seat.row, seat.facing, "#687882"),
     });
@@ -443,6 +520,10 @@ export function drawOfficeScene(ctx: CanvasRenderingContext2D, options: DrawOpti
   for (let i = 0; i < 2; i += 1) {
     const stool = REST_SEATS[i];
     sceneItems.push({
+      minCol: stool.col,
+      maxCol: stool.col + 1,
+      minRow: stool.row,
+      maxRow: stool.row + 1,
       depth: stool.col + stool.row + 0.85,
       draw: () => drawChair(ctx, stool.col, stool.row, stool.facing, "#9c7254"),
     });
@@ -450,6 +531,10 @@ export function drawOfficeScene(ctx: CanvasRenderingContext2D, options: DrawOpti
   for (let i = 4; i < 6; i += 1) {
     const chair = REST_SEATS[i];
     sceneItems.push({
+      minCol: chair.col,
+      maxCol: chair.col + 1,
+      minRow: chair.row,
+      maxRow: chair.row + 1,
       depth: chair.col + chair.row + 0.85,
       draw: () => drawChair(ctx, chair.col, chair.row, chair.facing, "#7d8c74"),
     });
@@ -458,6 +543,10 @@ export function drawOfficeScene(ctx: CanvasRenderingContext2D, options: DrawOpti
   for (const item of FURNITURE) {
     const depth = item.col + item.cols * 0.55 + item.row + item.rows * 0.55;
     sceneItems.push({
+      minCol: item.col,
+      maxCol: item.col + item.cols,
+      minRow: item.row,
+      maxRow: item.row + item.rows,
       depth,
       draw: () => drawFurnitureItem(ctx, item, activeSeats, anyTalking, tick, motion),
     });
@@ -470,6 +559,10 @@ export function drawOfficeScene(ctx: CanvasRenderingContext2D, options: DrawOpti
     const gy = actor.y / 16;
     const pos = isoProject(gx, gy, 0);
     sceneItems.push({
+      minCol: gx - 0.3,
+      maxCol: gx + 0.3,
+      minRow: gy - 0.3,
+      maxRow: gy + 0.3,
       depth: gx + gy + 0.12,
       draw: () =>
         drawStudioActor({
@@ -489,15 +582,15 @@ export function drawOfficeScene(ctx: CanvasRenderingContext2D, options: DrawOpti
     });
   }
 
-  sceneItems.sort((a, b) => a.depth - b.depth);
+  const sortedItems = sortIsoSceneItems(sceneItems);
 
   ctx.save();
   ctx.translate(offsetX, offsetY);
   ctx.scale(scale, scale);
-  for (const entry of sceneItems) entry.draw();
+  for (const entry of sortedItems) entry.draw();
   ctx.restore();
 
-  // 3. 展开或放大视图下绘制屏幕空间清晰功能区导览牌；侧栏缩略全景保持沙盘纯净不遮挡角色
+  // 3. 展开或放大视图下绘制屏幕空间清晰功能区导览牌；视口外的区域直接裁切，避免挤压堆叠在画布边缘
   if (scale >= 0.55) {
     for (const region of OFFICE_REGIONS) {
       const anchor = isoProject(region.col + region.cols * 0.25, region.row + 0.9, 12);
@@ -507,6 +600,9 @@ export function drawOfficeScene(ctx: CanvasRenderingContext2D, options: DrawOpti
       const textW = Math.ceil(ctx.measureText(region.name).width);
       const pillW = textW + 18;
       const pillH = 19;
+      if (sx + pillW / 2 < 0 || sx - pillW / 2 > width || sy + pillH / 2 < 0 || sy - pillH / 2 > height) {
+        continue;
+      }
       const px = Math.max(4, Math.min(width - pillW - 4, sx - pillW / 2));
       const py = Math.max(4, Math.min(height - pillH - 4, sy - pillH / 2));
 

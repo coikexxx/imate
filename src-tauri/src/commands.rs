@@ -160,20 +160,25 @@ pub fn update_project(
     let runtime = state.runtime_lock()?;
     let conn = lock(&state)?;
     let project = projects::get(&conn, &id)?;
-    if project.folder_path != folder_path {
+    let folder_changed = project.folder_path != folder_path.trim();
+    if folder_changed {
         runtime.ensure_project_idle(&id)?;
+    }
+    let updated = projects::update(&conn, &id, &name, &description, &folder_path)?;
+    if folder_changed {
         state.watch.remove(&id);
         conn.execute("DELETE FROM settings WHERE key=?1", [format!("{RULES_DIGEST_PREFIX}{id}")])?;
     }
-    projects::update(&conn, &id, &name, &description, &folder_path)
+    Ok(updated)
 }
 
 #[tauri::command]
 pub fn delete_project(state: State<'_, AppState>, id: String) -> AppResult<()> {
     let runtime = state.runtime_lock()?;
     runtime.ensure_project_idle(&id)?;
-    state.watch.remove(&id);
     let conn = lock(&state)?;
+    require_project_cleanup_confirmed(&conn, &id)?;
+    state.watch.remove(&id);
     conn.execute("DELETE FROM settings WHERE key=?1", [format!("{RULES_DIGEST_PREFIX}{id}")])?;
     projects::delete(&conn, &id)
 }
@@ -184,7 +189,14 @@ pub fn create_agent(
     project_id: String,
     input: NewAgent,
 ) -> AppResult<Agent> {
+    let runtime = state.runtime_lock()?;
     let conn = lock(&state)?;
+    if input.is_leader {
+        runtime.ensure_project_idle(&project_id)?;
+        if projects::get(&conn, &project_id)?.status != "idle" {
+            return Err(AppError::Invalid("请在项目空闲时更换组长".into()));
+        }
+    }
     crate::cli_config::ensure_selectable(&conn, &input.cli)?;
     let tx = conn.unchecked_transaction()?;
     let agent = agents::create(&tx, &project_id, &input)?;
@@ -206,12 +218,17 @@ impl AppState {
         let permission = crate::execution_permissions::normalize(&input.cli, input.execution_permission.as_deref())?;
         // 切换 CLI 也会更换执行权限策略，包括未显式选择档位的成员。
         let permission_changed = old.cli != input.cli || permission != old.execution_permission.as_deref();
+        let leader_changed = old.is_leader != input.is_leader;
         let model = input.model.as_deref().map(str::trim).filter(|model| !model.is_empty());
-        if permission_changed || old.model.as_deref() != model {
+        if permission_changed || leader_changed || old.model.as_deref() != model {
             runtime.ensure_project_idle(&old.project_id)?;
         }
-        if permission_changed && projects::get(&conn, &old.project_id)?.status != "idle" {
-            return Err(AppError::Invalid("请在项目空闲时修改成员 CLI 或执行权限".into()));
+        if (permission_changed || leader_changed) && projects::get(&conn, &old.project_id)?.status != "idle" {
+            return Err(AppError::Invalid(if leader_changed {
+                "请在项目空闲时更换组长".into()
+            } else {
+                "请在项目空闲时修改成员 CLI 或执行权限".into()
+            }));
         }
         let tx = conn.unchecked_transaction()?;
         let agent = agents::update(&tx, id, input)?;
@@ -375,7 +392,7 @@ mod runtime_tests {
 
     fn snapshot(project: &str, run: &str, agent: &str) -> RuntimeSnapshot {
         RuntimeSnapshot { project_id: project.into(), run_id: run.into(), agent_id: agent.into(),
-            status: "thinking".into(), seq: 0, partial_text: String::new() }
+            message_id: None, status: "thinking".into(), seq: 0, partial_text: String::new() }
     }
 
     #[test]
@@ -456,6 +473,8 @@ pub struct RuntimeSnapshot {
     pub project_id: String,
     pub run_id: String,
     pub agent_id: String,
+    /// 直接点名预创建的占位消息 ID；团队回合不创建占位消息，恒为 None。
+    pub message_id: Option<i64>,
     pub status: String,
     pub seq: u64,
     pub partial_text: String,
@@ -758,13 +777,13 @@ impl AppState {
         tx.execute(
             "UPDATE tasks SET status = 'cancelled', finished_at = ?1 \
              WHERE status = 'pending' AND instruction_id IN \
-               (SELECT id FROM instructions WHERE status IN ('running', 'waiting_user'))",
+               (SELECT id FROM instructions WHERE status = 'running')",
             [now],
         )?;
         tx.execute(
             "UPDATE instruction_inputs SET status = 'cancelled', finished_at = ?1 \
              WHERE status = 'queued' AND instruction_id IN \
-               (SELECT id FROM instructions WHERE status IN ('running', 'waiting_user'))",
+               (SELECT id FROM instructions WHERE status = 'running')",
             [now],
         )?;
         tx.execute(
@@ -838,6 +857,9 @@ impl AppState {
             messages::set_run(&tx, placeholder.id, &run.id)?;
             save_owner(&tx, &self.new_owner(&run.id, Some(project_id), None, &folder))?;
             tx.execute("UPDATE projects SET status='executing',updated_at=?1 WHERE id=?2", rusqlite::params![crate::store::now_ms(), project_id])?;
+            if content.trim().starts_with('@') {
+                crate::orchestrator::open_direct_instruction_in(&tx, project_id, user.id, &prepared.agent.id)?;
+            }
             tx.commit()?;
             Ok::<_, AppError>((prepared, request, baseline, run.id, placeholder.id, user))
         })();
@@ -851,13 +873,7 @@ impl AppState {
         for id in runtime.sessions.values_mut() { if id == &reservation { *id = run_id.clone(); } }
         runtime.generations.remove(&reservation); runtime.generations.insert(run_id.clone(), 0);
         runtime.snapshots.insert(project_id.into(), RuntimeSnapshot { project_id: project_id.into(), run_id: run_id.clone(),
-            agent_id: prepared.agent.id.clone(), status: "thinking".into(), seq: 0, partial_text: String::new() });
-        if content.trim().starts_with('@') {
-            if let Err(error) = crate::orchestrator::open_direct_instruction(&conn, project_id, user_message.id, &prepared.agent.id) {
-                runtime.remove(project_id, &run_id);
-                return Err(error);
-            }
-        }
+            agent_id: prepared.agent.id.clone(), message_id: Some(agent_message_id), status: "thinking".into(), seq: 0, partial_text: String::new() });
         Ok(StartedMessage { prepared, request, run_id, user_message, agent_message_id, cancellation, baseline })
     }
     /// 用户消息和直接指令已经落库。这里只补运行预留、占位消息和执行回合。
@@ -908,7 +924,7 @@ impl AppState {
         for id in runtime.sessions.values_mut() { if id == &reservation { *id = run_id.clone(); } }
         runtime.generations.remove(&reservation); runtime.generations.insert(run_id.clone(), 0);
         runtime.snapshots.insert(project_id.into(), RuntimeSnapshot { project_id: project_id.into(), run_id: run_id.clone(),
-            agent_id: prepared.agent.id.clone(), status: "thinking".into(), seq: 0, partial_text: String::new() });
+            agent_id: prepared.agent.id.clone(), message_id: Some(agent_message_id), status: "thinking".into(), seq: 0, partial_text: String::new() });
         Ok(StartedMessage { prepared, request, run_id, user_message, agent_message_id, cancellation, baseline })
     }
     pub fn runtime_snapshot(&self, project_id: &str) -> AppResult<ProjectRuntime> {
@@ -924,8 +940,13 @@ impl AppState {
         if owner.project_id.as_ref().is_some_and(|project_id| runtime.runs.contains_key(project_id)) {
             return Err(AppError::Invalid("请等项目停止后再确认进程清理".into()));
         }
-        // 旧版本可能把清理未确认的团队回合记为 failed，继续允许人工确认。
-        if !owner.cleanup_required || !matches!(runs::get(&conn, run_id)?.status.as_str(), "interrupted" | "cancelled" | "failed") {
+        // 旧版本可能把清理未确认的团队回合记为 failed，或旧项目删除后已级联清除 runs 行，仍允许人工确认解锁目录。
+        let run_finished = match runs::get(&conn, run_id) {
+            Ok(run) => matches!(run.status.as_str(), "interrupted" | "cancelled" | "failed"),
+            Err(AppError::NotFound(_)) => true,
+            Err(error) => return Err(error),
+        };
+        if !owner.cleanup_required || !run_finished {
             return Err(AppError::Invalid("只能确认已结束运行的待清理进程".into()));
         }
         remove_owner(&conn, run_id)?;
@@ -1116,7 +1137,7 @@ impl AppState {
         for id in runtime.directories.values_mut() { if id == &old_id { *id = run.id.clone(); } }
         runtime.sessions.retain(|_, id| id != &old_id);
         runtime.generations.remove(&old_id); runtime.generations.insert(run.id.clone(), 0);
-        runtime.snapshots.insert(project_id.clone(), RuntimeSnapshot { project_id: project_id.clone(), run_id: run.id.clone(), agent_id: prepared.agent.id.clone(), status: "thinking".into(), seq: 0, partial_text: String::new() });
+        runtime.snapshots.insert(project_id.clone(), RuntimeSnapshot { project_id: project_id.clone(), run_id: run.id.clone(), agent_id: prepared.agent.id.clone(), message_id: Some(started.agent_message_id), status: "thinking".into(), seq: 0, partial_text: String::new() });
         let events = vec![("run:finished", json!({"projectId":project_id,"runId":old_id,"agentId":prepared.agent.id,
             "seq":seq,"status":"failed","error":null,
             "replacement":{"runId":run.id,"messageId":started.agent_message_id}}))];
@@ -1167,14 +1188,25 @@ pub async fn send_message(app: tauri::AppHandle, state: State<'_, AppState>, pro
         AcceptedMessage::Direct => return launch_direct_message(app, state, project_id, text).await,
     };
     if mentioned {
-        let cli_id = {
-            let conn = state.db_lock()?;
-            agents::get(&conn, instruction.target_agent_id.as_deref().unwrap_or(""))?.cli
+        let launch_result: AppResult<SendMessageResponse> = async {
+            let cli_id = {
+                let conn = state.db_lock()?;
+                agents::get(&conn, instruction.target_agent_id.as_deref().unwrap_or(""))?.cli
+            };
+            let cli = tauri::async_runtime::spawn_blocking(move || cli_registry::resolve_cli(&cli_id)).await
+                .map_err(|e| AppError::Invalid(format!("CLI 探测失败：{e}")))??;
+            let started = state.launch_existing_message(&project_id, instruction.source_message_id, &cli)?;
+            spawn_direct(app.clone(), project_id.clone(), started, cli)
+        }.await;
+        return match launch_result {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                if let Ok(conn) = state.db_lock() {
+                    let _ = crate::orchestrator::stop_instruction(&conn, &project_id);
+                }
+                Err(error)
+            }
         };
-        let cli = tauri::async_runtime::spawn_blocking(move || cli_registry::resolve_cli(&cli_id)).await
-            .map_err(|e| AppError::Invalid(format!("CLI 探测失败：{e}")))??;
-        let started = state.launch_existing_message(&project_id, instruction.source_message_id, &cli)?;
-        return spawn_direct(app, project_id, started, cli);
     }
     begin_change_window(&app, &project_id);
     let user_message = {
@@ -1216,14 +1248,17 @@ fn spawn_direct(app: tauri::AppHandle, project_id: String, started: StartedMessa
     let response = SendMessageResponse { run_id: started.run_id.clone(), user_message: started.user_message.clone(), agent_message_id: started.agent_message_id };
     emit_events(&app, vec![("message:new", json!({"projectId":project_id,"runId":started.run_id,"message":started.user_message})),
         ("agent:status", json!({"projectId":project_id,"runId":started.run_id,"agentId":started.prepared.agent.id,"status":"thinking"}))]);
-    let rescue_project = project_id; let rescue_id = started.run_id.clone();
+    let rescue_project = project_id;
+    let active_run_id = std::sync::Arc::new(Mutex::new(started.run_id.clone()));
+    let worker_run_id = active_run_id.clone();
     let worker_app = app.clone();
-    let worker = tauri::async_runtime::spawn(async move { execute_project(worker_app, started, cli).await; });
+    let worker = tauri::async_runtime::spawn(async move { execute_project(worker_app, started, cli, worker_run_id).await; });
     tauri::async_runtime::spawn(async move {
         if worker.await.is_err() {
+            let rescue_id = active_run_id.lock().map(|guard| guard.clone()).unwrap_or_default();
             let state = app.state::<AppState>();
             if let (Ok(mut runtime), Ok(conn)) = (state.runtime_lock(), state.db_lock()) {
-                if runtime.current(&rescue_project, &rescue_id) {
+                if !rescue_id.is_empty() && runtime.current(&rescue_project, &rescue_id) {
                     let _ = runs::finish(&conn, &rescue_id, "interrupted", None, None, Some("运行任务异常退出，请人工检查残留进程"));
                     if let Ok(owners) = load_owners(&conn) {
                         if let Some(mut owner) = owners.into_iter().find(|o| o.run_id == rescue_id) {
@@ -1239,7 +1274,12 @@ fn spawn_direct(app: tauri::AppHandle, project_id: String, started: StartedMessa
     Ok(response)
 }
 
-async fn execute_project(app: tauri::AppHandle, mut started: StartedMessage, cli: crate::cli_registry::ResolvedCli) {
+async fn execute_project(
+    app: tauri::AppHandle,
+    mut started: StartedMessage,
+    cli: crate::cli_registry::ResolvedCli,
+    active_run_id: std::sync::Arc<Mutex<String>>,
+) {
     let mut retried = false;
     // 空闲点名在启动时读一次当前护栏，会话重建沿用同一份。
     let config = app.state::<AppState>().db_lock().map(|conn| crate::runtime_settings::effective_limits(&conn)).unwrap_or_default().runner_config();
@@ -1264,6 +1304,7 @@ async fn execute_project(app: tauri::AppHandle, mut started: StartedMessage, cli
         |pid| app.state::<AppState>().mark_started(&started.prepared.agent.project_id, &started.run_id, pid)).await;
         if crate::chat::should_rebuild_session(&outcome, started.request.session_id.is_some(), retried) {
             if let Ok(events) = app.state::<AppState>().rebuild_started(&mut started, &cli, &outcome) {
+                if let Ok(mut guard) = active_run_id.lock() { *guard = started.run_id.clone(); }
                 emit_events(&app, events); retried = true; continue;
             }
         }
@@ -1338,16 +1379,36 @@ async fn drive_team(app: tauri::AppHandle, project_id: String, mut pending: Vec<
     };
     loop {
         if pending.is_empty() {
-            let next = {
+            let outcome = {
                 let state = app.state::<AppState>();
                 let Ok(conn) = state.db_lock() else { break };
                 let Ok(active) = crate::store::instructions::active_instruction(&conn, &project_id) else { break };
                 if active.as_ref().map(|item| item.status.as_str()) != Some("running") { break; }
-                crate::orchestrator::advance(&conn, &project_id)
+                let floor = max_message_id(&conn, &project_id).unwrap_or(0);
+                match crate::orchestrator::advance(&conn, &project_id) {
+                    Ok(specs) if !specs.is_empty() => Ok(specs),
+                    Ok(_) => {
+                        // 回合触顶等场景下 advance 已落库系统提示并切为 waiting_user，须推送新增消息并通知前端刷新。
+                        emit_messages_after_run(&app, &conn, &project_id, "", floor);
+                        Err(None)
+                    }
+                    Err(error) => {
+                        let reason = error.to_string();
+                        let _ = wait_instruction(&conn, &project_id, &reason);
+                        let _ = messages::insert(&conn, &project_id, "system", None, "system", &format!("团队调度出错：{reason}"));
+                        emit_messages_after_run(&app, &conn, &project_id, "", floor);
+                        Err(Some(reason))
+                    }
+                }
             };
-            match next {
-                Ok(specs) if !specs.is_empty() => pending = specs,
-                _ => break,
+            match outcome {
+                Ok(specs) => pending = specs,
+                Err(error) => {
+                    let status = if error.is_some() { "failed" } else { "ok" };
+                    emit_events(&app, vec![("run:finished", json!({"projectId": &project_id, "runId": "",
+                        "agentId": "", "seq": 1, "status": status, "error": error}))]);
+                    break;
+                }
             }
         }
         let batch = std::mem::take(&mut pending);
@@ -1513,7 +1574,7 @@ async fn run_orchestrated(
             return refuse(&error.to_string());
         }
         runtime.team_started(project_id, RuntimeSnapshot { project_id: project_id.to_string(), run_id: run_id.clone(),
-            agent_id: agent_id.clone(), status: "thinking".into(), seq: 0, partial_text: String::new() });
+            agent_id: agent_id.clone(), message_id: None, status: "thinking".into(), seq: 0, partial_text: String::new() });
     }
     emit_events(app, vec![("agent:status", json!({"projectId": project_id, "runId": run_id, "agentId": agent_id, "status": "thinking"}))]);
     let mut shown: &'static str = "thinking";
@@ -1558,6 +1619,10 @@ fn max_message_id(conn: &Connection, project_id: &str) -> AppResult<i64> {
 }
 
 fn emit_messages_after(app: &tauri::AppHandle, conn: &Connection, project_id: &str, spec: &crate::orchestrator::TurnSpec, floor: i64) {
+    emit_messages_after_run(app, conn, project_id, &spec.run_id, floor);
+}
+
+fn emit_messages_after_run(app: &tauri::AppHandle, conn: &Connection, project_id: &str, run_id: &str, floor: i64) {
     let ids = conn.prepare("SELECT id FROM messages WHERE project_id = ?1 AND id > ?2 ORDER BY id")
         .and_then(|mut statement| {
             let rows = statement.query_map(rusqlite::params![project_id, floor], |row| row.get::<_, i64>(0))?;
@@ -1566,7 +1631,7 @@ fn emit_messages_after(app: &tauri::AppHandle, conn: &Connection, project_id: &s
     let Ok(ids) = ids else { return };
     for id in ids {
         if let Ok(message) = messages::get(conn, id) {
-            emit_events(app, vec![("message:new", json!({"projectId": project_id, "runId": spec.run_id, "message": message}))]);
+            emit_events(app, vec![("message:new", json!({"projectId": project_id, "runId": run_id, "message": message}))]);
         }
     }
 }
@@ -1628,7 +1693,7 @@ pub fn save_project_elevation(state: State<'_, AppState>, project_id: String, al
 
 impl AppState {
     fn accept_team_message(&self, project_id: &str, text: &str) -> AppResult<AcceptedMessage> {
-        let _runtime = self.runtime_lock()?;
+        let runtime = self.runtime_lock()?;
         let conn = self.db_lock()?;
         require_project_cleanup_confirmed(&conn, project_id)?;
         let active = crate::store::instructions::active_instruction(&conn, project_id)?;
@@ -1641,6 +1706,7 @@ impl AppState {
             ).unwrap_or_default();
             return Ok(AcceptedMessage::Queued(SendMessageResponse { run_id, user_message, agent_message_id: 0 }));
         }
+        runtime.ensure_project_idle(project_id)?;
         if text.starts_with('@') && active.is_none() { return Ok(AcceptedMessage::Direct); }
         let instruction = crate::orchestrator::begin_user_instruction(&conn, project_id, text)?;
         Ok(AcceptedMessage::Instruction(instruction))
@@ -2562,5 +2628,93 @@ mod integration_tests {
         let gone = folder.path().join("已移走");
         projects::update(&state.db_lock().unwrap(), &first, "甲", "", gone.to_str().unwrap()).unwrap();
         assert!(state.sync_rules(&first).unwrap().is_none());
+    }
+
+    #[test]
+    fn recover_preserves_pending_tasks_of_already_waiting_user_instruction() {
+        let (state, _folder, first, _second, _cli) = setup();
+        let (blocked_task, pending_task) = {
+            let conn = state.db_lock().unwrap();
+            let agent = agents::list(&conn, &first).unwrap().remove(0);
+            let source = messages::insert(&conn, &first, "user", None, "instruction", "需要授权的任务").unwrap();
+            let instruction = crate::store::instructions::insert_instruction(&conn, &first, source.id, "team", None, "execute").unwrap();
+            let batch = crate::store::instructions::insert_batch(
+                &conn,
+                &instruction.id,
+                Some(&agent.id),
+                "分两步",
+                &[
+                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "受阻步骤".into(), detail: "需要提权".into(), replaces_task_id: None },
+                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "后续步骤".into(), detail: "等第一步".into(), replaces_task_id: None },
+                ],
+            ).unwrap();
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?1", [&batch.tasks[0].id]).unwrap();
+            conn.execute("UPDATE instructions SET status = 'waiting_user', wait_reason = '权限受阻' WHERE id = ?1", [&instruction.id]).unwrap();
+            (batch.tasks[0].id.clone(), batch.tasks[1].id.clone())
+        };
+        state.recover().unwrap();
+        let conn = state.db_lock().unwrap();
+        assert_eq!(crate::store::instructions::get_task(&conn, &blocked_task).unwrap().status, "blocked");
+        assert_eq!(crate::store::instructions::get_task(&conn, &pending_task).unwrap().status, "pending", "重启前本就 waiting_user 的后续 pending 任务不应被取消");
+    }
+
+    #[test]
+    fn update_member_rejects_leader_change_while_project_running() {
+        let (state, _folder, first, _second, cli) = setup();
+        let member = {
+            let conn = state.db_lock().unwrap();
+            agents::create(&conn, &first, &NewAgent {
+                name: "前端".into(), role: "前端".into(), persona: "## 定位\n\n前端\n\n## 职责\n\n写页面\n\n## 边界\n\n前端\n\n## 工作风格\n\n简洁\n".into(),
+                cli: cli.info.id.clone(), model: None, is_leader: false, reasoning_effort: None, execution_permission: None,
+            }).unwrap()
+        };
+        let _started = state.prepare_send(&first, "@前端 干活", &cli).unwrap();
+        let promoted = NewAgent {
+            name: member.name.clone(), role: member.role.clone(), persona: member.persona.clone(),
+            cli: member.cli.clone(), model: member.model.clone(), is_leader: true,
+            reasoning_effort: member.reasoning_effort.clone(), execution_permission: member.execution_permission.clone(),
+        };
+        assert!(state.update_member(&member.id, &promoted).is_err(), "运行中不允许更换组长");
+    }
+
+    #[test]
+    fn confirm_cleanup_succeeds_even_if_runs_row_was_cascade_deleted() {
+        let (state, folder, first, _second, cli) = setup();
+        let started = state.prepare_send(&first, "跑一下", &cli).unwrap();
+        state.mark_started(&first, &started.run_id, 99999).unwrap();
+        // 模拟应用重启后的内存运行表清空
+        state.runtime_lock().unwrap().remove(&first, &started.run_id);
+        state.recover().unwrap();
+        // 模拟历史数据中项目已被删导致 runs 行被级联清除，但 owner 阻塞记录仍在
+        {
+            let conn = state.db_lock().unwrap();
+            conn.execute("DELETE FROM runs WHERE id = ?1", [&started.run_id]).unwrap();
+        }
+        state.confirm_cleanup(&started.run_id).unwrap();
+        let canonical = folder.path().canonicalize().unwrap();
+        assert!(!state.runtime_lock().unwrap().directories.contains_key(&canonical));
+    }
+
+    #[test]
+    fn accept_team_message_rejects_new_instruction_while_team_hold_is_active() {
+        let (state, _folder, first, _second, _cli) = setup();
+        let _cancel = state.runtime_lock().unwrap().reserve(&first, &format!("hold:{first}")).unwrap();
+        assert!(state.accept_team_message(&first, "新需求").is_err());
+    }
+
+    #[test]
+    fn runtime_snapshot_includes_message_id_only_for_direct_runs() {
+        let (state, _folder, first, _second, cli) = setup();
+        let started = state.prepare_send(&first, "查一下", &cli).unwrap();
+        let direct_snap = state.runtime_snapshot(&first).unwrap().active.unwrap();
+        assert_eq!(direct_snap.message_id, Some(started.agent_message_id));
+        state.runtime_lock().unwrap().remove(&first, &started.run_id);
+
+        state.runtime_lock().unwrap().team_started(&first, RuntimeSnapshot {
+            project_id: first.clone(), run_id: "team-run-1".into(), agent_id: started.prepared.agent.id.clone(),
+            message_id: None, status: "thinking".into(), seq: 0, partial_text: String::new(),
+        });
+        let team_snap = state.runtime_snapshot(&first).unwrap().active.unwrap();
+        assert_eq!(team_snap.message_id, None);
     }
 }

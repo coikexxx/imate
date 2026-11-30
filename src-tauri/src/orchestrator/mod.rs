@@ -61,6 +61,16 @@ struct StoredSnapshot {
     elevated_task: Option<String>,
     #[serde(default)]
     elevated_reason: Option<String>,
+    /// 组长打回返工时附带的修改意见，只在下一次执行该任务时消费一次。
+    #[serde(default)]
+    rework_task: Option<String>,
+    #[serde(default)]
+    rework_feedback: Option<String>,
+    /// 组长最近一次待消费的协议纠错原因及所属阶段，防止跨阶段泄漏或与会话重建混淆。
+    #[serde(default)]
+    protocol_remedy_phase: Option<String>,
+    #[serde(default)]
+    protocol_remedy_reason: Option<String>,
     /// 首次启动时冻结的运行设置护栏。旧快照没有这一项，按原默认值处理。
     #[serde(default)]
     limits: Option<RuntimeLimits>,
@@ -87,6 +97,10 @@ impl Default for StoredSnapshot {
             mention: None,
             elevated_task: None,
             elevated_reason: None,
+            rework_task: None,
+            rework_feedback: None,
+            protocol_remedy_phase: None,
+            protocol_remedy_reason: None,
             limits: None,
         }
     }
@@ -110,6 +124,10 @@ struct RunRow {
     message_bound: i64,
     /// 构建提示词时的人设标记，用来判断回合进行中人设有没有被改过。
     persona_mark: String,
+    /// 启动该回合时的组长角色快照。旧记录没有该字段时回退查当前 agent.is_leader。
+    is_leader: Option<bool>,
+    /// 该回合本身是否为协议纠错重发回合。
+    protocol_retry: bool,
 }
 
 /// 为当前指令准备下一批回合。已有运行中的 run 时不重复启动。
@@ -216,8 +234,14 @@ pub fn begin_user_instruction(conn: &Connection, project_id: &str, content: &str
 }
 
 /// 空闲 `@成员` 的直接指令。不经过组长。
+#[cfg(test)]
 pub fn open_direct_instruction(conn: &Connection, project_id: &str, source_message_id: i64, agent_id: &str) -> AppResult<Instruction> {
     instructions::insert_instruction(conn, project_id, source_message_id, "direct", Some(agent_id), "direct")
+}
+
+/// 在调用方已开启的事务内创建空闲 `@成员` 的直接指令，保证与消息/运行预留原子提交。
+pub fn open_direct_instruction_in(tx: &Connection, project_id: &str, source_message_id: i64, agent_id: &str) -> AppResult<Instruction> {
+    instructions::insert_instruction_in(tx, project_id, source_message_id, "direct", Some(agent_id), "direct")
 }
 
 /// 直接指令的单回合结束。成功则完成，失败则等待用户。
@@ -266,6 +290,12 @@ pub fn stop_instruction(conn: &Connection, project_id: &str) -> AppResult<Option
         "UPDATE runs SET status = 'cancelled', ended_at = ?1, error = ?2 WHERE instruction_id = ?3 AND status = 'running'",
         params![now, "回合已停止，文件修改不会自动撤销", active.id],
     )?;
+    let mut snap = load_snapshot(&active.context_snapshot_json)?;
+    if snap.protocol_remedy_phase.is_some() || snap.protocol_remedy_reason.is_some() {
+        snap.protocol_remedy_phase = None;
+        snap.protocol_remedy_reason = None;
+        save_snapshot(&tx, &active.id, &snap)?;
+    }
     tx.execute(
         "UPDATE instructions SET status = 'waiting_user', wait_reason = ?1, updated_at = ?2 WHERE id = ?3",
         params![reason, now, active.id],
@@ -352,11 +382,12 @@ pub fn apply_outcome(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> A
         return Err(invalid("指令已暂停或结束"));
     }
     let agent = agents::get(conn, &run.agent_id)?;
+    let is_leader = run.is_leader.unwrap_or(agent.is_leader);
     if run.mode == "execute" && run.task_id.is_none() {
         apply_mention(conn, &run, &instruction, &agent, outcome)
     } else if run.mode == "execute" {
         apply_execute(conn, &run, &instruction, &agent, outcome)
-    } else if agent.is_leader {
+    } else if is_leader {
         apply_leader(conn, &run, &instruction, &agent, outcome)
     } else {
         apply_member_discuss(conn, &instruction, &agent, run_id, outcome)
@@ -415,15 +446,25 @@ pub fn fail_outcome(conn: &Connection, run_id: &str, outcome: &RunOutcome, error
     Ok(())
 }
 
-/// 进程没能启动。只终结这次 run，不退回预留的回合数。
+/// 进程没能启动。终结这次 run，并把尚未真正启动的关联任务退回 pending（避免成为永久 running 幽灵任务），不退回预留的回合数。
 pub fn fail_launch(conn: &Connection, run_id: &str, error: &str) -> AppResult<()> {
-    let changed = conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    let task_id: Option<String> = tx.query_row(
+        "SELECT task_id FROM runs WHERE id = ?1 AND status = 'running'",
+        [run_id],
+        |row| row.get(0),
+    ).optional()?.flatten();
+    let changed = tx.execute(
         "UPDATE runs SET status = 'failed', ended_at = ?1, error = ?2 WHERE id = ?3 AND status = 'running'",
         params![now_ms(), error, run_id],
     )?;
     if changed == 0 {
         return Err(AppError::NotFound(format!("运行 {run_id}")));
     }
+    if let Some(task_id) = task_id {
+        tx.execute("UPDATE tasks SET status = 'pending' WHERE id = ?1 AND status = 'running'", [task_id])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -444,7 +485,7 @@ pub fn rebuild_turn(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Ap
     }
     let had_session = crate::store::runs::resumable_session(conn, &agent, &run.mode)?.is_some();
     if !crate::chat::should_rebuild_session(outcome, had_session, false)
-        || previous_remedy(conn, &instruction.id, &agent.id, Some(run_id))?.is_some()
+        || previous_session_remedy(conn, &instruction.id, &agent.id, Some(run_id))?.is_some()
     {
         return Ok(None);
     }
@@ -454,14 +495,24 @@ pub fn rebuild_turn(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Ap
         tx.commit()?;
         return Ok(None);
     }
-    finish_run_with(&tx, run_id, outcome, "failed", &format!("{REMEDY_PREFIX}会话不可用，已清空并重开一次"))?;
+    finish_run_with(&tx, run_id, outcome, "failed", SESSION_REMEDY)?;
     agents::set_session(&tx, &agent.id, None)?;
     let agent = agents::get(&tx, &agent.id)?;
     let (prompt, bound) = if run.mode == "execute" {
         match run.task_id.as_deref() {
             Some(task_id) => {
                 let task = instructions::get_task(&tx, task_id)?;
-                compose_prompt(&tx, &instruction, &agent, Stage::Execute, Some(&task), "")?
+                let (mut prompt, bound) = compose_prompt(&tx, &instruction, &agent, Stage::Execute, Some(&task), "", None)?;
+                if run.elevated {
+                    let reason = latest_task_error(&tx, &task.id)?
+                        .map(|text| text.strip_prefix("权限受阻：").unwrap_or(&text).to_string());
+                    prompt.push_str(&format!(
+                        "\n\n# 权限提权\n上一个回合因权限被拒：{}。本回合已按用户授权使用最高权限，请继续完成原任务；\
+                         不要重复已经完成的部分，也不要把被拒的步骤当成已完成。",
+                        reason.as_deref().unwrap_or("权限不足")
+                    ));
+                }
+                (prompt, bound)
             }
             None => {
                 let content = load_snapshot(&instruction.context_snapshot_json)?.mention
@@ -469,24 +520,25 @@ pub fn rebuild_turn(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Ap
                 compose_mention(&tx, &instruction, &agent, &content)?
             }
         }
-    } else if agent.is_leader {
+    } else if run.is_leader.unwrap_or(agent.is_leader) {
         let stage = match instruction.phase.as_str() {
             "decide" => Stage::Decide,
             "review" => Stage::Review,
             "intervention" => Stage::Intervention,
             _ => Stage::Triage,
         };
-        compose_prompt(&tx, &instruction, &agent, stage, None, "")?
+        compose_prompt(&tx, &instruction, &agent, stage, None, "", None)?
     } else {
         let topic = match load_snapshot(&instruction.context_snapshot_json)?.pending {
             Some(StoredPending::Discuss { topic, .. }) => topic,
             None => return Err(invalid("讨论阶段缺少议题")),
         };
-        compose_prompt(&tx, &instruction, &agent, Stage::Discuss, None, &topic)?
+        compose_prompt(&tx, &instruction, &agent, Stage::Discuss, None, &topic, None)?
     };
-    let new_run = insert_run(&tx, &agent, &run.mode, &instruction.id, run.task_id.as_deref(), bound, false)?;
+    // 同一逻辑回合只补救一次：会话重建后的回合不再触发协议重发。
+    let new_run = insert_run_with(&tx, &agent, &run.mode, &instruction.id, run.task_id.as_deref(), bound, run.elevated, true)?;
     tx.commit()?;
-    let mut rebuilt = spec(new_run, agent.id, &instruction.id, run.task_id, &run.mode, prompt, bound, false);
+    let mut rebuilt = spec(new_run, agent.id, &instruction.id, run.task_id, &run.mode, prompt, bound, run.elevated);
     rebuilt.limits = instruction_limits(&instruction)?;
     Ok(Some(rebuilt))
 }
@@ -506,14 +558,25 @@ fn dispatch(conn: &Connection, instruction: &Instruction) -> AppResult<Vec<TurnS
 
 fn schedule_leader(conn: &Connection, instruction: &Instruction, stage: Stage) -> AppResult<Vec<TurnSpec>> {
     let leader = leader(conn, &instruction.project_id)?;
+    let mut snap = load_snapshot(&instruction.context_snapshot_json)?;
     // 协议纠错有独立额度：不占总回合，也不因回合上限被挡；额度在标记纠错时已核算。
-    let correcting = previous_remedy(conn, &instruction.id, &leader.id, None)?
-        .is_some_and(|error| error.starts_with(PROTOCOL_REMEDY));
+    // 只消费与当前阶段匹配的协议纠错标记，避免跨阶段泄漏或与会话重建混淆。
+    let protocol_reason = if snap.protocol_remedy_phase.as_deref() == Some(instruction.phase.as_str()) {
+        snap.protocol_remedy_reason.take()
+    } else {
+        None
+    };
+    if snap.protocol_remedy_phase.is_some() || snap.protocol_remedy_reason.is_some() {
+        snap.protocol_remedy_phase = None;
+        snap.protocol_remedy_reason = None;
+        save_snapshot(conn, &instruction.id, &snap)?;
+    }
+    let correcting = protocol_reason.is_some();
     if !correcting && !reserve(conn, instruction, 1)? {
         return Ok(Vec::new());
     }
-    let (prompt, bound) = compose_prompt(conn, instruction, &leader, stage, None, "")?;
-    let run_id = insert_run(conn, &leader, "discuss", &instruction.id, None, bound, false)?;
+    let (prompt, bound) = compose_prompt(conn, instruction, &leader, stage, None, "", protocol_reason.as_deref())?;
+    let run_id = insert_run_with(conn, &leader, "discuss", &instruction.id, None, bound, false, correcting)?;
     set_project_status(conn, &instruction.project_id, "discussing")?;
     Ok(vec![spec(run_id, leader.id, &instruction.id, None, "discuss", prompt, bound, false)])
 }
@@ -537,7 +600,7 @@ fn schedule_discuss(conn: &Connection, instruction: &Instruction) -> AppResult<V
     for agent_id in &agent_ids {
         let agent = roster.iter().find(|agent| agent.id == *agent_id).cloned()
             .ok_or_else(|| invalid(format!("成员 {agent_id} 不在花名册中")))?;
-        let (prompt, prompt_bound) = compose_prompt(conn, instruction, &agent, Stage::Discuss, None, &topic)?;
+        let (prompt, prompt_bound) = compose_prompt(conn, instruction, &agent, Stage::Discuss, None, &topic, None)?;
         let run_id = insert_run(conn, &agent, "discuss", &instruction.id, None, prompt_bound, false)?;
         specs.push(spec(run_id, agent.id, &instruction.id, None, "discuss", prompt, prompt_bound, false));
     }
@@ -568,17 +631,34 @@ fn schedule_execute(conn: &Connection, instruction: &Instruction) -> AppResult<V
     let mut stored = load_snapshot(&instruction.context_snapshot_json)?;
     let elevated = stored.elevated_task.as_deref() == Some(task.id.as_str());
     let elevated_reason = if elevated { stored.elevated_reason.clone() } else { None };
+    let rework_feedback = if stored.rework_task.as_deref() == Some(task.id.as_str()) {
+        stored.rework_feedback.clone()
+    } else {
+        None
+    };
+    let mut snapshot_changed = false;
     if elevated {
         // 只消费一次：这一回合无论成败，下次都不再自动提权。
         stored.elevated_task = None;
         stored.elevated_reason = None;
+        snapshot_changed = true;
+    }
+    if rework_feedback.is_some() {
+        stored.rework_task = None;
+        stored.rework_feedback = None;
+        snapshot_changed = true;
+    }
+    if snapshot_changed {
         save_snapshot(conn, &instruction.id, &stored)?;
     }
     let mut prompt_agent = assignee.clone();
     if crate::execution_permissions::isolated_elevation(&assignee.cli, assignee.execution_permission.as_deref(), "execute", elevated) {
         prompt_agent.session_id = None;
     }
-    let (mut prompt, bound) = compose_prompt(conn, instruction, &prompt_agent, Stage::Execute, Some(&task), "")?;
+    let (mut prompt, bound) = compose_prompt(conn, instruction, &prompt_agent, Stage::Execute, Some(&task), "", None)?;
+    if let Some(feedback) = rework_feedback.as_deref().filter(|text| !text.trim().is_empty()) {
+        prompt.push_str(&format!("\n\n# 返工意见\n组长验收打回了该任务，请按以下意见修改后再汇报：\n{}", feedback.trim()));
+    }
     if elevated {
         prompt.push_str(&format!(
             "\n\n# 权限提权\n上一个回合因权限被拒：{}。本回合已按用户授权使用最高权限，请继续完成原任务；\
@@ -683,9 +763,9 @@ fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instruction, agen
             remember_agent(&tx, run, agent, outcome)?;
             tx.commit()?;
         }
-        ActionKind::Reply { .. } => {
+        ActionKind::Reply { message } => {
             let tx = conn.unchecked_transaction()?;
-            save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
+            save_speech(&tx, instruction, agent, &run.id, reply_speech(&parsed.speech, &message))?;
             if let Some(notice) = leftover_notice(&instructions::list_tasks(&tx, &instruction.id)?) {
                 messages::insert(&tx, &instruction.project_id, "system", None, "system", &notice)?;
             }
@@ -716,10 +796,10 @@ fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instruction, agen
             remember_agent(&tx, run, agent, outcome)?;
             tx.commit()?;
         }
-        ActionKind::Rework { task_id, .. } => {
+        ActionKind::Rework { task_id, feedback } => {
             let tx = conn.unchecked_transaction()?;
             save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
-            queue_rework(&tx, instruction, &task_id)?;
+            queue_rework(&tx, instruction, &task_id, &feedback)?;
             finish_run(&tx, &run.id, outcome, "ok")?;
             remember_agent(&tx, run, agent, outcome)?;
             tx.commit()?;
@@ -731,11 +811,15 @@ fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instruction, agen
 /// 组长的回复不符合指令协议。第一次把具体错误发回去重发；补救额度用过之后展示原文并等待用户。
 fn protocol_failed(conn: &Connection, run: &RunRow, instruction: &Instruction, agent: &Agent, outcome: &RunOutcome, reason: &str) -> AppResult<()> {
     let tx = conn.unchecked_transaction()?;
-    let used = previous_remedy(&tx, &instruction.id, &agent.id, Some(&run.id))?.is_some();
+    let used = run.protocol_retry;
     let corrections = protocol_corrections_used(&tx, &instruction.id)?;
     // CLI 回合本身是成功的，组长已经在会话里看过这些消息，游标照常推进。
     remember_agent(&tx, run, agent, outcome)?;
     if !used && corrections < PROTOCOL_CORRECTIONS_PER_INSTRUCTION {
+        let mut snap = load_snapshot(&instruction.context_snapshot_json)?;
+        snap.protocol_remedy_phase = Some(instruction.phase.clone());
+        snap.protocol_remedy_reason = Some(reason.to_string());
+        save_snapshot(&tx, &instruction.id, &snap)?;
         finish_run_with(&tx, &run.id, outcome, "failed", &format!("{PROTOCOL_REMEDY}{reason}"))?;
         tx.commit()?;
         return Ok(());
@@ -919,6 +1003,7 @@ fn compose_prompt(
     stage: Stage,
     current: Option<&TaskRecord>,
     topic: &str,
+    protocol_error: Option<&str>,
 ) -> AppResult<(String, i64)> {
     let project = projects::get(conn, &instruction.project_id)?;
     let rules = rules::list(Path::new(&project.folder_path))?;
@@ -978,15 +1063,13 @@ fn compose_prompt(
         _ => prompts::build_leader_prompt(stage, &snapshot)?,
     };
     let mut prompt = prompt;
-    // 只有组长回合会留下协议纠错的标记。
-    if let Some(error) = previous_remedy(conn, &instruction.id, &agent.id, None)? {
-        if let Some(reason) = error.strip_prefix(PROTOCOL_REMEDY) {
-            prompt.push_str(&format!(
-                "\n\n# 协议纠错\n你上一条回复没有被执行，原因：{reason}\n\
+    // 只有组长回合会带入当前阶段待消费的协议纠错原因。
+    if let Some(reason) = protocol_error {
+        prompt.push_str(&format!(
+            "\n\n# 协议纠错\n你上一条回复没有被执行，原因：{reason}\n\
 请重新给出完整的回复：先写发言，末尾带且只带一个闭合的 imates 代码块，内容是当前阶段允许的一个 JSON 指令。\n\
 这是唯一一次重发机会。"
-            ));
-        }
+        ));
     }
     Ok((prompt, bound))
 }
@@ -1023,7 +1106,7 @@ fn rework_limit(conn: &Connection, instruction: &Instruction, task_id: Option<&s
 }
 
 /// 普通验收和暂存动作共用同一个写入条件，避免让调度器拿不到已重排的任务。
-fn queue_rework(conn: &Connection, instruction: &Instruction, task_id: &str) -> AppResult<()> {
+fn queue_rework(conn: &Connection, instruction: &Instruction, task_id: &str, feedback: &str) -> AppResult<()> {
     let changed = conn.execute(
         "UPDATE tasks SET status = 'pending', rework_count = rework_count + 1, finished_at = NULL \
          WHERE id = ?1 AND instruction_id = ?2 \
@@ -1034,8 +1117,20 @@ fn queue_rework(conn: &Connection, instruction: &Instruction, task_id: &str) -> 
     if changed != 1 {
         return Err(invalid("返工任务已不可执行，请按当前批次重新验收"));
     }
+    let trimmed = feedback.trim();
+    if !trimmed.is_empty() {
+        let fresh = instructions::get(conn, &instruction.id)?;
+        let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
+        snap.rework_task = Some(task_id.to_string());
+        snap.rework_feedback = Some(trimmed.to_string());
+        save_snapshot(conn, &instruction.id, &snap)?;
+    }
     set_phase(conn, &instruction.id, "execute")?;
     set_project_status(conn, &instruction.project_id, "executing")
+}
+
+fn reply_speech<'a>(speech: &'a str, message: &'a str) -> &'a str {
+    if speech.trim().is_empty() { message } else { speech }
 }
 
 fn replacement_limits(conn: &Connection, instruction_id: &str) -> AppResult<Vec<ReplacementLimit>> {
@@ -1120,10 +1215,28 @@ fn persona_mark(persona: &str) -> String {
 }
 
 fn insert_run(conn: &Connection, agent: &Agent, mode: &str, instruction_id: &str, task_id: Option<&str>, bound: i64, elevated: bool) -> AppResult<String> {
+    insert_run_with(conn, agent, mode, instruction_id, task_id, bound, elevated, false)
+}
+
+fn insert_run_with(
+    conn: &Connection,
+    agent: &Agent,
+    mode: &str,
+    instruction_id: &str,
+    task_id: Option<&str>,
+    bound: i64,
+    elevated: bool,
+    protocol_retry: bool,
+) -> AppResult<String> {
     let id = new_id();
-    // 不记录提示词本身，只记录回合结束时要用的两项事实。
+    // 不记录提示词本身，只记录回合结束时要用的事实快照。
     let command = serde_json::json!({
-        "source": "orchestrator", "mode": mode, "messageBound": bound, "personaMark": persona_mark(&agent.persona),
+        "source": "orchestrator",
+        "mode": mode,
+        "messageBound": bound,
+        "personaMark": persona_mark(&agent.persona),
+        "isLeader": agent.is_leader,
+        "protocolRetry": protocol_retry,
     }).to_string();
     conn.execute(
         "INSERT INTO runs (id, agent_id, mode, command, started_at, status, instruction_id, task_id, elevated) \
@@ -1147,8 +1260,9 @@ fn finish_run(conn: &Connection, run_id: &str, outcome: &RunOutcome, status: &st
     Ok(())
 }
 
-/// 自动补救过的 run 用这个前缀标在 error 里。额度是否用过从上一条 run 判断，不另存状态。
+/// 自动补救过的 run 用这个前缀标在 error 里。会话重建和协议纠错按各自前缀区分。
 const REMEDY_PREFIX: &str = "自动补救：";
+const SESSION_REMEDY: &str = "自动补救：会话不可用，已清空并重开一次";
 const PROTOCOL_REMEDY: &str = "自动补救：协议错误：";
 /// 每条指令的免费协议纠错次数。超出后不再重发，避免格式问题吃掉工作额度。
 const PROTOCOL_CORRECTIONS_PER_INSTRUCTION: i64 = 3;
@@ -1169,16 +1283,16 @@ fn finish_run_with(conn: &Connection, run_id: &str, outcome: &RunOutcome, status
     finish_run(conn, run_id, &noted, status)
 }
 
-/// 这个成员在这条指令里最近一条已结束的 run 如果是一次自动补救，返回它的说明。
-/// 返回 Some 表示当前这个逻辑回合的补救额度已经用掉。
-fn previous_remedy(conn: &Connection, instruction_id: &str, agent_id: &str, except_run: Option<&str>) -> AppResult<Option<String>> {
+/// 这个成员在这条指令里最近一条已结束的 run 是否是会话重建补救。
+/// 只看会话重建前缀，避免与协议纠错互相剥夺额度。
+fn previous_session_remedy(conn: &Connection, instruction_id: &str, agent_id: &str, except_run: Option<&str>) -> AppResult<Option<String>> {
     let error: Option<Option<String>> = conn.query_row(
         "SELECT error FROM runs WHERE instruction_id = ?1 AND agent_id = ?2 AND status <> 'running' \
          AND (?3 IS NULL OR id <> ?3) ORDER BY rowid DESC LIMIT 1",
         params![instruction_id, agent_id, except_run],
         |row| row.get(0),
     ).optional()?;
-    Ok(error.flatten().filter(|text| text.starts_with(REMEDY_PREFIX)))
+    Ok(error.flatten().filter(|text| text == SESSION_REMEDY || (text.starts_with(REMEDY_PREFIX) && !text.starts_with(PROTOCOL_REMEDY))))
 }
 
 fn load_run(conn: &Connection, run_id: &str) -> AppResult<RunRow> {
@@ -1199,6 +1313,8 @@ fn load_run(conn: &Connection, run_id: &str) -> AppResult<RunRow> {
                 // 旧记录没有这两项：上界按 0 处理（游标只增不减），人设标记留空（不会清除待更新标记）。
                 message_bound: facts["messageBound"].as_i64().unwrap_or(0),
                 persona_mark: facts["personaMark"].as_str().unwrap_or_default().to_string(),
+                is_leader: facts["isLeader"].as_bool(),
+                protocol_retry: facts["protocolRetry"].as_bool().unwrap_or(false),
             })
         },
     )
@@ -1334,6 +1450,7 @@ fn arm_next_input(conn: &Connection, instruction: &Instruction) -> AppResult<()>
     let message = messages::get(conn, input.message_id)?;
     let fresh = instructions::get(conn, &instruction.id)?;
     let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
+    let cleared_remedy = snap.protocol_remedy_phase.take().is_some() | snap.protocol_remedy_reason.take().is_some();
     // 点名与普通补充都要记住当前阶段；暂存的组长动作仍由自身阶段负责恢复。
     if snap.stashed_text.is_none() && fresh.resume_phase.is_none() && !matches!(fresh.phase.as_str(), "intervention" | "direct") {
         conn.execute(
@@ -1347,6 +1464,9 @@ fn arm_next_input(conn: &Connection, instruction: &Instruction) -> AppResult<()>
         save_snapshot(conn, &instruction.id, &snap)?;
         set_phase(conn, &instruction.id, "direct")?;
         return Ok(());
+    }
+    if cleared_remedy {
+        save_snapshot(conn, &instruction.id, &snap)?;
     }
     conn.execute(
         "UPDATE instructions SET wait_reason = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1405,65 +1525,75 @@ fn apply_intervention(
     parsed: &protocol::ParsedLeaderTurn,
 ) -> AppResult<()> {
     let tx = conn.unchecked_transaction()?;
-    save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
+    let speech = match &parsed.action.kind {
+        ActionKind::Reply { message } => reply_speech(&parsed.speech, message),
+        _ => &parsed.speech,
+    };
+    save_speech(&tx, instruction, agent, &run.id, speech)?;
     finish_run(&tx, &run.id, outcome, "ok")?;
     remember_agent(&tx, run, agent, outcome)?;
-    tx.commit()?;
     match (&parsed.action.kind, parsed.action.disposition) {
-        (ActionKind::Reply { .. }, Some(protocol::Disposition::Continue)) => continue_instruction(conn, instruction),
-        (ActionKind::Reply { .. }, Some(protocol::Disposition::End)) => end_instruction(conn, instruction),
+        (ActionKind::Reply { .. }, Some(protocol::Disposition::Continue)) => continue_instruction_in(&tx, instruction)?,
+        (ActionKind::Reply { .. }, Some(protocol::Disposition::End)) => end_instruction(&tx, instruction)?,
         (ActionKind::Assign { decision, tasks }, Some(protocol::Disposition::Replace)) => {
-            replace_batch(conn, instruction, agent, &run.id, decision, tasks)
+            replace_batch(&tx, instruction, agent, &run.id, decision, tasks)?;
         }
         _ => {
+            // 事务回滚避免在非法干预响应时误把 run 标成 ok；随后交由调用方或此处等待用户。
+            drop(tx);
             mark_waiting(conn, instruction, "干预阶段只接受 reply+continue、reply+end 或 assign+replace")?;
-            Err(invalid("干预阶段只接受 reply+continue、reply+end 或 assign+replace"))
+            return Err(invalid("干预阶段只接受 reply+continue、reply+end 或 assign+replace"));
         }
     }
+    tx.commit()?;
+    Ok(())
 }
 
-fn continue_instruction(conn: &Connection, instruction: &Instruction) -> AppResult<()> {
-    if has_queued(conn, &instruction.id)? {
-        let fresh = instructions::get(conn, &instruction.id)?;
-        return arm_next_input(conn, &fresh);
+fn continue_instruction_in(tx: &Connection, instruction: &Instruction) -> AppResult<()> {
+    if has_queued(tx, &instruction.id)? {
+        let fresh = instructions::get(tx, &instruction.id)?;
+        return arm_next_input(tx, &fresh);
     }
-    let fresh = instructions::get(conn, &instruction.id)?;
+    let fresh = instructions::get(tx, &instruction.id)?;
     let snap = load_snapshot(&fresh.context_snapshot_json)?;
     if let Some(text) = snap.stashed_text.clone() {
         let phase = snap.stashed_phase.clone().unwrap_or_else(|| fresh.phase.clone());
         let stashed_run_id = snap.stashed_run_id.clone();
-        let roster = agents::list(conn, &fresh.project_id)?;
+        let roster = agents::list(tx, &fresh.project_id)?;
         let target = rework_target_id(&text);
-        let task = rework_limit(conn, &fresh, target.as_deref())?;
+        let task = rework_limit(tx, &fresh, target.as_deref())?;
         let guard = instruction_limits(&fresh)?;
         let limits = LimitContext {
             discuss_rounds: fresh.discuss_rounds.max(0) as u32,
             discuss_round_limit: guard.discuss_rounds, rework_limit: guard.reworks_per_task, task,
-            replacement_tasks: replacement_limits(conn, &fresh.id)?,
+            replacement_tasks: replacement_limits(tx, &fresh.id)?,
         };
         let parsed = parse_final(&text, protocol_phase(&phase), &roster, &limits);
-        let tx = conn.unchecked_transaction()?;
-        clear_stash(&tx, &fresh.id)?;
-        tx.execute("UPDATE instructions SET resume_phase = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), fresh.id])?;
-        match &parsed {
-            Ok(protocol::ParsedLeaderTurn { action: protocol::ProtocolAction { kind: ActionKind::Rework { task_id, .. }, .. }, .. }) => {
-                queue_rework(&tx, &fresh, task_id)?;
-                return Ok(tx.commit()?);
+        match parsed {
+            Ok(protocol::ParsedLeaderTurn { action: protocol::ProtocolAction { kind: ActionKind::Rework { task_id, feedback }, .. }, .. }) => {
+                clear_stash(tx, &fresh.id)?;
+                tx.execute("UPDATE instructions SET resume_phase = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), fresh.id])?;
+                return queue_rework(tx, &fresh, &task_id, &feedback);
             }
             Err(error) if phase == "review" && target.is_some() => {
                 // 暂存期间验收目标可能失效，重新验收当前批次并保留旧任务事实。
-                set_phase(&tx, &fresh.id, "review")?;
-                set_project_status(&tx, &fresh.project_id, "discussing")?;
-                messages::insert(&tx, &fresh.project_id, "system", None, "system",
+                clear_stash(tx, &fresh.id)?;
+                tx.execute("UPDATE instructions SET resume_phase = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), fresh.id])?;
+                set_phase(tx, &fresh.id, "review")?;
+                set_project_status(tx, &fresh.project_id, "discussing")?;
+                messages::insert(tx, &fresh.project_id, "system", None, "system",
                     &format!("暂存返工未执行，组长将重新验收。{error}"))?;
-                return Ok(tx.commit()?);
+                return Ok(());
             }
-            _ => {}
+            Ok(valid) => {
+                clear_stash(tx, &fresh.id)?;
+                tx.execute("UPDATE instructions SET resume_phase = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), fresh.id])?;
+                return replay_action(tx, &fresh, valid, stashed_run_id.as_deref());
+            }
+            Err(error) => return Err(error),
         }
-        tx.commit()?;
-        return replay_action(conn, &fresh, parsed?, stashed_run_id.as_deref());
     }
-    restore_phase(conn, &fresh)
+    restore_phase(tx, &fresh)
 }
 
 fn end_instruction(conn: &Connection, instruction: &Instruction) -> AppResult<()> {
@@ -1503,7 +1633,7 @@ fn replace_batch(
         detail: task.detail.clone(),
         replaces_task_id: task.replaces_task_id.clone(),
     }).collect();
-    let inserted = instructions::insert_batch(conn, &instruction.id, Some(&agent.id), decision, &batch)?;
+    let inserted = instructions::insert_batch_in(conn, &instruction.id, Some(&agent.id), decision, &batch)?;
     messages::set_run(conn, inserted.decision_message_id, run_id)?;
     // 替换已消费旧干预目标；之后的插话或点名从新批次的实际阶段重新保存。
     conn.execute(
@@ -1524,14 +1654,21 @@ fn replay_action(conn: &Connection, instruction: &Instruction, parsed: protocol:
                 detail: task.detail,
                 replaces_task_id: task.replaces_task_id,
             }).collect();
-            let inserted = instructions::insert_batch(conn, &instruction.id, Some(&leader.id), &decision, &batch)?;
+            let inserted = instructions::insert_batch_in(conn, &instruction.id, Some(&leader.id), &decision, &batch)?;
             if let Some(run_id) = run_id {
                 messages::set_run(conn, inserted.decision_message_id, run_id)?;
             }
             set_phase(conn, &instruction.id, "execute")?;
             set_project_status(conn, &instruction.project_id, "executing")
         }
-        ActionKind::Reply { .. } => {
+        ActionKind::Reply { message } => {
+            if parsed.speech.trim().is_empty() && !message.trim().is_empty() {
+                if let Some(run_id) = run_id {
+                    save_speech(conn, instruction, &leader, run_id, &message)?;
+                } else {
+                    messages::insert(conn, &instruction.project_id, "agent", Some(&leader.id), "discussion", message.trim())?;
+                }
+            }
             if let Some(notice) = leftover_notice(&instructions::list_tasks(conn, &instruction.id)?) {
                 messages::insert(conn, &instruction.project_id, "system", None, "system", &notice)?;
             }
@@ -1560,7 +1697,16 @@ fn replay_action(conn: &Connection, instruction: &Instruction, parsed: protocol:
 
 fn restore_phase(conn: &Connection, instruction: &Instruction) -> AppResult<()> {
     let fresh = instructions::get(conn, &instruction.id)?;
-    let phase = fresh.resume_phase.clone().filter(|phase| phase != "intervention" && phase != "direct").unwrap_or_else(|| {
+    let resumed = fresh.resume_phase.clone().filter(|phase| phase != "intervention" && phase != "direct");
+    if fresh.kind == "direct" && resumed.is_none() {
+        let now = now_ms();
+        conn.execute(
+            "UPDATE instructions SET status = 'completed', resume_phase = NULL, finished_at = ?1, updated_at = ?1 WHERE id = ?2",
+            params![now, instruction.id],
+        )?;
+        return set_project_status(conn, &instruction.project_id, "idle");
+    }
+    let phase = resumed.unwrap_or_else(|| {
         if matches!(fresh.phase.as_str(), "intervention" | "direct") { "triage".to_string() } else { fresh.phase.clone() }
     });
     conn.execute(
@@ -3158,5 +3304,131 @@ mod tests {
         apply_outcome(&conn, &rebuilt.run_id, &ok_text("第一步完成")).unwrap();
         assert_eq!(instructions::get_task(&conn, &task_id).unwrap().status, "done");
         assert!(rebuild_turn(&conn, &rebuilt.run_id, &dead_session("member-session")).unwrap().is_none(), "已结束的 run 不重建");
+    }
+
+    #[test]
+    fn fail_launch_reverts_running_task_to_pending() {
+        let (conn, project_id, _) = setup(&["前端"]);
+        start_team(&conn, &project_id);
+        let leader = advance(&conn, &project_id).unwrap();
+        let assign = fence("派工。", r#"{"action":"assign","decision":"做一步","tasks":[{"to":"前端","title":"第一步","detail":"做第一步"}]}"#);
+        apply_outcome(&conn, &leader[0].run_id, &ok_text(&assign)).unwrap();
+        let exec = advance(&conn, &project_id).unwrap();
+        let task_id = exec[0].task_id.clone().unwrap();
+        assert_eq!(instructions::get_task(&conn, &task_id).unwrap().status, "running");
+
+        fail_launch(&conn, &exec[0].run_id, "CLI 不可用").unwrap();
+        assert_eq!(crate::store::runs::get(&conn, &exec[0].run_id).unwrap().status, "failed");
+        assert_eq!(instructions::get_task(&conn, &task_id).unwrap().status, "pending", "未真正启动的任务应退回 pending");
+    }
+
+    #[test]
+    fn rebuild_turn_preserves_elevation_and_prompt_section() {
+        let (conn, project_id, agents) = setup(&["前端"]);
+        // 把成员改成 codex（isolated_elevation 为 false，会沿用旧会话，可触发死会话重建）
+        conn.execute("UPDATE agents SET cli = 'codex', session_id = 'codex-thread-1' WHERE id = ?1", [&agents[1].id]).unwrap();
+        start_team(&conn, &project_id);
+        let leader = advance(&conn, &project_id).unwrap();
+        let assign = fence("派工。", r#"{"action":"assign","decision":"写文件","tasks":[{"to":"前端","title":"写配置","detail":"写入配置"}]}"#);
+        apply_outcome(&conn, &leader[0].run_id, &ok_text(&assign)).unwrap();
+        let first = advance(&conn, &project_id).unwrap();
+        let task_id = first[0].task_id.clone().unwrap();
+        // 首次受阻并等待授权
+        let mut denied = ok_text("写入被沙箱拒绝");
+        denied.denial = Some(crate::adapters::Denial {
+            tool: "命令".into(), detail: "Permission denied".into(), source: crate::adapters::DenialSource::Adapter,
+        });
+        apply_outcome(&conn, &first[0].run_id, &denied).unwrap();
+        assert_eq!(instructions::get_task(&conn, &task_id).unwrap().status, "blocked");
+        authorize_blocked_task(&conn, &task_id).unwrap();
+        agents::set_session(&conn, &agents[1].id, Some("codex-thread-1")).unwrap();
+        let elevated_turn = advance(&conn, &project_id).unwrap();
+        assert!(elevated_turn[0].elevated, "授权后的回合应带 elevated=true");
+
+        let rebuilt = rebuild_turn(&conn, &elevated_turn[0].run_id, &dead_session("codex-thread-1")).unwrap().expect("应重建提权回合");
+        assert!(rebuilt.elevated, "重建后必须保留提权标志");
+        assert!(rebuilt.prompt.contains("# 权限提权"), "重建提示词必须保留提权段落");
+        let saved_elevated: bool = conn.query_row("SELECT elevated FROM runs WHERE id = ?1", [&rebuilt.run_id], |r| r.get(0)).unwrap();
+        assert!(saved_elevated);
+    }
+
+    #[test]
+    fn direct_instruction_intervention_continue_completes_instead_of_triage() {
+        let (conn, project_id, agents) = setup(&["前端"]);
+        let msg = messages::insert(&conn, &project_id, "user", None, "chat", "@前端 帮我检查日志").unwrap();
+        let inst = open_direct_instruction(&conn, &project_id, msg.id, &agents[1].id).unwrap();
+        queue_user_text(&conn, &project_id, "顺便确认一下端口").unwrap();
+        finish_direct_instruction(&conn, &inst.id, true).unwrap();
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().status, "running");
+
+        let intervention = advance(&conn, &project_id).unwrap();
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().phase, "intervention");
+        let cont = fence("端口正常。", r#"{"action":"reply","disposition":"continue","message":"端口正常"}"#);
+        apply_outcome(&conn, &intervention[0].run_id, &ok_text(&cont)).unwrap();
+        let done = instructions::get(&conn, &inst.id).unwrap();
+        assert_eq!(done.status, "completed", "直接点名干预后选 continue 应直接完成，不切入 triage");
+        assert_eq!(projects::get(&conn, &project_id).unwrap().status, "idle");
+    }
+
+    #[test]
+    fn reply_uses_message_when_speech_empty_and_rework_injects_feedback() {
+        let (conn, project_id, _) = setup(&["前端"]);
+        start_team(&conn, &project_id);
+        let leader = advance(&conn, &project_id).unwrap();
+        let assign = fence("派工。", r#"{"action":"assign","decision":"写代码","tasks":[{"to":"前端","title":"写模块","detail":"实现模块"}]}"#);
+        apply_outcome(&conn, &leader[0].run_id, &ok_text(&assign)).unwrap();
+        let exec = advance(&conn, &project_id).unwrap();
+        let task_id = exec[0].task_id.clone().unwrap();
+        apply_outcome(&conn, &exec[0].run_id, &ok_text("已提交初版")).unwrap();
+        let review = advance(&conn, &project_id).unwrap();
+        let rework = fence("打回重做。", &format!(r#"{{"action":"rework","task_id":"{task_id}","feedback":"请补齐边界单测并修复空指针"}}"#));
+        apply_outcome(&conn, &review[0].run_id, &ok_text(&rework)).unwrap();
+        let second_exec = advance(&conn, &project_id).unwrap();
+        assert!(second_exec[0].prompt.contains("# 返工意见"));
+        assert!(second_exec[0].prompt.contains("请补齐边界单测并修复空指针"));
+
+        apply_outcome(&conn, &second_exec[0].run_id, &ok_text("已补齐单测")).unwrap();
+        let final_review = advance(&conn, &project_id).unwrap();
+        // 围栏前无发言，仅在 JSON message 中给答复
+        let reply_only = "```imates\n{\"action\":\"reply\",\"message\":\"全部交付验收通过\"}\n```";
+        apply_outcome(&conn, &final_review[0].run_id, &ok_text(reply_only)).unwrap();
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap(), None);
+        assert!(messages::list(&conn, &project_id, None, 30).unwrap().iter().any(|m| m.content == "全部交付验收通过"));
+    }
+
+    #[test]
+    fn protocol_remedy_does_not_leak_across_phases() {
+        let (conn, project_id, _) = setup(&["前端"]);
+        start_team(&conn, &project_id);
+        let first = advance(&conn, &project_id).unwrap();
+        apply_outcome(&conn, &first[0].run_id, &ok_text("triage 漏写指令块")).unwrap();
+        // 在重发前用户插话，切到 intervention 阶段
+        queue_user_text(&conn, &project_id, "改个方向").unwrap();
+        let intervention = advance(&conn, &project_id).unwrap();
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap().unwrap().phase, "intervention");
+        assert!(!intervention[0].prompt.contains("# 协议纠错"), "旧阶段的协议纠错不得泄漏到干预阶段");
+        // 干预阶段首次协议错仍应有一次纠错机会，而不是直接被旧阶段剥夺
+        apply_outcome(&conn, &intervention[0].run_id, &ok_text("干预阶段首次忘写指令块")).unwrap();
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap().unwrap().status, "running");
+    }
+
+    #[test]
+    fn failed_stashed_replay_preserves_stash_and_does_not_mark_run_ok() {
+        let (conn, project_id, agents) = setup(&["前端"]);
+        start_team(&conn, &project_id);
+        let leader = advance(&conn, &project_id).unwrap();
+        // 用户插话，导致组长包含 assign 的合法输出被暂存
+        queue_user_text(&conn, &project_id, "等等，先确认一下").unwrap();
+        let assign = fence("准备派工。", r#"{"action":"assign","decision":"派给前端","tasks":[{"to":"前端","title":"写页面","detail":"写页面"}]}"#);
+        apply_outcome(&conn, &leader[0].run_id, &ok_text(&assign)).unwrap();
+        // 模拟在干预前成员被删除，导致重放暂存 assign 时成员无效失败
+        conn.execute("DELETE FROM agents WHERE id = ?1", [&agents[1].id]).unwrap();
+        let intervention = advance(&conn, &project_id).unwrap();
+        let cont = fence("继续原计划。", r#"{"action":"reply","disposition":"continue","message":"继续"}"#);
+        assert!(apply_outcome(&conn, &intervention[0].run_id, &ok_text(&cont)).is_err());
+        // 事务已整体回滚：run 仍为 running，暂存文本未被销毁
+        assert_eq!(crate::store::runs::get(&conn, &intervention[0].run_id).unwrap().status, "running");
+        let inst = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
+        assert!(load_snapshot(&inst.context_snapshot_json).unwrap().stashed_text.is_some());
     }
 }

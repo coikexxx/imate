@@ -60,9 +60,10 @@ interface Props {
   mention?: string;
   onMentionUsed?: () => void;
   onFinished?: () => void;
+  onStatusChange?: (status: ProjectStatus) => void;
 }
 
-export function ChatPanel({ projectId, agents, folderExists, mention, onMentionUsed, onFinished }: Props) {
+export function ChatPanel({ projectId, agents, folderExists, mention, onMentionUsed, onFinished, onStatusChange }: Props) {
   const state = useStore(projectStore);
   const [input, setInput] = useState("");
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -75,25 +76,38 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
   const [acting, setActing] = useState(false);
   const [allowElevated, setAllowElevated] = useState(false);
   const sendPending = useRef(false);
+  const refreshSeq = useRef(0);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const messagesBox = useRef<HTMLDivElement>(null);
+  const stickToBottom = useRef(true);
+  const pendingScrollAnchor = useRef<{ height: number; top: number } | null>(null);
+  const lastTailId = useRef<number | null>(null);
+
+  function syncProjectStatus(status: ProjectStatus) {
+    setProjectStatus(status);
+    onStatusChange?.(status);
+  }
 
   useEffect(() => {
     let disposed = false;
     setReady(false);
+    stickToBottom.current = true;
+    pendingScrollAnchor.current = null;
+    lastTailId.current = null;
     projectStore.getState().beginHydrate(projectId);
     const subscription = attachProjectEvents(api.listenProjectEvent, (name, payload) => {
       projectStore.getState().applyEvent(name, payload);
       if (name === "run:finished" && payload.projectId === projectId && !("replacement" in payload && payload.replacement)) {
         onFinished?.();
+        const seq = ++refreshSeq.current;
         Promise.all([api.getProjectRuntime(projectId), api.getProject(projectId), api.listInstructions(projectId)])
           .then(async ([runtime, detail, found]) => {
-            if (disposed || projectStore.getState().projectId !== projectId) return;
+            if (disposed || seq !== refreshSeq.current || projectStore.getState().projectId !== projectId) return;
             projectStore.setState({ cleanupRequired: runtime.cleanupRequired });
             const current = found[0] ?? null;
             const taskPage = current ? await api.listTasks(current.id) : [];
-            if (disposed || projectStore.getState().projectId !== projectId) return;
-            setProjectStatus(detail.project.status);
+            if (disposed || seq !== refreshSeq.current || projectStore.getState().projectId !== projectId) return;
+            syncProjectStatus(detail.project.status);
             setInstruction(current);
             projectStore.getState().setTasks(projectId, taskPage);
           })
@@ -102,6 +116,7 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
           });
       }
     });
+    const initSeq = ++refreshSeq.current;
     subscription.ready
       .then(async () => {
         const [history, runtime, detail, found, elevation] = await Promise.all([
@@ -117,9 +132,11 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
         if (disposed) return;
         projectStore.getState().hydrate(projectId, history, runtime);
         setHasMore(history.length === 50);
-        setProjectStatus(detail.project.status);
-        setInstruction(current);
-        projectStore.getState().setTasks(projectId, taskPage);
+        if (initSeq === refreshSeq.current) {
+          syncProjectStatus(detail.project.status);
+          setInstruction(current);
+          projectStore.getState().setTasks(projectId, taskPage);
+        }
         setAllowElevated(elevation);
         setReady(true);
       })
@@ -145,7 +162,17 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
 
   useEffect(() => {
     const box = messagesBox.current;
-    if (box && box.scrollHeight > box.clientHeight) {
+    if (!box) return;
+    const anchor = pendingScrollAnchor.current;
+    if (anchor) {
+      pendingScrollAnchor.current = null;
+      box.scrollTop = box.scrollHeight - anchor.height + anchor.top;
+      return;
+    }
+    const tailId = state.messages.length > 0 ? state.messages[state.messages.length - 1].id : null;
+    const initialLoad = lastTailId.current === null && tailId !== null;
+    lastTailId.current = tailId;
+    if ((initialLoad || stickToBottom.current) && box.scrollHeight > box.clientHeight) {
       box.scrollTop = box.scrollHeight;
     }
   }, [state.messages, state.streams, projectId]);
@@ -238,8 +265,13 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
   async function older() {
     setLoadingHistory(true);
     try {
+      const box = messagesBox.current;
       const page = await api.listMessages(projectId, visibleMessages[0]?.id ?? null);
       if (projectStore.getState().projectId !== projectId) return;
+      if (box && page.length > 0) {
+        pendingScrollAnchor.current = { height: box.scrollHeight, top: box.scrollTop };
+        stickToBottom.current = false;
+      }
       state.mergeHistory(projectId, page);
       setHasMore(page.length === 50);
     } catch (error) {
@@ -250,16 +282,19 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
   }
 
   async function refreshTeam() {
+    const seq = ++refreshSeq.current;
     const [detail, found] = await Promise.all([api.getProject(projectId), api.listInstructions(projectId)]);
-    if (projectStore.getState().projectId !== projectId) return;
+    if (seq !== refreshSeq.current || projectStore.getState().projectId !== projectId) return;
     const current = found[0] ?? null;
     const taskPage = current ? await api.listTasks(current.id) : [];
-    if (projectStore.getState().projectId !== projectId) return;
-    setProjectStatus(detail.project.status);
+    if (seq !== refreshSeq.current || projectStore.getState().projectId !== projectId) return;
+    syncProjectStatus(detail.project.status);
     setInstruction(current);
     projectStore.getState().setTasks(projectId, taskPage);
     const history = await api.listMessages(projectId);
-    if (projectStore.getState().projectId === projectId) projectStore.getState().mergeHistory(projectId, history);
+    if (seq === refreshSeq.current && projectStore.getState().projectId === projectId) {
+      projectStore.getState().mergeHistory(projectId, history);
+    }
   }
 
   async function resume(action: "retry" | "supplement" | "abandon", note?: string) {
@@ -317,18 +352,29 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
       await api.confirmRuntimeCleanup(runId);
       const runtime = await api.getProjectRuntime(projectId);
       const current = projectStore.getState();
-      if (current.projectId === projectId) current.hydrate(projectId, current.messages, runtime);
+      if (current.projectId === projectId) projectStore.setState({ cleanupRequired: runtime.cleanupRequired });
     } catch (error) {
       state.setError(String(error));
     }
   }
+
+  function handleMessagesScroll() {
+    const box = messagesBox.current;
+    if (!box) return;
+    stickToBottom.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  }
+
+  const canStop =
+    projectMatches &&
+    !stopping &&
+    (Boolean(state.activeRunId) || canQueue || projectStatus === "discussing" || projectStatus === "executing");
 
   const sender = (id: string | null, type: string) =>
     type === "user" ? "你" : type === "system" ? "系统" : agents.find((a) => a.id === id)?.name ?? "成员";
 
   return (
     <section className="studio-chat" aria-label="项目群聊">
-      <div ref={messagesBox} className="studio-messages" aria-live="polite">
+      <div ref={messagesBox} className="studio-messages" aria-live="polite" onScroll={handleMessagesScroll}>
         {hasMore && (
           <div className="mb-3 flex justify-center">
             <Button disabled={loadingHistory} onClick={older}>
@@ -544,7 +590,7 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
               <Button
                 variant="danger"
                 className="min-h-8 px-3 py-1 text-xs"
-                disabled={!projectMatches || !state.activeRunId || stopping}
+                disabled={!canStop}
                 onClick={stop}
               >
                 {stopping ? "正在停止…" : "停止"}

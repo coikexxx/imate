@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { sortIsoSceneItems } from "./officeSceneRenderer";
 import { DOORWAYS, FURNITURE, MEETING_SEATS, OFFICE_REGIONS, REST_SEATS, STUDIO_ROOM, WORK_SEATS } from "./studioMap";
 
 const walkable = (col: number, row: number) => STUDIO_ROOM.tiles[row * STUDIO_ROOM.cols + col] === 1;
@@ -103,5 +104,53 @@ describe("等轴测开放式工作室沙盘地图", () => {
         }),
       ).toBe(true);
     }
+  });
+
+  it("等轴测包围盒拓扑排序保证南侧长岛北侧 8 号位成员先画于桌后，南侧角色后画于桌前", () => {
+    const southIsland = FURNITURE.find((item) => item.kind === "deskIsland" && item.cols === 8);
+    expect(southIsland).toBeDefined();
+    const desk = southIsland!;
+    const seat7 = WORK_SEATS[7];
+    const seat6 = WORK_SEATS[6];
+
+    const sorted = sortIsoSceneItems([
+      {
+        id: "desk",
+        minCol: desk.col,
+        maxCol: desk.col + desk.cols,
+        minRow: desk.row,
+        maxRow: desk.row + desk.rows,
+        depth: desk.col + desk.cols * 0.55 + desk.row + desk.rows * 0.55,
+      },
+      {
+        id: "actor-seat7-north",
+        minCol: seat7.col + 0.2,
+        maxCol: seat7.col + 0.8,
+        minRow: seat7.row + 0.2,
+        maxRow: seat7.row + 0.8,
+        depth: seat7.col + 0.5 + seat7.row + 0.5 + 0.12,
+      },
+      {
+        id: "actor-south-west",
+        minCol: 6.2,
+        maxCol: 6.8,
+        minRow: 27.2,
+        maxRow: 27.8,
+        depth: 6.5 + 27.5 + 0.12,
+      },
+      {
+        id: "actor-seat6-south",
+        minCol: seat6.col + 0.2,
+        maxCol: seat6.col + 0.8,
+        minRow: seat6.row + 0.2,
+        maxRow: seat6.row + 0.8,
+        depth: seat6.col + 0.5 + seat6.row + 0.5 + 0.12,
+      },
+    ]);
+
+    const order = sorted.map((item) => item.id);
+    expect(order.indexOf("actor-seat7-north")).toBeLessThan(order.indexOf("desk"));
+    expect(order.indexOf("desk")).toBeLessThan(order.indexOf("actor-south-west"));
+    expect(order.indexOf("desk")).toBeLessThan(order.indexOf("actor-seat6-south"));
   });
 });
