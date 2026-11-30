@@ -138,7 +138,7 @@ mod integration_tests {
         let instruction = crate::store::instructions::insert_instruction(&conn, &project_id, source.id, "team", None, "triage").unwrap();
         let leader = agents::list(&conn, &project_id).unwrap().remove(0);
         let tasks = (0..2).map(|i| crate::store::instructions::NewTask {
-            assignee_agent_id: leader.id.clone(), title: format!("任务 {i}"), detail: "执行".into(), replaces_task_id: None,
+            assignee_agent_id: leader.id.clone(), title: format!("任务 {i}"), detail: "执行".into(), replaces_task_id: None, deliverables: None,
         }).collect::<Vec<_>>();
         let batch = crate::store::instructions::insert_batch(&conn, &instruction.id, Some(&leader.id), "按顺序执行", &tasks).unwrap();
         conn.execute("UPDATE instructions SET phase='execute' WHERE id=?1", [&instruction.id]).unwrap();
@@ -164,7 +164,7 @@ mod integration_tests {
         let instruction = orchestrator::begin_user_instruction(&conn, &project_id, "写入交付文件").unwrap();
         let leader = agents::list(&conn, &project_id).unwrap().remove(0);
         let tasks: Vec<_> = ["写文件", "检查文件"].into_iter().map(|title| instructions::NewTask {
-            assignee_agent_id: leader.id.clone(), title: title.into(), detail: "执行".into(), replaces_task_id: None,
+            assignee_agent_id: leader.id.clone(), title: title.into(), detail: "执行".into(), replaces_task_id: None, deliverables: None
         }).collect();
         let batch = instructions::insert_batch(&conn, &instruction.id, Some(&leader.id), "顺序执行", &tasks).unwrap();
         conn.execute("UPDATE instructions SET phase='execute' WHERE id=?1", [&instruction.id]).unwrap();
@@ -242,7 +242,7 @@ mod integration_tests {
             let instruction = orchestrator::begin_user_instruction(&conn, &project_id, "执行任务").unwrap();
             let leader = agents::list(&conn, &project_id).unwrap().remove(0);
             let batch = instructions::insert_batch(&conn, &instruction.id, Some(&leader.id), "执行", &[instructions::NewTask {
-                assignee_agent_id: leader.id.clone(), title: "任务".into(), detail: "写入".into(), replaces_task_id: None,
+                assignee_agent_id: leader.id.clone(), title: "任务".into(), detail: "写入".into(), replaces_task_id: None, deliverables: None
             }]).unwrap();
             let task_id = &batch.tasks[0].id;
             let turn = orchestrator::advance(&conn, &project_id).unwrap().remove(0);
@@ -309,7 +309,7 @@ mod integration_tests {
         let instruction = crate::store::instructions::insert_instruction(&conn, &project_id, source.id, "team", None, "triage").unwrap();
         let leader = agents::list(&conn, &project_id).unwrap().remove(0);
         let batch = crate::store::instructions::insert_batch(&conn, &instruction.id, Some(&leader.id), "校验", &[
-            crate::store::instructions::NewTask { assignee_agent_id: leader.id.clone(), title: "任务".into(), detail: "执行".into(), replaces_task_id: None },
+            crate::store::instructions::NewTask { assignee_agent_id: leader.id.clone(), title: "任务".into(), detail: "执行".into(), replaces_task_id: None , deliverables: None},
         ]).unwrap();
         conn.execute("UPDATE instructions SET phase='execute' WHERE id=?1", [&instruction.id]).unwrap();
         let turn = crate::orchestrator::advance(&conn, &project_id).unwrap().remove(0);
@@ -499,9 +499,9 @@ mod integration_tests {
                 Some(&agent.id),
                 "先做三步",
                 &[
-                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "正在写".into(), detail: "执行中".into(), replaces_task_id: None },
-                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "还没开始".into(), detail: "未启动".into(), replaces_task_id: None },
-                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "已经做完".into(), detail: "保持完成".into(), replaces_task_id: None },
+                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "正在写".into(), detail: "执行中".into(), replaces_task_id: None , deliverables: None},
+                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "还没开始".into(), detail: "未启动".into(), replaces_task_id: None , deliverables: None},
+                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "已经做完".into(), detail: "保持完成".into(), replaces_task_id: None , deliverables: None},
                 ],
             ).unwrap();
             conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?1", [&batch.tasks[0].id]).unwrap();
@@ -835,8 +835,8 @@ mod integration_tests {
                 Some(&agent.id),
                 "分两步",
                 &[
-                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "受阻步骤".into(), detail: "需要提权".into(), replaces_task_id: None },
-                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "后续步骤".into(), detail: "等第一步".into(), replaces_task_id: None },
+                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "受阻步骤".into(), detail: "需要提权".into(), replaces_task_id: None , deliverables: None},
+                    crate::store::instructions::NewTask { assignee_agent_id: agent.id.clone(), title: "后续步骤".into(), detail: "等第一步".into(), replaces_task_id: None , deliverables: None},
                 ],
             ).unwrap();
             conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?1", [&batch.tasks[0].id]).unwrap();

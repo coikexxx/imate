@@ -2,10 +2,55 @@
 //! 同一项目同时只能有一条 `running` 或 `waiting_user` 指令。
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
 use crate::store::{agents, messages, new_id, now_ms, projects};
+
+/// 任务声明的结构化交付契约，用于通用多领域产物门禁与审校核对。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskDeliverables {
+    /// 必须存在且非空的相对文件路径列表（最多 12 项，禁止绝对路径、`..` 与 `.imates/`）。
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// 要求在产物文本中出现的关键标题或章节关键词（最多 12 项）。
+    #[serde(default)]
+    pub required_headings: Vec<String>,
+    /// 面向组长与审校成员的验收标准条目（最多 10 条）。
+    #[serde(default)]
+    pub criteria: Vec<String>,
+    /// 可选：代码或自动化项目可附带的验证命令（最多 300 字符）。
+    #[serde(default)]
+    pub check_command: Option<String>,
+}
+
+impl TaskDeliverables {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+            && self.required_headings.is_empty()
+            && self.criteria.is_empty()
+            && self.check_command.as_deref().is_none_or(|c| c.trim().is_empty())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationCheck {
+    pub kind: String,
+    pub target: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskVerification {
+    pub passed: bool,
+    pub checked_at: i64,
+    pub checks: Vec<VerificationCheck>,
+    pub summary: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +106,8 @@ pub struct TaskRecord {
     pub instruction_id: Option<String>,
     pub batch_id: Option<String>,
     pub superseded_by_task_id: Option<String>,
+    pub deliverables: Option<TaskDeliverables>,
+    pub verification: Option<TaskVerification>,
 }
 
 /// 一批派工里的单项。`replaces_task_id` 指向同一指令里被替代的旧任务。
@@ -70,6 +117,7 @@ pub struct NewTask {
     pub title: String,
     pub detail: String,
     pub replaces_task_id: Option<String>,
+    pub deliverables: Option<TaskDeliverables>,
 }
 
 /// 一次派工事务的结果。失败时决议消息和任务都不会留下。
@@ -85,7 +133,8 @@ const INSTRUCTION_COLUMNS: &str = "id, project_id, source_message_id, kind, targ
      created_at, updated_at, finished_at, elevated_allowed";
 
 const TASK_COLUMNS: &str = "id, project_id, instruction_message_id, assignee_agent_id, title, detail, order_index, \
-     status, rework_count, report_message_id, created_at, finished_at, instruction_id, batch_id, superseded_by_task_id";
+     status, rework_count, report_message_id, created_at, finished_at, instruction_id, batch_id, superseded_by_task_id, \
+     deliverables_json, verification_json";
 
 const INPUT_COLUMNS: &str = "id, instruction_id, message_id, kind, target_agent_id, status, created_at, finished_at";
 
@@ -116,6 +165,8 @@ fn instruction_from_row(row: &Row) -> rusqlite::Result<Instruction> {
 }
 
 fn task_from_row(row: &Row) -> rusqlite::Result<TaskRecord> {
+    let deliverables_json: Option<String> = row.get(15)?;
+    let verification_json: Option<String> = row.get(16)?;
     Ok(TaskRecord {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -132,6 +183,8 @@ fn task_from_row(row: &Row) -> rusqlite::Result<TaskRecord> {
         instruction_id: row.get(12)?,
         batch_id: row.get(13)?,
         superseded_by_task_id: row.get(14)?,
+        deliverables: deliverables_json.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+        verification: verification_json.as_deref().and_then(|s| serde_json::from_str(s).ok()),
     })
 }
 
@@ -381,7 +434,20 @@ pub fn insert_batch_in(
         if assignee.project_id != instruction.project_id {
             return Err(invalid(format!("成员「{}」不属于该项目", assignee.name)));
         }
-        prepared.push((title.to_string(), detail.to_string(), assignee.id, task.replaces_task_id.clone()));
+        let deliverables_json = task
+            .deliverables
+            .as_ref()
+            .filter(|d| !d.is_empty())
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| invalid(format!("交付契约序列化失败：{error}")))?;
+        prepared.push((
+            title.to_string(),
+            detail.to_string(),
+            assignee.id,
+            task.replaces_task_id.clone(),
+            deliverables_json,
+        ));
     }
 
     let decision_message = messages::insert(
@@ -395,17 +461,17 @@ pub fn insert_batch_in(
     let batch_id = new_id();
     let now = now_ms();
     let mut task_ids = Vec::with_capacity(prepared.len());
-    for (index, (title, detail, assignee_id, _)) in prepared.iter().enumerate() {
+    for (index, (title, detail, assignee_id, _, deliverables_json)) in prepared.iter().enumerate() {
         let id = new_id();
         tx.execute(
             "INSERT INTO tasks (id, project_id, instruction_message_id, assignee_agent_id, title, detail, \
-             order_index, status, rework_count, created_at, instruction_id, batch_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?9, ?10)",
-            params![id, instruction.project_id, decision_message.id, assignee_id, title, detail, index as i64, now, instruction.id, batch_id],
+             order_index, status, rework_count, created_at, instruction_id, batch_id, deliverables_json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?9, ?10, ?11)",
+            params![id, instruction.project_id, decision_message.id, assignee_id, title, detail, index as i64, now, instruction.id, batch_id, deliverables_json],
         )?;
         task_ids.push(id);
     }
-    for (id, (_, _, _, replaces)) in task_ids.iter().zip(prepared.iter()) {
+    for (id, (_, _, _, replaces, _)) in task_ids.iter().zip(prepared.iter()) {
         if let Some(replaced_id) = replaces {
             supersede_in(tx, replaced_id, id)?;
         }
@@ -420,6 +486,21 @@ pub fn insert_batch_in(
         stored.push(get_task(tx, id)?);
     }
     Ok(InsertedBatch { batch_id, decision_message_id: decision_message.id, tasks: stored })
+}
+
+/// 写入客观产物核验结果（可在调用方事务内执行）。
+#[allow(dead_code, reason = "Task 5 客观产物事实门禁接入写入")]
+pub fn set_task_verification(conn: &Connection, task_id: &str, verification: &TaskVerification) -> AppResult<()> {
+    let json = serde_json::to_string(verification)
+        .map_err(|error| invalid(format!("核验结果序列化失败：{error}")))?;
+    let changed = conn.execute(
+        "UPDATE tasks SET verification_json = ?1 WHERE id = ?2",
+        params![json, task_id],
+    )?;
+    if changed == 0 {
+        return Err(AppError::NotFound(format!("任务 {task_id}")));
+    }
+    Ok(())
 }
 
 /// 结束一个任务。失败时把同批尚未开始的任务改为取消，不删除任何行。
@@ -552,7 +633,7 @@ mod tests {
     }
 
     fn task(assignee: &str, title: &str) -> NewTask {
-        NewTask { assignee_agent_id: assignee.into(), title: title.into(), detail: format!("{title}的细节"), replaces_task_id: None }
+        NewTask { assignee_agent_id: assignee.into(), title: title.into(), detail: format!("{title}的细节"), replaces_task_id: None, deliverables: None }
     }
 
     #[test]
@@ -677,5 +758,43 @@ mod tests {
         conn.execute("UPDATE instructions SET status = 'waiting_user' WHERE id = ?1", [&instruction.id]).unwrap();
         let later = messages::insert(&conn, &project_id, "user", None, "chat", "再补充").unwrap();
         assert!(enqueue_input(&conn, &instruction.id, later.id, "supplement", None).is_err());
+    }
+
+    #[test]
+    fn insert_batch_and_verification_round_trip_deliverables() {
+        let (conn, project_id, leader_id, member_id) = setup();
+        let message = messages::insert(&conn, &project_id, "user", None, "instruction", "写交付物").unwrap();
+        let instruction = insert_instruction(&conn, &project_id, message.id, "team", None, "triage").unwrap();
+        let deliverables = TaskDeliverables {
+            files: vec!["report.md".into()],
+            required_headings: vec!["总结".into()],
+            criteria: vec!["字数充足".into()],
+            check_command: None,
+        };
+        let inserted = insert_batch(&conn, &instruction.id, Some(&leader_id), "产出报告", &[NewTask {
+            assignee_agent_id: member_id,
+            title: "写报告".into(),
+            detail: "产出 report.md".into(),
+            replaces_task_id: None,
+            deliverables: Some(deliverables.clone()),
+        }]).unwrap();
+        assert_eq!(inserted.tasks[0].deliverables.as_ref(), Some(&deliverables));
+        assert_eq!(inserted.tasks[0].verification, None);
+
+        let verification = TaskVerification {
+            passed: true,
+            checked_at: 12345,
+            checks: vec![VerificationCheck {
+                kind: "file".into(),
+                target: "report.md".into(),
+                passed: true,
+                detail: "已存在（128 字节）".into(),
+            }],
+            summary: "1/1 项产物核验通过".into(),
+        };
+        set_task_verification(&conn, &inserted.tasks[0].id, &verification).unwrap();
+        let loaded = get_task(&conn, &inserted.tasks[0].id).unwrap();
+        assert_eq!(loaded.deliverables.as_ref(), Some(&deliverables));
+        assert_eq!(loaded.verification.as_ref(), Some(&verification));
     }
 }

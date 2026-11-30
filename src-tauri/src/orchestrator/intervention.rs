@@ -368,6 +368,7 @@ pub(super) fn replace_batch(
         title: task.title.clone(),
         detail: task.detail.clone(),
         replaces_task_id: task.replaces_task_id.clone(),
+        deliverables: task.deliverables.clone(),
     }).collect();
     let inserted = instructions::insert_batch_in(conn, &instruction.id, Some(&agent.id), decision, &batch)?;
     messages::set_run(conn, inserted.decision_message_id, run_id)?;
@@ -389,6 +390,7 @@ pub(super) fn replay_action(conn: &Connection, instruction: &Instruction, parsed
                 title: task.title,
                 detail: task.detail,
                 replaces_task_id: task.replaces_task_id,
+                deliverables: task.deliverables,
             }).collect();
             let inserted = instructions::insert_batch_in(conn, &instruction.id, Some(&leader.id), &decision, &batch)?;
             if let Some(run_id) = run_id {

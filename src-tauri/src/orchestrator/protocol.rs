@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
 use crate::store::agents::Agent;
+use crate::store::instructions::TaskDeliverables;
 
 const TITLE_MAX: usize = 200;
 const TOPIC_MAX: usize = 4_000;
@@ -76,6 +77,7 @@ pub struct AssignedTask {
     pub title: String,
     pub detail: String,
     pub replaces_task_id: Option<String>,
+    pub deliverables: Option<TaskDeliverables>,
 }
 
 /// 解析后的动作，以及干预阶段的处置。
@@ -93,13 +95,15 @@ pub struct ParsedLeaderTurn {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawTask {
     to: String,
     title: String,
     detail: String,
-    #[serde(default)]
+    #[serde(default, alias = "replaces_task_id")]
     replaces_task_id: Option<String>,
+    #[serde(default)]
+    deliverables: Option<TaskDeliverables>,
 }
 
 /// 解析组长最终文本。失败时错误信息点明字段或成员。
@@ -329,9 +333,72 @@ fn parse_tasks(value: Option<&Value>, agents: &[Agent]) -> AppResult<Vec<Assigne
             title: require_text(Some(&Value::String(raw.title)), "title", TITLE_MAX)?,
             detail: require_text(Some(&Value::String(raw.detail)), "detail", LONG_MAX)?,
             replaces_task_id,
+            deliverables: normalize_deliverables(raw.deliverables)?,
         });
     }
     Ok(tasks)
+}
+
+fn normalize_deliverables(raw: Option<TaskDeliverables>) -> AppResult<Option<TaskDeliverables>> {
+    let Some(raw) = raw else { return Ok(None); };
+    if raw.files.len() > 12 {
+        return Err(invalid("deliverables.files 最多 12 项"));
+    }
+    if raw.required_headings.len() > 12 {
+        return Err(invalid("deliverables.requiredHeadings 最多 12 项"));
+    }
+    if raw.criteria.len() > 10 {
+        return Err(invalid("deliverables.criteria 最多 10 项"));
+    }
+    let mut files = Vec::with_capacity(raw.files.len());
+    for file in raw.files {
+        let trimmed = file.trim().replace('\\', "/");
+        if trimmed.is_empty() || trimmed.chars().count() > 240 || trimmed.chars().any(char::is_control) {
+            return Err(invalid("deliverables.files 路径无效"));
+        }
+        if trimmed.starts_with('/') || trimmed.contains(':') {
+            return Err(invalid("deliverables.files 必须使用项目内相对路径"));
+        }
+        let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty()
+            || segments.iter().any(|s| *s == ".." || *s == ".")
+            || segments[0].eq_ignore_ascii_case(".imates")
+        {
+            return Err(invalid("deliverables.files 禁止越出项目目录或指向 .imates/"));
+        }
+        files.push(segments.join("/"));
+    }
+    let mut required_headings = Vec::with_capacity(raw.required_headings.len());
+    for heading in raw.required_headings {
+        let trimmed = heading.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 160 || trimmed.chars().any(char::is_control) {
+            return Err(invalid("deliverables.requiredHeadings 条目无效"));
+        }
+        required_headings.push(trimmed.to_string());
+    }
+    let mut criteria = Vec::with_capacity(raw.criteria.len());
+    for item in raw.criteria {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 300 || trimmed.chars().any(char::is_control) {
+            return Err(invalid("deliverables.criteria 条目无效"));
+        }
+        criteria.push(trimmed.to_string());
+    }
+    let check_command = match raw.check_command {
+        Some(cmd) => {
+            let trimmed = cmd.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > 300 || trimmed.chars().any(char::is_control) {
+                return Err(invalid("deliverables.checkCommand 无效或过长"));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+    let normalized = TaskDeliverables { files, required_headings, criteria, check_command };
+    Ok((!normalized.is_empty()).then_some(normalized))
 }
 
 fn validate_phase(phase: Phase, action: &ProtocolAction, limits: &LimitContext) -> AppResult<()> {
@@ -550,5 +617,27 @@ mod tests {
         assert!(parse_final(bad, Phase::Intervention, &agents, &limits).is_err());
         let outside = "```imates\n{\"action\":\"reply\",\"message\":\"好\",\"disposition\":\"continue\"}\n```";
         assert!(parse_final(outside, Phase::Triage, &agents, &limits).is_err());
+    }
+
+    #[test]
+    fn assign_parses_valid_deliverables_and_rejects_unsafe_paths() {
+        let agents = vec![agent("a", "调研")];
+        let lim = limits(0, None);
+        let ok = "派工。\n```imates\n{\"action\":\"assign\",\"decision\":\"产出调研报告\",\"tasks\":[{\"to\":\"调研\",\"title\":\"写报告\",\"detail\":\"写完整报告\",\"deliverables\":{\"files\":[\"docs/report.md\"],\"requiredHeadings\":[\"核心结论\",\"竞品对比\"],\"criteria\":[\"数据带来源\"],\"checkCommand\":\"echo ok\"}}]}\n```";
+        let parsed = parse_final(ok, Phase::Triage, &agents, &lim).unwrap();
+        let ActionKind::Assign { tasks, .. } = parsed.action.kind else { panic!("expected assign") };
+        let deliverables = tasks[0].deliverables.as_ref().expect("deliverables should parse");
+        assert_eq!(deliverables.files, vec!["docs/report.md"]);
+        assert_eq!(deliverables.required_headings, vec!["核心结论", "竞品对比"]);
+        assert_eq!(deliverables.criteria, vec!["数据带来源"]);
+        assert_eq!(deliverables.check_command.as_deref(), Some("echo ok"));
+
+        for bad_path in ["/etc/passwd", "../secret.md", "docs/../out.md", ".imates/rules/a.md", "C:\\temp\\a.txt", ""] {
+            let payload = format!(
+                "```imates\n{{\"action\":\"assign\",\"decision\":\"派工\",\"tasks\":[{{\"to\":\"调研\",\"title\":\"写\",\"detail\":\"写\",\"deliverables\":{{\"files\":[\"{}\"]}}}}]}}\n```",
+                bad_path.replace('\\', "\\\\")
+            );
+            assert!(parse_final(&payload, Phase::Triage, &agents, &lim).is_err(), "应拒绝非法路径: {bad_path}");
+        }
     }
 }

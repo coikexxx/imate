@@ -225,6 +225,24 @@ export interface Instruction {
   elevatedAllowed: boolean;
 }
 
+export interface TaskDeliverables {
+  files: string[];
+  requiredHeadings: string[];
+  criteria: string[];
+  checkCommand: string | null;
+}
+export interface VerificationCheck {
+  kind: "file" | "heading" | "command" | string;
+  target: string;
+  passed: boolean;
+  detail: string;
+}
+export interface TaskVerification {
+  passed: boolean;
+  checkedAt: number;
+  checks: VerificationCheck[];
+  summary: string;
+}
 export interface TaskItem {
   id: string;
   projectId: string;
@@ -241,6 +259,8 @@ export interface TaskItem {
   instructionId: string | null;
   batchId: string | null;
   supersededByTaskId: string | null;
+  deliverables?: TaskDeliverables | null;
+  verification?: TaskVerification | null;
 }
 export interface ProjectEventMap {
   "message:delta": MessageDelta;

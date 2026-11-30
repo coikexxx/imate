@@ -127,7 +127,7 @@ mod tests {
         start_team(&conn, &project_id);
         let old = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
         let batch = instructions::insert_batch(&conn, &old.id, Some(&agents[0].id), "旧决议", &[
-            NewTask { assignee_agent_id: agents[1].id.clone(), title: "旧任务".into(), detail: "旧内容".into(), replaces_task_id: None },
+            NewTask { assignee_agent_id: agents[1].id.clone(), title: "旧任务".into(), detail: "旧内容".into(), replaces_task_id: None , deliverables: None},
         ]).unwrap();
         conn.execute("UPDATE tasks SET status='failed' WHERE id=?1", [&batch.tasks[0].id]).unwrap();
         conn.execute("UPDATE instructions SET status='completed' WHERE id=?1", [&old.id]).unwrap();
@@ -160,7 +160,7 @@ mod tests {
             let (conn, project_id, roster) = setup(&["前端"]);
             let new_task = |title: &str| NewTask {
                 assignee_agent_id: roster[1].id.clone(), title: title.into(),
-                detail: "检查已有产出后修复".into(), replaces_task_id: None,
+                detail: "检查已有产出后修复".into(), replaces_task_id: None, deliverables: None
             };
             start_team(&conn, &project_id);
             let old = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
@@ -229,7 +229,7 @@ mod tests {
         // 模拟重新载入旧快照时，暂存动作的目标已被新批次替代。
         let inserted = instructions::insert_batch(&conn, &waiting.id, Some(&roster[0].id), "替代原任务", &[
             NewTask { assignee_agent_id: roster[1].id.clone(), title: "新任务".into(), detail: "已执行".into(),
-                replaces_task_id: Some(task_id.into()) },
+                replaces_task_id: Some(task_id.into()) , deliverables: None},
         ]).unwrap();
         conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?1", [&inserted.tasks[0].id]).unwrap();
         let before = instructions::get_task(&conn, task_id).unwrap();
@@ -283,8 +283,8 @@ mod tests {
         let message = messages::insert(&conn, &project_id, "user", None, "instruction", "再做一轮").unwrap();
         let again = instructions::insert_instruction(&conn, &project_id, message.id, "team", None, "review").unwrap();
         instructions::insert_batch(&conn, &again.id, Some(&agents[0].id), "旧决议", &[
-            NewTask { assignee_agent_id: agents[1].id.clone(), title: "已失败".into(), detail: "细节".into(), replaces_task_id: None },
-            NewTask { assignee_agent_id: agents[1].id.clone(), title: "未执行".into(), detail: "细节".into(), replaces_task_id: None },
+            NewTask { assignee_agent_id: agents[1].id.clone(), title: "已失败".into(), detail: "细节".into(), replaces_task_id: None , deliverables: None},
+            NewTask { assignee_agent_id: agents[1].id.clone(), title: "未执行".into(), detail: "细节".into(), replaces_task_id: None , deliverables: None},
         ]).unwrap();
         let tasks = instructions::list_tasks(&conn, &again.id).unwrap();
         conn.execute("UPDATE tasks SET status = 'failed' WHERE id = ?1", [&tasks[0].id]).unwrap();
@@ -1031,8 +1031,8 @@ mod tests {
 
         conn.execute("UPDATE instructions SET phase = 'execute', status = 'waiting_user', turn_count = 4 WHERE id = ?1", [&waiting.id]).unwrap();
         instructions::insert_batch(&conn, &waiting.id, Some(&agents[0].id), "旧决议", &[
-            NewTask { assignee_agent_id: agents[1].id.clone(), title: "已失败".into(), detail: "细节".into(), replaces_task_id: None },
-            NewTask { assignee_agent_id: agents[1].id.clone(), title: "被取消".into(), detail: "细节".into(), replaces_task_id: None },
+            NewTask { assignee_agent_id: agents[1].id.clone(), title: "已失败".into(), detail: "细节".into(), replaces_task_id: None , deliverables: None},
+            NewTask { assignee_agent_id: agents[1].id.clone(), title: "被取消".into(), detail: "细节".into(), replaces_task_id: None , deliverables: None},
         ]).unwrap();
         let tasks = instructions::list_tasks(&conn, &waiting.id).unwrap();
         conn.execute("UPDATE tasks SET status = 'failed' WHERE id = ?1", [&tasks[0].id]).unwrap();

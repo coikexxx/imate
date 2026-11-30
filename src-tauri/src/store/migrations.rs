@@ -128,6 +128,9 @@ ALTER TABLE runs ADD COLUMN elevated INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE agents ADD COLUMN reasoning_effort TEXT;
 "#, r#"
 ALTER TABLE agents ADD COLUMN execution_permission TEXT;
+"#, r#"
+ALTER TABLE tasks ADD COLUMN deliverables_json TEXT;
+ALTER TABLE tasks ADD COLUMN verification_json TEXT;
 "#];
 
 /// 把数据库升级到最新版本。版本号记在 `PRAGMA user_version`。
@@ -291,5 +294,27 @@ mod tests {
         ).unwrap();
         let instruction_id: Option<String> = conn.query_row("SELECT instruction_id FROM tasks WHERE id='t'", [], |row| row.get(0)).unwrap();
         assert_eq!(instruction_id, None);
+    }
+
+    #[test]
+    fn v7_deliverables_migration_preserves_existing_tasks_with_null_columns() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        v1_with_project(&conn);
+        for sql in &MIGRATIONS[1..6] { conn.execute_batch(sql).unwrap(); }
+        conn.pragma_update(None, "user_version", 6).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id,project_id,title,order_index,created_at) VALUES ('t-old','p','历史任务',0,1)",
+            [],
+        ).unwrap();
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert!(version >= 7, "期望升级到版本 7 及以上，实际 {version}");
+        let (deliverables, verification): (Option<String>, Option<String>) = conn.query_row(
+            "SELECT deliverables_json, verification_json FROM tasks WHERE id='t-old'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(deliverables, None);
+        assert_eq!(verification, None);
     }
 }

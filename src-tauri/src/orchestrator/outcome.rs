@@ -142,6 +142,7 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
                 title: task.title,
                 detail: task.detail,
                 replaces_task_id: task.replaces_task_id,
+                deliverables: task.deliverables,
             }).collect();
             let inserted = instructions::insert_batch(conn, &instruction.id, Some(&agent.id), &decision, &batch)?;
             messages::set_run(conn, inserted.decision_message_id, &run.id)?;
