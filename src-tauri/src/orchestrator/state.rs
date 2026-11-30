@@ -1,0 +1,531 @@
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, AppResult};
+use crate::rules::RuleDoc;
+use crate::runner::RunOutcome;
+use crate::runtime_settings::RuntimeLimits;
+use crate::store::agents::{self, Agent};
+use crate::store::instructions::{self, Instruction, TaskRecord};
+use crate::store::messages::{self, Message};
+use crate::store::{new_id, now_ms};
+use super::protocol::{Phase, ReplacementLimit, TaskLimit};
+
+/// 事务提交后才交给调用方启动的回合。启动失败不能退回已经预留的回合数。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnSpec {
+    pub run_id: String,
+    pub agent_id: String,
+    pub instruction_id: String,
+    pub task_id: Option<String>,
+    pub mode: String,
+    pub prompt: String,
+    pub message_bound: i64,
+    /// 这次回合使用用户授权的高权限档。
+    pub elevated: bool,
+    /// 指令冻结的护栏；runner 的超时配置从这里取。
+    pub limits: RuntimeLimits,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StoredSnapshot {
+    #[serde(default)]
+    pub(super) message_bound: Option<i64>,
+    #[serde(default)]
+    pub(super) rules_version: Option<String>,
+    #[serde(default)]
+    pub(super) roster_version: Option<String>,
+    #[serde(default)]
+    pub(super) pending: Option<StoredPending>,
+    /// 边界上暂存的组长最终文本。继续时再执行，不重复调用这一回合。
+    #[serde(default)]
+    pub(super) stashed_text: Option<String>,
+    #[serde(default)]
+    pub(super) stashed_phase: Option<String>,
+    /// 产生暂存文本的组长运行。继续时用它给决议消息补上模型信息；旧数据没有这一项。
+    #[serde(default)]
+    pub(super) stashed_run_id: Option<String>,
+    /// 运行中点名。不占用批次任务，做完后进入干预研判。
+    #[serde(default)]
+    pub(super) mention: Option<StoredMention>,
+    /// 下一次执行要提权重跑的任务，以及上次被拒的说明。只消费一次。
+    #[serde(default)]
+    pub(super) elevated_task: Option<String>,
+    #[serde(default)]
+    pub(super) elevated_reason: Option<String>,
+    /// 组长打回返工时附带的修改意见，只在下一次执行该任务时消费一次。
+    #[serde(default)]
+    pub(super) rework_task: Option<String>,
+    #[serde(default)]
+    pub(super) rework_feedback: Option<String>,
+    /// 组长最近一次待消费的协议纠错原因及所属阶段，防止跨阶段泄漏或与会话重建混淆。
+    #[serde(default)]
+    pub(super) protocol_remedy_phase: Option<String>,
+    #[serde(default)]
+    pub(super) protocol_remedy_reason: Option<String>,
+    /// 首次启动时冻结的运行设置护栏。旧快照没有这一项，按原默认值处理。
+    #[serde(default)]
+    pub(super) limits: Option<RuntimeLimits>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StoredMention {
+    pub(super) agent_id: String,
+    pub(super) content: String,
+    pub(super) launched: bool,
+}
+
+impl Default for StoredSnapshot {
+    fn default() -> Self {
+        Self {
+            message_bound: None,
+            rules_version: None,
+            roster_version: None,
+            pending: None,
+            stashed_text: None,
+            stashed_phase: None,
+            stashed_run_id: None,
+            mention: None,
+            elevated_task: None,
+            elevated_reason: None,
+            rework_task: None,
+            rework_feedback: None,
+            protocol_remedy_phase: None,
+            protocol_remedy_reason: None,
+            limits: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub(super) enum StoredPending {
+    Discuss { agent_ids: Vec<String>, topic: String, launched: bool },
+}
+
+pub(super) struct RunRow {
+    pub(super) id: String,
+    pub(super) agent_id: String,
+    pub(super) mode: String,
+    pub(super) status: String,
+    pub(super) instruction_id: String,
+    pub(super) task_id: Option<String>,
+    pub(super) elevated: bool,
+    /// 构建提示词时的最大消息 ID。成功后游标推进到这里。
+    pub(super) message_bound: i64,
+    /// 构建提示词时的人设标记，用来判断回合进行中人设有没有被改过。
+    pub(super) persona_mark: String,
+    /// 启动该回合时的组长角色快照。旧记录没有该字段时回退查当前 agent.is_leader。
+    pub(super) is_leader: Option<bool>,
+    /// 该回合本身是否为协议纠错重发回合。
+    pub(super) protocol_retry: bool,
+}
+
+
+/// 指令冻结的护栏。升级前的旧指令没有冻结记录，沿用原默认值。
+pub(super) fn instruction_limits(instruction: &Instruction) -> AppResult<RuntimeLimits> {
+    Ok(load_snapshot(&instruction.context_snapshot_json)?.limits.unwrap_or_default())
+}
+
+
+/// 任务最近一次运行留下的错误说明，用来给提权重跑提示词提供被拒原因。
+pub(super) fn latest_task_error(conn: &Connection, task_id: &str) -> AppResult<Option<String>> {
+    Ok(conn.query_row(
+        "SELECT error FROM runs WHERE task_id = ?1 AND error IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+        [task_id], |row| row.get(0),
+    ).optional()?.flatten())
+}
+
+
+
+pub(super) fn reserve(conn: &Connection, instruction: &Instruction, needed: i64) -> AppResult<bool> {
+    if needed <= 0 {
+        return Err(invalid("预留回合数无效"));
+    }
+    let limit = i64::from(instruction_limits(instruction)?.turns_per_instruction);
+    if instruction.turn_count + needed > limit {
+        let now = now_ms();
+        let reason = format!("单条指令已达到 {limit} 回合上限");
+        // 只在运行态转为等待时写一次系统消息，避免调度边界重复刷屏。
+        let paused = conn.execute(
+            "UPDATE instructions SET status = 'waiting_user', wait_reason = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'running'",
+            params![&reason, now, instruction.id],
+        )?;
+        if paused > 0 {
+            messages::insert(conn, &instruction.project_id, "system", None, "system", &format!(
+                "{reason}，团队已暂停。已完成的任务与文件保留；检查后放弃本条指令并发送新指令即可继续，新指令会读取系统设置 → 运行设置里的当前上限。"
+            ))?;
+        }
+        set_project_status(conn, &instruction.project_id, "waiting_user")?;
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE instructions SET turn_count = turn_count + ?1, updated_at = ?2 WHERE id = ?3",
+        params![needed, now_ms(), instruction.id],
+    )?;
+    Ok(true)
+}
+
+pub(super) fn leftover_notice(tasks: &[TaskRecord]) -> Option<String> {
+    let lines: Vec<String> = tasks.iter().filter(|task| task.superseded_by_task_id.is_none())
+        .filter(|task| matches!(task.status.as_str(), "failed" | "cancelled" | "pending" | "blocked"))
+        .map(|task| format!("- {}｜状态 {}", task.title, task.status))
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!("以下任务尚未完成：\n{}", lines.join("\n")))
+    }
+}
+
+pub(super) fn in_effective_batch(instruction: &Instruction, task: &TaskRecord) -> bool {
+    instruction.current_batch.is_some()
+        && task.instruction_id.as_deref() == Some(instruction.id.as_str())
+        && task.batch_id == instruction.current_batch
+        && task.superseded_by_task_id.is_none()
+}
+
+pub(super) fn rework_limit(conn: &Connection, instruction: &Instruction, task_id: Option<&str>) -> AppResult<Option<TaskLimit>> {
+    let Some(task_id) = task_id else { return Ok(None); };
+    match instructions::get_task(conn, task_id) {
+        Ok(task) if in_effective_batch(instruction, &task) => Ok(Some(TaskLimit {
+            id: task.id, status: task.status,
+            rework_count: u32::try_from(task.rework_count.max(0)).unwrap_or(u32::MAX),
+        })),
+        Ok(_) | Err(AppError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// 普通验收和暂存动作共用同一个写入条件，避免让调度器拿不到已重排的任务。
+pub(super) fn queue_rework(conn: &Connection, instruction: &Instruction, task_id: &str, feedback: &str) -> AppResult<()> {
+    let changed = conn.execute(
+        "UPDATE tasks SET status = 'pending', rework_count = rework_count + 1, finished_at = NULL \
+         WHERE id = ?1 AND instruction_id = ?2 \
+         AND batch_id = (SELECT current_batch FROM instructions WHERE id = ?2) \
+         AND superseded_by_task_id IS NULL AND status IN ('done', 'failed') AND MAX(rework_count, 0) < ?3",
+        params![task_id, instruction.id, instruction_limits(instruction)?.reworks_per_task],
+    )?;
+    if changed != 1 {
+        return Err(invalid("返工任务已不可执行，请按当前批次重新验收"));
+    }
+    let trimmed = feedback.trim();
+    if !trimmed.is_empty() {
+        let fresh = instructions::get(conn, &instruction.id)?;
+        let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
+        snap.rework_task = Some(task_id.to_string());
+        snap.rework_feedback = Some(trimmed.to_string());
+        save_snapshot(conn, &instruction.id, &snap)?;
+    }
+    set_phase(conn, &instruction.id, "execute")?;
+    set_project_status(conn, &instruction.project_id, "executing")
+}
+
+pub(super) fn reply_speech<'a>(speech: &'a str, message: &'a str) -> &'a str {
+    if speech.trim().is_empty() { message } else { speech }
+}
+
+pub(super) fn replacement_limits(conn: &Connection, instruction_id: &str) -> AppResult<Vec<ReplacementLimit>> {
+    Ok(instructions::list_tasks(conn, instruction_id)?.into_iter().map(|task| ReplacementLimit {
+        id: task.id, status: task.status, superseded: task.superseded_by_task_id.is_some(),
+    }).collect())
+}
+
+/// 保存组长的发言，并把消息链接到产生它的运行（用于显示该次运行使用的模型）。
+pub(super) fn save_speech(conn: &Connection, instruction: &Instruction, agent: &Agent, run_id: &str, speech: &str) -> AppResult<()> {
+    if speech.trim().is_empty() {
+        return Ok(());
+    }
+    let message = messages::insert(conn, &instruction.project_id, "agent", Some(&agent.id), "discussion", speech.trim())?;
+    messages::set_run(conn, message.id, run_id)?;
+    Ok(())
+}
+
+pub(super) fn remember_agent(conn: &Connection, run: &RunRow, agent: &Agent, outcome: &RunOutcome) -> AppResult<()> {
+    if crate::execution_permissions::isolated_elevation(&agent.cli, agent.execution_permission.as_deref(), &run.mode, run.elevated) {
+        // 普通会话没收到本次上下文，下次从原会话和原游标继续。
+        return Ok(());
+    }
+    // 会话一旦建立就要记住，哪怕这个回合后来失败了。
+    if let Some(session_id) = outcome.session_id.as_deref() {
+        agents::set_session(conn, &agent.id, Some(session_id))?;
+    }
+    // 失败回合不推进游标，下一回合会重新带上这些消息。
+    if outcome.status != "ok" {
+        return Ok(());
+    }
+    // 人设在回合进行中被改过时传一个不可能相等的值：游标照常推进，待更新标记保留。
+    let applied = if persona_mark(&agent.persona) == run.persona_mark { agent.persona.as_str() } else { "\u{0}" };
+    agents::finish_context(conn, &agent.id, applied, run.message_bound)
+}
+
+pub(super) fn mark_waiting(conn: &Connection, instruction: &Instruction, reason: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE instructions SET status = 'waiting_user', wait_reason = ?1, updated_at = ?2 WHERE id = ?3",
+        params![reason, now_ms(), instruction.id],
+    )?;
+    set_project_status(conn, &instruction.project_id, "waiting_user")
+}
+
+pub(super) fn protocol_phase(phase: &str) -> Phase {
+    match phase {
+        "discuss" => Phase::Discuss,
+        "decide" => Phase::Decide,
+        "execute" => Phase::Execute,
+        "review" => Phase::Review,
+        "intervention" => Phase::Intervention,
+        "direct" => Phase::Direct,
+        _ => Phase::Triage,
+    }
+}
+
+pub(super) fn leader(conn: &Connection, project_id: &str) -> AppResult<Agent> {
+    agents::list(conn, project_id)?.into_iter().find(|agent| agent.is_leader).ok_or_else(|| invalid("项目没有组长"))
+}
+
+pub(super) fn next_pending(conn: &Connection, instruction_id: &str, batch_id: &str) -> AppResult<Option<TaskRecord>> {
+    let id: Option<String> = conn.query_row(
+        "SELECT id FROM tasks WHERE instruction_id = ?1 AND batch_id = ?2 \
+         AND superseded_by_task_id IS NULL AND status = 'pending' ORDER BY order_index LIMIT 1",
+        params![instruction_id, batch_id],
+        |row| row.get(0),
+    ).optional()?;
+    match id {
+        Some(id) => Ok(Some(instructions::get_task(conn, &id)?)),
+        None => Ok(None),
+    }
+}
+
+/// 人设的长度加 64 位 FNV-1a。只用来比较「是不是同一版人设」。
+pub(super) fn persona_mark(persona: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in persona.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}:{hash:016x}", persona.len())
+}
+
+pub(super) fn insert_run(conn: &Connection, agent: &Agent, mode: &str, instruction_id: &str, task_id: Option<&str>, bound: i64, elevated: bool) -> AppResult<String> {
+    insert_run_with(conn, agent, mode, instruction_id, task_id, bound, elevated, false)
+}
+
+pub(super) fn insert_run_with(
+    conn: &Connection,
+    agent: &Agent,
+    mode: &str,
+    instruction_id: &str,
+    task_id: Option<&str>,
+    bound: i64,
+    elevated: bool,
+    protocol_retry: bool,
+) -> AppResult<String> {
+    let id = new_id();
+    // 不记录提示词本身，只记录回合结束时要用的事实快照。
+    let command = serde_json::json!({
+        "source": "orchestrator",
+        "mode": mode,
+        "messageBound": bound,
+        "personaMark": persona_mark(&agent.persona),
+        "isLeader": agent.is_leader,
+        "protocolRetry": protocol_retry,
+    }).to_string();
+    conn.execute(
+        "INSERT INTO runs (id, agent_id, mode, command, started_at, status, instruction_id, task_id, elevated) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8)",
+        params![id, agent.id, mode, command, now_ms(), instruction_id, task_id, elevated],
+    )?;
+    Ok(id)
+}
+
+pub(super) fn finish_run(conn: &Connection, run_id: &str, outcome: &RunOutcome, status: &str) -> AppResult<()> {
+    let usage = outcome.usage.as_ref().map(serde_json::to_string).transpose()
+        .map_err(|error| invalid(format!("用量序列化失败：{error}")))?;
+    let changed = conn.execute(
+        "UPDATE runs SET status = ?1, ended_at = ?2, exit_code = ?3, error = ?4, session_id = COALESCE(?5, session_id), \
+         usage_json = ?6 WHERE id = ?7 AND status = 'running'",
+        params![status, now_ms(), outcome.exit_code, outcome.error, outcome.session_id, usage, run_id],
+    )?;
+    if changed == 0 {
+        return Err(invalid("运行已结束"));
+    }
+    Ok(())
+}
+
+/// 用指定的说明结束一个 run，其余字段取自回合结果。
+pub(super) fn finish_run_with(conn: &Connection, run_id: &str, outcome: &RunOutcome, status: &str, error: &str) -> AppResult<()> {
+    let mut noted = outcome.clone();
+    noted.error = Some(error.to_string());
+    finish_run(conn, run_id, &noted, status)
+}
+
+
+pub(super) fn load_run(conn: &Connection, run_id: &str) -> AppResult<RunRow> {
+    conn.query_row(
+        "SELECT id, agent_id, mode, status, instruction_id, task_id, command, elevated FROM runs WHERE id = ?1",
+        [run_id],
+        |row| {
+            let command: Option<String> = row.get(6)?;
+            let facts: serde_json::Value = command.as_deref().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
+            Ok(RunRow {
+                id: row.get(0)?,
+                agent_id: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                mode: row.get(2)?,
+                status: row.get(3)?,
+                instruction_id: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                task_id: row.get(5)?,
+                elevated: row.get(7)?,
+                // 旧记录没有这两项：上界按 0 处理（游标只增不减），人设标记留空（不会清除待更新标记）。
+                message_bound: facts["messageBound"].as_i64().unwrap_or(0),
+                persona_mark: facts["personaMark"].as_str().unwrap_or_default().to_string(),
+                is_leader: facts["isLeader"].as_bool(),
+                protocol_retry: facts["protocolRetry"].as_bool().unwrap_or(false),
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| AppError::NotFound(format!("运行 {run_id}")))
+}
+
+pub(super) fn running_count(conn: &Connection, instruction_id: &str) -> AppResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM runs WHERE instruction_id = ?1 AND status = 'running'",
+        [instruction_id],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn message_bound(conn: &Connection, project_id: &str) -> AppResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(id), 0) FROM messages WHERE project_id = ?1",
+        [project_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// 一次带入提示词的未读消息上限。超过时只带最新的这些。
+pub(super) const UNREAD_LIMIT: i64 = 200;
+
+/// 这个成员还没读过的消息：游标之后、上界以内、不是本人发的。按 ID 升序。
+pub(super) fn unread_for(conn: &Connection, project_id: &str, agent: &Agent, bound: i64) -> AppResult<Vec<Message>> {
+    let cursor = agent.last_seen_message_id.unwrap_or(0);
+    let mut statement = conn.prepare(
+        "SELECT id FROM messages WHERE project_id = ?1 AND id > ?2 AND id <= ?3 \
+         AND (sender_agent_id IS NULL OR sender_agent_id <> ?4) ORDER BY id DESC LIMIT ?5",
+    )?;
+    let mut ids = statement
+        .query_map(params![project_id, cursor, bound, agent.id, UNREAD_LIMIT], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    ids.reverse();
+    ids.into_iter().map(|id| messages::get(conn, id)).collect()
+}
+
+pub(super) fn latest_decision(conn: &Connection, project_id: &str) -> AppResult<Option<String>> {
+    Ok(conn.query_row(
+        "SELECT content FROM messages WHERE project_id = ?1 AND kind = 'decision' ORDER BY id DESC LIMIT 1",
+        [project_id],
+        |row| row.get(0),
+    ).optional()?)
+}
+
+pub(super) fn task_reports(conn: &Connection, tasks: &[TaskRecord]) -> AppResult<Vec<(i64, String)>> {
+    let mut reports = Vec::new();
+    for task in tasks {
+        if let Some(message_id) = task.report_message_id {
+            if let Ok(message) = messages::get(conn, message_id) {
+                reports.push((message_id, message.content));
+            }
+        }
+    }
+    Ok(reports)
+}
+
+pub(super) fn rules_version(rules: &[RuleDoc]) -> String {
+    if rules.is_empty() {
+        return "none".to_string();
+    }
+    rules.iter().map(|rule| format!("{}:{}", rule.filename, rule.content.len())).collect::<Vec<_>>().join("|")
+}
+
+pub(super) fn roster_version(roster: &[Agent]) -> String {
+    roster.iter().map(|agent| format!("{}:{}:{}", agent.id, agent.name, agent.persona.len())).collect::<Vec<_>>().join("|")
+}
+
+pub(super) fn load_snapshot(json: &Option<String>) -> AppResult<StoredSnapshot> {
+    let Some(json) = json.as_deref() else {
+        return Ok(StoredSnapshot::default());
+    };
+    serde_json::from_str(json).map_err(|error| invalid(format!("上下文快照损坏：{error}")))
+}
+
+pub(super) fn save_snapshot(conn: &Connection, instruction_id: &str, snapshot: &StoredSnapshot) -> AppResult<()> {
+    let json = serde_json::to_string(snapshot).map_err(|error| invalid(error.to_string()))?;
+    conn.execute(
+        "UPDATE instructions SET context_snapshot_json = ?1, updated_at = ?2 WHERE id = ?3",
+        params![json, now_ms(), instruction_id],
+    )?;
+    Ok(())
+}
+
+pub(super) fn set_phase(conn: &Connection, instruction_id: &str, phase: &str) -> AppResult<()> {
+    conn.execute("UPDATE instructions SET phase = ?1, updated_at = ?2 WHERE id = ?3", params![phase, now_ms(), instruction_id])?;
+    Ok(())
+}
+
+pub(super) fn set_project_status(conn: &Connection, project_id: &str, status: &str) -> AppResult<()> {
+    conn.execute("UPDATE projects SET status = ?1, updated_at = ?2 WHERE id = ?3", params![status, now_ms(), project_id])?;
+    Ok(())
+}
+
+pub(super) fn spec(run_id: String, agent_id: String, instruction_id: &str, task_id: Option<String>, mode: &str, prompt: String, message_bound: i64, elevated: bool) -> TurnSpec {
+    TurnSpec { run_id, agent_id, instruction_id: instruction_id.to_string(), task_id, mode: mode.to_string(), prompt, message_bound, elevated,
+        limits: RuntimeLimits::default() }
+}
+
+pub(super) fn invalid(message: impl Into<String>) -> AppError {
+    AppError::Invalid(message.into())
+}
+
+pub(super) fn has_queued(conn: &Connection, instruction_id: &str) -> AppResult<bool> {
+    Ok(instructions::list_inputs(conn, instruction_id)?.iter().any(|input| input.status == "queued"))
+}
+
+pub(super) fn ensure_resume_phase(conn: &Connection, instruction_id: &str, phase: &str) -> AppResult<()> {
+    let fresh = instructions::get(conn, instruction_id)?;
+    if fresh.resume_phase.is_some() {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE instructions SET resume_phase = ?1, updated_at = ?2 WHERE id = ?3",
+        params![phase, now_ms(), instruction_id],
+    )?;
+    Ok(())
+}
+
+pub(super) fn clear_stash(conn: &Connection, instruction_id: &str) -> AppResult<()> {
+    let fresh = instructions::get(conn, instruction_id)?;
+    let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
+    snap.stashed_text = None;
+    snap.stashed_phase = None;
+    snap.stashed_run_id = None;
+    save_snapshot(conn, instruction_id, &snap)
+}
+
+pub(super) fn abandon_in(conn: &Connection, instruction_id: &str) -> AppResult<()> {
+    let now = now_ms();
+    conn.execute(
+        "UPDATE instructions SET status = 'abandoned', updated_at = ?1, finished_at = ?1 WHERE id = ?2",
+        params![now, instruction_id],
+    )?;
+    conn.execute(
+        "UPDATE instruction_inputs SET status = 'cancelled', finished_at = ?1 WHERE instruction_id = ?2 AND status = 'queued'",
+        params![now, instruction_id],
+    )?;
+    conn.execute(
+        "UPDATE tasks SET status = 'cancelled', finished_at = ?1 WHERE instruction_id = ?2 AND status IN ('pending', 'running')",
+        params![now, instruction_id],
+    )?;
+    Ok(())
+}

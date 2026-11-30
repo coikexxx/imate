@@ -1,0 +1,312 @@
+use std::path::Path;
+
+use rusqlite::Connection;
+
+use crate::error::AppResult;
+use crate::rules;
+use crate::runtime_settings;
+use crate::store::agents::{self, Agent};
+use crate::store::instructions::{self, Instruction, TaskRecord};
+use crate::store::messages;
+use crate::store::projects;
+use super::intervention::arm_next_input;
+use super::prompts::{self, Stage, TaskBrief, TeamSnapshot};
+use super::state::*;
+
+/// 为当前指令准备下一批回合。已有运行中的 run 时不重复启动。
+pub fn advance(conn: &Connection, project_id: &str) -> AppResult<Vec<TurnSpec>> {
+    let Some(active) = instructions::active_instruction(conn, project_id)? else {
+        return Ok(Vec::new());
+    };
+    if active.status != "running" {
+        return Ok(Vec::new());
+    }
+    let tx = conn.unchecked_transaction()?;
+    if running_count(&tx, &active.id)? > 0 {
+        tx.commit()?;
+        return Ok(Vec::new());
+    }
+    let mut instruction = instructions::get(&tx, &active.id)?;
+    if instruction.status != "running" {
+        tx.commit()?;
+        return Ok(Vec::new());
+    }
+    // 首次启动把当前护栏冻结进指令快照；之后改设置只影响新指令。
+    if instruction.turn_count == 0 {
+        let mut snapshot = load_snapshot(&instruction.context_snapshot_json)?;
+        if snapshot.limits.is_none() {
+            snapshot.limits = Some(runtime_settings::effective_limits(&tx));
+            save_snapshot(&tx, &instruction.id, &snapshot)?;
+            instruction = instructions::get(&tx, &instruction.id)?;
+        }
+    }
+    // 只有没有正在跑的回合时才消化队列，避免插话打断当前进程。
+    if instruction.phase != "intervention" && has_queued(&tx, &instruction.id)? {
+        arm_next_input(&tx, &instruction)?;
+        instruction = instructions::get(&tx, &instruction.id)?;
+    }
+    let limits = instruction_limits(&instruction)?;
+    let mut specs = dispatch(&tx, &instruction)?;
+    for spec in &mut specs {
+        spec.limits = limits.clone();
+    }
+    tx.commit()?;
+    Ok(specs)
+}
+
+
+pub(super) fn dispatch(conn: &Connection, instruction: &Instruction) -> AppResult<Vec<TurnSpec>> {
+    match instruction.phase.as_str() {
+        "triage" => schedule_leader(conn, instruction, Stage::Triage),
+        "decide" => schedule_leader(conn, instruction, Stage::Decide),
+        "review" => schedule_leader(conn, instruction, Stage::Review),
+        "intervention" => schedule_leader(conn, instruction, Stage::Intervention),
+        "discuss" => schedule_discuss(conn, instruction),
+        "execute" => schedule_execute(conn, instruction),
+        "direct" => schedule_mention(conn, instruction),
+        other => Err(invalid(format!("未知阶段 {other}"))),
+    }
+}
+
+pub(super) fn schedule_leader(conn: &Connection, instruction: &Instruction, stage: Stage) -> AppResult<Vec<TurnSpec>> {
+    let leader = leader(conn, &instruction.project_id)?;
+    let mut snap = load_snapshot(&instruction.context_snapshot_json)?;
+    // 协议纠错有独立额度：不占总回合，也不因回合上限被挡；额度在标记纠错时已核算。
+    // 只消费与当前阶段匹配的协议纠错标记，避免跨阶段泄漏或与会话重建混淆。
+    let protocol_reason = if snap.protocol_remedy_phase.as_deref() == Some(instruction.phase.as_str()) {
+        snap.protocol_remedy_reason.take()
+    } else {
+        None
+    };
+    if snap.protocol_remedy_phase.is_some() || snap.protocol_remedy_reason.is_some() {
+        snap.protocol_remedy_phase = None;
+        snap.protocol_remedy_reason = None;
+        save_snapshot(conn, &instruction.id, &snap)?;
+    }
+    let correcting = protocol_reason.is_some();
+    if !correcting && !reserve(conn, instruction, 1)? {
+        return Ok(Vec::new());
+    }
+    let (prompt, bound) = compose_prompt(conn, instruction, &leader, stage, None, "", protocol_reason.as_deref())?;
+    let run_id = insert_run_with(conn, &leader, "discuss", &instruction.id, None, bound, false, correcting)?;
+    set_project_status(conn, &instruction.project_id, "discussing")?;
+    Ok(vec![spec(run_id, leader.id, &instruction.id, None, "discuss", prompt, bound, false)])
+}
+
+pub(super) fn schedule_discuss(conn: &Connection, instruction: &Instruction) -> AppResult<Vec<TurnSpec>> {
+    let mut stored = load_snapshot(&instruction.context_snapshot_json)?;
+    let Some(StoredPending::Discuss { agent_ids, topic, launched }) = stored.pending.clone() else {
+        return Err(invalid("讨论阶段缺少成员和议题"));
+    };
+    if launched {
+        set_phase(conn, &instruction.id, "decide")?;
+        let refreshed = instructions::get(conn, &instruction.id)?;
+        return schedule_leader(conn, &refreshed, Stage::Decide);
+    }
+    if !reserve(conn, instruction, agent_ids.len() as i64)? {
+        return Ok(Vec::new());
+    }
+    let roster = agents::list(conn, &instruction.project_id)?;
+    let bound = message_bound(conn, &instruction.project_id)?;
+    let mut specs = Vec::with_capacity(agent_ids.len());
+    for agent_id in &agent_ids {
+        let agent = roster.iter().find(|agent| agent.id == *agent_id).cloned()
+            .ok_or_else(|| invalid(format!("成员 {agent_id} 不在花名册中")))?;
+        let (prompt, prompt_bound) = compose_prompt(conn, instruction, &agent, Stage::Discuss, None, &topic, None)?;
+        let run_id = insert_run(conn, &agent, "discuss", &instruction.id, None, prompt_bound, false)?;
+        specs.push(spec(run_id, agent.id, &instruction.id, None, "discuss", prompt, prompt_bound, false));
+    }
+    stored.pending = Some(StoredPending::Discuss { agent_ids, topic, launched: true });
+    stored.message_bound = Some(bound);
+    save_snapshot(conn, &instruction.id, &stored)?;
+    set_project_status(conn, &instruction.project_id, "discussing")?;
+    Ok(specs)
+}
+
+pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> AppResult<Vec<TurnSpec>> {
+    let Some(batch_id) = instruction.current_batch.clone() else {
+        set_phase(conn, &instruction.id, "review")?;
+        let refreshed = instructions::get(conn, &instruction.id)?;
+        return schedule_leader(conn, &refreshed, Stage::Review);
+    };
+    let pending = next_pending(conn, &instruction.id, &batch_id)?;
+    let Some(task) = pending else {
+        set_phase(conn, &instruction.id, "review")?;
+        let refreshed = instructions::get(conn, &instruction.id)?;
+        return schedule_leader(conn, &refreshed, Stage::Review);
+    };
+    if !reserve(conn, instruction, 1)? {
+        return Ok(Vec::new());
+    }
+    conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?1", [&task.id])?;
+    let assignee = agents::get(conn, task.assignee_agent_id.as_deref().unwrap_or(""))?;
+    let mut stored = load_snapshot(&instruction.context_snapshot_json)?;
+    let elevated = stored.elevated_task.as_deref() == Some(task.id.as_str());
+    let elevated_reason = if elevated { stored.elevated_reason.clone() } else { None };
+    let rework_feedback = if stored.rework_task.as_deref() == Some(task.id.as_str()) {
+        stored.rework_feedback.clone()
+    } else {
+        None
+    };
+    let mut snapshot_changed = false;
+    if elevated {
+        // 只消费一次：这一回合无论成败，下次都不再自动提权。
+        stored.elevated_task = None;
+        stored.elevated_reason = None;
+        snapshot_changed = true;
+    }
+    if rework_feedback.is_some() {
+        stored.rework_task = None;
+        stored.rework_feedback = None;
+        snapshot_changed = true;
+    }
+    if snapshot_changed {
+        save_snapshot(conn, &instruction.id, &stored)?;
+    }
+    let mut prompt_agent = assignee.clone();
+    if crate::execution_permissions::isolated_elevation(&assignee.cli, assignee.execution_permission.as_deref(), "execute", elevated) {
+        prompt_agent.session_id = None;
+    }
+    let (mut prompt, bound) = compose_prompt(conn, instruction, &prompt_agent, Stage::Execute, Some(&task), "", None)?;
+    if let Some(feedback) = rework_feedback.as_deref().filter(|text| !text.trim().is_empty()) {
+        prompt.push_str(&format!("\n\n# 返工意见\n组长验收打回了该任务，请按以下意见修改后再汇报：\n{}", feedback.trim()));
+    }
+    if elevated {
+        prompt.push_str(&format!(
+            "\n\n# 权限提权\n上一个回合因权限被拒：{}。本回合已按用户授权使用最高权限，请继续完成原任务；\
+             不要重复已经完成的部分，也不要把被拒的步骤当成已完成。",
+            elevated_reason.as_deref().unwrap_or("权限不足")
+        ));
+    }
+    let run_id = insert_run(conn, &assignee, "execute", &instruction.id, Some(&task.id), bound, elevated)?;
+    set_project_status(conn, &instruction.project_id, "executing")?;
+    Ok(vec![spec(run_id, assignee.id, &instruction.id, Some(task.id), "execute", prompt, bound, elevated)])
+}
+
+/// 运行中点名的提示词。会话重建时复用。
+pub(super) fn mention_prompt(content: &str) -> String {
+    format!(
+        "# 直接执行\n用户点名你处理下面这件事。做完给出简短汇报，不要继续其他任务。\n\
+本次调用只是你的一次发言。说完就结束，不要等其他成员。\n\
+不得修改 .imates/。\n\n{}",
+        content.trim()
+    )
+}
+
+pub(super) fn compose_mention(conn: &Connection, instruction: &Instruction, agent: &Agent, content: &str) -> AppResult<(String, i64)> {
+    let bound = message_bound(conn, &instruction.project_id)?;
+    let prompt = mention_prompt(content);
+    if !crate::execution_permissions::separate_mode_sessions(&agent.cli, agent.execution_permission.as_deref())
+        || crate::store::runs::resumable_session(conn, agent, "execute")?.is_some()
+    {
+        return Ok((prompt, bound));
+    }
+    let project = projects::get(conn, &instruction.project_id)?;
+    let roster = agents::list(conn, &instruction.project_id)?;
+    let rules = rules::list(Path::new(&project.folder_path))?;
+    let opening = crate::prompts::build_opening(&project, &rules, agent, &roster);
+    let goal = messages::get(conn, instruction.source_message_id)?;
+    let decision = latest_decision(conn, &instruction.project_id)?;
+    let tasks = instructions::list_tasks(conn, &instruction.id)?;
+    let task_statuses = tasks.iter().map(|task| format!("- {}：{}", task.title, task.status)).collect::<Vec<_>>().join("\n");
+    Ok((format!("{opening}\n\n# 恢复包\n原指令：{}\n有效决议：{}\n任务状态：\n{task_statuses}\n\n{prompt}",
+        goal.content, decision.as_deref().unwrap_or("尚无有效决议")), bound))
+}
+
+pub(super) fn schedule_mention(conn: &Connection, instruction: &Instruction) -> AppResult<Vec<TurnSpec>> {
+    let mut stored = load_snapshot(&instruction.context_snapshot_json)?;
+    let Some(mention) = stored.mention.clone() else {
+        return Ok(Vec::new());
+    };
+    if mention.launched {
+        return Ok(Vec::new());
+    }
+    if !reserve(conn, instruction, 1)? {
+        return Ok(Vec::new());
+    }
+    let agent = agents::get(conn, &mention.agent_id)?;
+    let (prompt, bound) = compose_mention(conn, instruction, &agent, &mention.content)?;
+    let run_id = insert_run(conn, &agent, "execute", &instruction.id, None, bound, false)?;
+    stored.mention = Some(StoredMention { launched: true, ..mention });
+    save_snapshot(conn, &instruction.id, &stored)?;
+    set_project_status(conn, &instruction.project_id, "executing")?;
+    Ok(vec![spec(run_id, agent.id, &instruction.id, None, "execute", prompt, bound, false)])
+}
+
+pub(super) fn compose_prompt(
+    conn: &Connection,
+    instruction: &Instruction,
+    agent: &Agent,
+    stage: Stage,
+    current: Option<&TaskRecord>,
+    topic: &str,
+    protocol_error: Option<&str>,
+) -> AppResult<(String, i64)> {
+    let project = projects::get(conn, &instruction.project_id)?;
+    let rules = rules::list(Path::new(&project.folder_path))?;
+    let roster = agents::list(conn, &instruction.project_id)?;
+    let goal_message = messages::get(conn, instruction.source_message_id)?;
+    let tasks = instructions::list_tasks(conn, &instruction.id)?;
+    let reports = task_reports(conn, &tasks)?;
+    let briefs: Vec<TaskBrief<'_>> = tasks.iter().map(|task| {
+        let assignee = task.assignee_agent_id.as_deref()
+            .and_then(|id| roster.iter().find(|member| member.id == id))
+            .map(|member| member.name.as_str()).unwrap_or("未知成员");
+        let report = task.report_message_id.and_then(|id| {
+            reports.iter().find(|(message_id, _)| *message_id == id).map(|(_, content)| content.as_str())
+        });
+        TaskBrief {
+            id: &task.id, title: &task.title, assignee, status: &task.status, detail: &task.detail,
+            report, in_effective_batch: in_effective_batch(instruction, task),
+        }
+    }).collect();
+    let current_brief = current.and_then(|task| briefs.iter().find(|brief| brief.id == task.id));
+    let decision = latest_decision(conn, &instruction.project_id)?;
+    let bound = message_bound(conn, &instruction.project_id)?;
+    let unread = unread_for(conn, &instruction.project_id, agent, bound)?;
+    // 只在新会话里作为恢复包之后的补充展示。
+    let recent = messages::list(conn, &instruction.project_id, Some(bound + 1), 20)?;
+    let rules_version = rules_version(&rules);
+    let roster_version = roster_version(&roster);
+    let mode = if stage == Stage::Execute { "execute" } else { "discuss" };
+    let fresh = crate::store::runs::resumable_session(conn, agent, mode)?.is_none();
+    let rounds = instruction.discuss_rounds.max(0) as u32;
+    let guard = instruction_limits(instruction)?;
+    let snapshot = TeamSnapshot {
+        message_bound: bound,
+        rules_version: &rules_version,
+        roster_version: &roster_version,
+        unread: &unread,
+        recent: &recent,
+        project: &project,
+        rules: &rules,
+        agent,
+        roster: &roster,
+        goal: goal_message.content.trim(),
+        topic,
+        round_index: rounds,
+        discuss_rounds: rounds,
+        discuss_round_limit: guard.discuss_rounds,
+        rework_limit: guard.reworks_per_task,
+        decision: decision.as_deref(),
+        tasks: &briefs,
+        current_task: current_brief,
+        intervention_note: instruction.wait_reason.as_deref().unwrap_or(""),
+        recovery: fresh,
+        fresh_session: fresh,
+    };
+    let prompt = match stage {
+        Stage::Discuss | Stage::Execute => prompts::build_member_prompt(stage, &snapshot)?,
+        _ => prompts::build_leader_prompt(stage, &snapshot)?,
+    };
+    let mut prompt = prompt;
+    // 只有组长回合会带入当前阶段待消费的协议纠错原因。
+    if let Some(reason) = protocol_error {
+        prompt.push_str(&format!(
+            "\n\n# 协议纠错\n你上一条回复没有被执行，原因：{reason}\n\
+请重新给出完整的回复：先写发言，末尾带且只带一个闭合的 imates 代码块，内容是当前阶段允许的一个 JSON 指令。\n\
+这是唯一一次重发机会。"
+        ));
+    }
+    Ok((prompt, bound))
+}

@@ -1,0 +1,351 @@
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::error::{AppError, AppResult};
+use crate::runner::RunOutcome;
+use crate::store::agents::{self, Agent};
+use crate::store::instructions::{self, Instruction, NewTask, TaskRecord};
+use crate::store::messages;
+use crate::store::now_ms;
+use super::intervention::{apply_intervention, arm_next_input, park_leader};
+use super::protocol::{parse_final, rework_target_id, ActionKind, LimitContext};
+use super::remedy::protocol_failed;
+use super::state::*;
+
+/// 记录一个已经预留的回合结果，并推进阶段。不在这里启动下一回合。
+pub fn apply_outcome(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> AppResult<()> {
+    let run = load_run(conn, run_id)?;
+    if run.status != "running" {
+        return Err(invalid("运行已结束"));
+    }
+    let instruction = instructions::get(conn, &run.instruction_id)?;
+    if !outcome.cleanup_complete {
+        return pause_for_cleanup(conn, &run, &instruction, outcome);
+    }
+    if instruction.status != "running" {
+        return Err(invalid("指令已暂停或结束"));
+    }
+    let agent = agents::get(conn, &run.agent_id)?;
+    let is_leader = run.is_leader.unwrap_or(agent.is_leader);
+    if run.mode == "execute" && run.task_id.is_none() {
+        apply_mention(conn, &run, &instruction, &agent, outcome)
+    } else if run.mode == "execute" {
+        apply_execute(conn, &run, &instruction, &agent, outcome)
+    } else if is_leader {
+        apply_leader(conn, &run, &instruction, &agent, outcome)
+    } else {
+        apply_member_discuss(conn, &instruction, &agent, run_id, outcome)
+    }
+}
+
+pub(super) fn pause_for_cleanup(conn: &Connection, run: &RunRow, instruction: &Instruction, outcome: &RunOutcome) -> AppResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    let reason = outcome.error.as_deref().unwrap_or("进程树清理未完成，请人工确认后再运行");
+    finish_run_with(&tx, &run.id, outcome, "interrupted", reason)?;
+    if let Some(task_id) = &run.task_id {
+        let content = if outcome.partial_text.trim().is_empty() { reason } else { &outcome.partial_text };
+        let report = messages::insert(&tx, &instruction.project_id, "agent", Some(&run.agent_id), "report", content)?;
+        messages::set_run(&tx, report.id, &run.id)?;
+        tx.execute(
+            "UPDATE tasks SET status = 'failed', finished_at = ?1, report_message_id = ?2 WHERE id = ?3 AND status = 'running'",
+            params![now_ms(), report.id, task_id],
+        )?;
+    }
+    instructions::cancel_unstarted(&tx, &instruction.id)?;
+    instructions::cancel_queued(&tx, &instruction.id)?;
+    tx.execute(
+        "UPDATE runs SET status = 'cancelled', ended_at = ?1, error = ?2 WHERE instruction_id = ?3 AND status = 'running'",
+        params![now_ms(), "同一指令有待确认的进程清理，已停止本轮", instruction.id],
+    )?;
+    if instruction.status == "running" {
+        mark_waiting(&tx, instruction, reason)?;
+    }
+    messages::insert(&tx, &instruction.project_id, "system", None, "system", reason)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// 结果处理失败后的兜底；由确认 run 原先仍在运行的调用方使用。
+pub fn fail_outcome(conn: &Connection, run_id: &str, outcome: &RunOutcome, error: &str) -> AppResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    let run = load_run(&tx, run_id)?;
+    let instruction = instructions::get(&tx, &run.instruction_id)?;
+    let reason = format!("回合结果处理失败：{error}");
+    if run.status == "running" {
+        finish_run_with(&tx, run_id, outcome, "failed", &reason)?;
+    }
+    // 护栏有时先暂停指令再收取结果，此时也必须结束仍在运行的任务。
+    tx.execute(
+        "UPDATE tasks SET status = 'failed', finished_at = ?1 WHERE id = ?2 AND status = 'running'",
+        params![now_ms(), run.task_id],
+    )?;
+    if instruction.status == "running" {
+        // 执行结果没有可靠落库时保留失败事实，不允许 retry 重放已经改过文件的任务。
+        instructions::cancel_unstarted(&tx, &instruction.id)?;
+        mark_waiting(&tx, &instruction, &reason)?;
+        messages::insert(&tx, &instruction.project_id, "system", None, "system",
+            &format!("{reason}\n指令已暂停，请检查已有产出后重试、补充说明或放弃；执行过的任务不会自动重做。"))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// 进程没能启动。终结这次 run，并把尚未真正启动的关联任务退回 pending（避免成为永久 running 幽灵任务），不退回预留的回合数。
+pub fn fail_launch(conn: &Connection, run_id: &str, error: &str) -> AppResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    let task_id: Option<String> = tx.query_row(
+        "SELECT task_id FROM runs WHERE id = ?1 AND status = 'running'",
+        [run_id],
+        |row| row.get(0),
+    ).optional()?.flatten();
+    let changed = tx.execute(
+        "UPDATE runs SET status = 'failed', ended_at = ?1, error = ?2 WHERE id = ?3 AND status = 'running'",
+        params![now_ms(), error, run_id],
+    )?;
+    if changed == 0 {
+        return Err(AppError::NotFound(format!("运行 {run_id}")));
+    }
+    if let Some(task_id) = task_id {
+        tx.execute("UPDATE tasks SET status = 'pending' WHERE id = ?1 AND status = 'running'", [task_id])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instruction, agent: &Agent, outcome: &RunOutcome) -> AppResult<()> {
+    if outcome.status != "ok" {
+        finish_run(conn, &run.id, outcome, &outcome.status)?;
+        return mark_waiting(conn, instruction, outcome.error.as_deref().unwrap_or("组长回合失败"));
+    }
+    let roster = agents::list(conn, &instruction.project_id)?;
+    let target = rework_target_id(&outcome.final_text);
+    let task = rework_limit(conn, instruction, target.as_deref())?;
+    let guard = instruction_limits(instruction)?;
+    let limits = LimitContext {
+        discuss_rounds: instruction.discuss_rounds.max(0) as u32,
+        discuss_round_limit: guard.discuss_rounds, rework_limit: guard.reworks_per_task, task,
+        replacement_tasks: replacement_limits(conn, &instruction.id)?,
+    };
+    let parsed = match parse_final(&outcome.final_text, protocol_phase(&instruction.phase), &roster, &limits) {
+        Ok(parsed) => parsed,
+        Err(error) => return protocol_failed(conn, run, instruction, agent, outcome, &error.to_string()),
+    };
+    if instruction.phase != "intervention" && has_queued(conn, &instruction.id)? {
+        return park_leader(conn, run, instruction, agent, outcome);
+    }
+    if instruction.phase == "intervention" {
+        return apply_intervention(conn, run, instruction, agent, outcome, &parsed);
+    }
+    match parsed.action.kind {
+        ActionKind::Assign { decision, tasks } => {
+            let batch: Vec<NewTask> = tasks.into_iter().map(|task| NewTask {
+                assignee_agent_id: task.to,
+                title: task.title,
+                detail: task.detail,
+                replaces_task_id: task.replaces_task_id,
+            }).collect();
+            let inserted = instructions::insert_batch(conn, &instruction.id, Some(&agent.id), &decision, &batch)?;
+            messages::set_run(conn, inserted.decision_message_id, &run.id)?;
+            let tx = conn.unchecked_transaction()?;
+            save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
+            tx.execute("UPDATE instructions SET phase = 'execute', updated_at = ?1 WHERE id = ?2", params![now_ms(), instruction.id])?;
+            set_project_status(&tx, &instruction.project_id, "executing")?;
+            finish_run(&tx, &run.id, outcome, "ok")?;
+            remember_agent(&tx, run, agent, outcome)?;
+            tx.commit()?;
+        }
+        ActionKind::Reply { message } => {
+            let tx = conn.unchecked_transaction()?;
+            save_speech(&tx, instruction, agent, &run.id, reply_speech(&parsed.speech, &message))?;
+            if let Some(notice) = leftover_notice(&instructions::list_tasks(&tx, &instruction.id)?) {
+                messages::insert(&tx, &instruction.project_id, "system", None, "system", &notice)?;
+            }
+            let now = now_ms();
+            tx.execute(
+                "UPDATE instructions SET status = 'completed', finished_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, instruction.id],
+            )?;
+            set_project_status(&tx, &instruction.project_id, "idle")?;
+            finish_run(&tx, &run.id, outcome, "ok")?;
+            remember_agent(&tx, run, agent, outcome)?;
+            tx.commit()?;
+        }
+        ActionKind::Discuss { to, topic } => {
+            let tx = conn.unchecked_transaction()?;
+            save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
+            let stored = StoredSnapshot {
+                pending: Some(StoredPending::Discuss { agent_ids: to, topic, launched: false }),
+                limits: load_snapshot(&instruction.context_snapshot_json)?.limits,
+                ..StoredSnapshot::default()
+            };
+            tx.execute(
+                "UPDATE instructions SET phase = 'discuss', discuss_rounds = discuss_rounds + 1, context_snapshot_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![serde_json::to_string(&stored).map_err(|error| invalid(error.to_string()))?, now_ms(), instruction.id],
+            )?;
+            set_project_status(&tx, &instruction.project_id, "discussing")?;
+            finish_run(&tx, &run.id, outcome, "ok")?;
+            remember_agent(&tx, run, agent, outcome)?;
+            tx.commit()?;
+        }
+        ActionKind::Rework { task_id, feedback } => {
+            let tx = conn.unchecked_transaction()?;
+            save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
+            queue_rework(&tx, instruction, &task_id, &feedback)?;
+            finish_run(&tx, &run.id, outcome, "ok")?;
+            remember_agent(&tx, run, agent, outcome)?;
+            tx.commit()?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn apply_execute(conn: &Connection, run: &RunRow, instruction: &Instruction, agent: &Agent, outcome: &RunOutcome) -> AppResult<()> {
+    let task_id = run.task_id.clone().ok_or_else(|| invalid("执行回合缺少任务"))?;
+    let task = instructions::get_task(conn, &task_id)?;
+    let content = if outcome.final_text.trim().is_empty() {
+        outcome.error.clone().unwrap_or_else(|| "执行失败".to_string())
+    } else {
+        outcome.final_text.clone()
+    };
+    let report = messages::insert(conn, &instruction.project_id, "agent", Some(&agent.id), "report", &content)?;
+    messages::set_run(conn, report.id, &run.id)?;
+    // 正常退出不等于做完了：权限拒绝优先，任务转为受阻或按授权重跑。
+    let denial = match outcome.status.as_str() {
+        "ok" => outcome.denial.clone().or_else(|| report_denial(&content)),
+        "failed" => outcome.denial.clone(),
+        _ => None,
+    };
+    if let Some(denial) = denial {
+        return handle_denial(conn, run, instruction, agent, outcome, &task, report.id, denial);
+    }
+    if outcome.status == "ok" {
+        instructions::finish_task(conn, &task_id, "done", Some(report.id))?;
+    } else {
+        instructions::finish_task(conn, &task_id, "failed", Some(report.id))?;
+    }
+    finish_run(conn, &run.id, outcome, &outcome.status)?;
+    remember_agent(conn, run, agent, outcome)?;
+    let pending: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM tasks WHERE instruction_id = ?1 AND batch_id = ?2 \
+         AND superseded_by_task_id IS NULL AND status IN ('pending', 'running')",
+        params![instruction.id, instruction.current_batch],
+        |row| row.get(0),
+    )?;
+    let next_phase = if pending == 0 || outcome.status != "ok" { "review" } else { "execute" };
+    if has_queued(conn, &instruction.id)? {
+        ensure_resume_phase(conn, &instruction.id, next_phase)?;
+        let fresh = instructions::get(conn, &instruction.id)?;
+        arm_next_input(conn, &fresh)?;
+        return Ok(());
+    }
+    if next_phase == "review" {
+        set_phase(conn, &instruction.id, "review")?;
+        set_project_status(conn, &instruction.project_id, "discussing")?;
+    }
+    Ok(())
+}
+
+/// 执行回合遇到权限拒绝：有项目预授权就自动提权重跑一次，否则把任务标成受阻并等用户授权。
+/// 两种情况都不把任务记成完成。
+pub(super) fn handle_denial(
+    conn: &Connection, run: &RunRow, instruction: &Instruction, agent: &Agent, outcome: &RunOutcome,
+    task: &TaskRecord, report_id: i64, denial: crate::adapters::Denial,
+) -> AppResult<()> {
+    let mut ended = outcome.clone();
+    ended.status = "failed".into();
+    // 只有适配器从 CLI 事件里认出的拒绝才能触发自动提权；成员自己写的「受阻」不能被当成提权理由。
+    if instruction.elevated_allowed
+        && denial.source == crate::adapters::DenialSource::Adapter
+        && !task_elevated_before(conn, &task.id)?
+    {
+        finish_run_with(conn, &run.id, outcome, "failed", &format!("权限受阻，已自动提权重跑：{}", denial.detail))?;
+        // 任务回到待执行，由下一轮调度用高权限档重跑；同批其余任务保持待执行。
+        conn.execute("UPDATE tasks SET status = 'pending' WHERE id = ?1", [&task.id])?;
+        let mut snapshot = load_snapshot(&instruction.context_snapshot_json)?;
+        snapshot.elevated_task = Some(task.id.clone());
+        snapshot.elevated_reason = Some(denial.detail.clone());
+        save_snapshot(conn, &instruction.id, &snapshot)?;
+        remember_agent(conn, run, agent, &ended)?;
+        messages::insert(conn, &instruction.project_id, "system", None, "system", &format!(
+            "任务「{}」因权限受阻，未完成：{}。已按项目的高权限设置，用最高权限自动重跑一次。",
+            task.title, denial.detail
+        ))?;
+        set_project_status(conn, &instruction.project_id, "executing")?;
+        return Ok(());
+    }
+    instructions::finish_task(conn, &task.id, "blocked", Some(report_id))?;
+    finish_run_with(conn, &run.id, outcome, "failed", &format!("权限受阻：{}", denial.detail))?;
+    remember_agent(conn, run, agent, &ended)?;
+    let reason = format!("任务「{}」因权限受阻，等待授权后重试：{}", task.title, denial.detail);
+    messages::insert(conn, &instruction.project_id, "system", None, "system", &format!(
+        "{reason}\n授权只对这一次重试有效：以最高权限重跑这个任务，完成后继续剩余任务。\
+         也可以补充说明或放弃；已经改过的文件不会被自动撤销。"
+    ))?;
+    mark_waiting(conn, instruction, &reason)
+}
+
+/// 这条任务是否已经用过自动提权。用过再被拒就转人工，不无限重试。
+pub(super) fn task_elevated_before(conn: &Connection, task_id: &str) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM runs WHERE task_id = ?1 AND elevated = 1", [task_id], |row| row.get::<_, i64>(0),
+    )? > 0)
+}
+
+/// 成员按固定格式报告的受阻：`受阻：<操作>｜<原文摘要>`。识别不到就返回 None。
+pub(super) fn report_denial(text: &str) -> Option<crate::adapters::Denial> {
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix("受阻：").or_else(|| line.strip_prefix("受阻:"))?.trim();
+        if rest.is_empty() { return None; }
+        Some(crate::adapters::Denial {
+            tool: "成员报告".into(), detail: rest.chars().take(300).collect(),
+            source: crate::adapters::DenialSource::MemberReport,
+        })
+    })
+}
+
+pub(super) fn apply_member_discuss(conn: &Connection, instruction: &Instruction, agent: &Agent, run_id: &str, outcome: &RunOutcome) -> AppResult<()> {
+    let run = load_run(conn, run_id)?;
+    if outcome.status == "ok" {
+        let content = if outcome.final_text.trim().is_empty() { "（没有输出）" } else { outcome.final_text.trim() };
+        let speech = messages::insert(conn, &instruction.project_id, "agent", Some(&agent.id), "discussion", content)?;
+        messages::set_run(conn, speech.id, &run.id)?;
+        finish_run(conn, &run.id, outcome, "ok")?;
+    } else {
+        // 记为未发言，本轮照常继续。半截输出不当成发言。
+        let reason = outcome.error.as_deref().unwrap_or("回合没有完成");
+        messages::insert(conn, &instruction.project_id, "system", None, "system", &format!("{} 本轮未发言：{reason}", agent.name))?;
+        finish_run(conn, &run.id, outcome, &outcome.status)?;
+    }
+    remember_agent(conn, &run, agent, outcome)?;
+    if running_count(conn, &instruction.id)? == 0 {
+        if has_queued(conn, &instruction.id)? {
+            ensure_resume_phase(conn, &instruction.id, "decide")?;
+            let fresh = instructions::get(conn, &instruction.id)?;
+            arm_next_input(conn, &fresh)?;
+        } else {
+            set_phase(conn, &instruction.id, "decide")?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn apply_mention(conn: &Connection, run: &RunRow, instruction: &Instruction, agent: &Agent, outcome: &RunOutcome) -> AppResult<()> {
+    let content = if outcome.final_text.trim().is_empty() {
+        outcome.error.clone().unwrap_or_else(|| "点名没有完成".to_string())
+    } else {
+        outcome.final_text.clone()
+    };
+    let report = messages::insert(conn, &instruction.project_id, "agent", Some(&agent.id), "report", &content)?;
+    messages::set_run(conn, report.id, &run.id)?;
+    finish_run(conn, &run.id, outcome, &outcome.status)?;
+    remember_agent(conn, run, agent, outcome)?;
+    let fresh = instructions::get(conn, &instruction.id)?;
+    let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
+    snap.mention = None;
+    save_snapshot(conn, &instruction.id, &snap)?;
+    conn.execute(
+        "UPDATE instructions SET phase = 'intervention', wait_reason = ?1, updated_at = ?2 WHERE id = ?3",
+        params![format!("点名结果：{content}"), now_ms(), instruction.id],
+    )?;
+    set_project_status(conn, &instruction.project_id, "discussing")
+}
