@@ -187,8 +187,9 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
         ActionKind::Discuss { to, topic } => {
             let tx = conn.unchecked_transaction()?;
             save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
+            let return_phase = if instruction.phase == "review" { "review" } else { "decide" }.to_string();
             let stored = StoredSnapshot {
-                pending: Some(StoredPending::Discuss { agent_ids: to, topic, launched: false }),
+                pending: Some(StoredPending::Discuss { agent_ids: to, topic, launched: false, return_phase }),
                 limits: load_snapshot(&instruction.context_snapshot_json)?.limits,
                 ..StoredSnapshot::default()
             };
@@ -390,12 +391,16 @@ pub(super) fn apply_member_discuss(conn: &Connection, instruction: &Instruction,
     }
     remember_agent(conn, &run, agent, outcome)?;
     if running_count(conn, &instruction.id)? == 0 {
+        let return_phase = match load_snapshot(&instruction.context_snapshot_json)?.pending {
+            Some(StoredPending::Discuss { return_phase, .. }) if return_phase == "review" => "review",
+            _ => "decide",
+        };
         if has_queued(conn, &instruction.id)? {
-            ensure_resume_phase(conn, &instruction.id, "decide")?;
+            ensure_resume_phase(conn, &instruction.id, return_phase)?;
             let fresh = instructions::get(conn, &instruction.id)?;
             arm_next_input(conn, &fresh)?;
         } else {
-            set_phase(conn, &instruction.id, "decide")?;
+            set_phase(conn, &instruction.id, return_phase)?;
         }
     }
     Ok(())

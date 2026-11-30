@@ -1726,5 +1726,50 @@ mod tests {
         assert_eq!(instructions::get_task(&conn, &task_id).unwrap().status, "failed");
         assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap().unwrap().phase, "review");
     }
+
+    #[test]
+    fn review_parallel_peer_review_returns_to_review_and_legacy_snapshot_defaults_to_decide() {
+        let (conn, project_id, _) = setup(&["撰写", "审校甲", "审校乙"]);
+        start_team(&conn, &project_id);
+        let triage = advance(&conn, &project_id).unwrap();
+        assert!(triage[0].prompt.contains("单人快通道"));
+        let assign = fence(
+            "派工。",
+            r#"{"action":"assign","decision":"先出初稿","tasks":[{"to":"撰写","title":"写文章","detail":"产出文章"}]}"#,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+        let exec = advance(&conn, &project_id).unwrap();
+        apply_outcome(&conn, &exec[0].run_id, &ok_text("初稿完成")).unwrap();
+
+        // 组长进入 Review 后发起 2 人并行只读交叉审校
+        let review1 = advance(&conn, &project_id).unwrap();
+        assert!(review1[0].prompt.contains("只读并行交叉审校"));
+        let peer_req = fence(
+            "请两位只读复核。",
+            r#"{"action":"discuss","to":["审校甲","审校乙"],"topic":"复核文章逻辑与事实"}"#,
+        );
+        apply_outcome(&conn, &review1[0].run_id, &ok_text(&peer_req)).unwrap();
+
+        let reviewers = advance(&conn, &project_id).unwrap();
+        assert_eq!(reviewers.len(), 2);
+        assert!(reviewers[0].prompt.contains("# 只读交叉审校"));
+        assert!(reviewers[0].prompt.contains("严禁修改任何文件"));
+        apply_outcome(&conn, &reviewers[0].run_id, &ok_text("逻辑清晰，同意放行")).unwrap();
+        apply_outcome(&conn, &reviewers[1].run_id, &ok_text("事实核对无误")).unwrap();
+
+        // 并行审校全部完成后应回到 review（而非 decide），组长可执行 reply 签收
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap().unwrap().phase, "review");
+        let review2 = advance(&conn, &project_id).unwrap();
+        let signoff = fence("全部审校通过，正式交付。", r#"{"action":"reply","message":"全部审校通过，正式交付。"}"#);
+        apply_outcome(&conn, &review2[0].run_id, &ok_text(&signoff)).unwrap();
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap(), None);
+
+        // 旧快照没有 return_phase 字段时默认反序列化为 "decide"
+        let legacy = load_snapshot(&Some(r#"{"pending":{"kind":"discuss","agent_ids":["a"],"topic":"t","launched":true}}"#.to_string())).unwrap();
+        match legacy.pending {
+            Some(state::StoredPending::Discuss { return_phase, .. }) => assert_eq!(return_phase, "decide"),
+            _ => panic!("expected legacy discuss pending"),
+        }
+    }
 }
 

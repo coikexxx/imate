@@ -419,7 +419,11 @@ fn validate_phase(phase: Phase, action: &ProtocolAction, limits: &LimitContext) 
         Phase::Review => match &action.kind {
             ActionKind::Reply { .. } | ActionKind::Assign { .. } => Ok(()),
             ActionKind::Rework { task_id, .. } => validate_rework(task_id, limits),
-            ActionKind::Discuss { .. } => Err(invalid("验收阶段不能使用 discuss")),
+            ActionKind::Discuss { .. } if limits.discuss_rounds < limits.discuss_round_limit => Ok(()),
+            ActionKind::Discuss { .. } => Err(invalid(format!(
+                "审校或讨论已达 {} 轮，验收必须使用 reply、rework 或 assign",
+                limits.discuss_round_limit
+            ))),
         },
         Phase::Intervention => match (&action.kind, action.disposition) {
             (ActionKind::Reply { .. }, Some(Disposition::Continue | Disposition::End)) => Ok(()),
@@ -639,5 +643,15 @@ mod tests {
             );
             assert!(parse_final(&payload, Phase::Triage, &agents, &lim).is_err(), "应拒绝非法路径: {bad_path}");
         }
+    }
+
+    #[test]
+    fn review_allows_discuss_for_peer_review_within_discuss_round_limit() {
+        let agents = vec![agent("a", "审校甲"), agent("b", "审校乙")];
+        let review_discuss = "请两位只读复核报告。\n```imates\n{\"action\":\"discuss\",\"to\":[\"审校甲\",\"审校乙\"],\"topic\":\"只读复核报告数据与结构\"}\n```";
+        assert!(parse_final(review_discuss, Phase::Review, &agents, &limits(0, None)).is_ok());
+        assert!(parse_final(review_discuss, Phase::Review, &agents, &limits(2, None)).is_ok());
+        let over = parse_final(review_discuss, Phase::Review, &agents, &limits(3, None));
+        assert!(over.is_err());
     }
 }

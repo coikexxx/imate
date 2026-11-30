@@ -16,7 +16,7 @@ const CONSTRAINTS: &str = "\
 const PROTOCOL: &str = "\
 # 指令协议\n\
 回复末尾只能有一个闭合的 imates 代码块，之前的文字是发言。\n\
-reply 需要 message。discuss 需要 to 和 topic。assign 需要 decision 和 tasks，每项含 to、title、detail，可选 replaces_task_id。rework 需要 task_id 和 feedback。\n\
+reply 需要 message。discuss 需要 to 和 topic。assign 需要 decision 和 tasks，每项含 to、title、detail，可选 replaces_task_id 与 deliverables（files、requiredHeadings、criteria、checkCommand，用于自动核验客观产物）。rework 需要 task_id 和 feedback。\n\
 replaces_task_id 只能引用本条指令内尚未被替代的 failed/cancelled 任务，同一批不能重复替代；跨指令重试请新建任务，不要填写 replaces_task_id。旧消息里的任务编号不代表本条指令的任务。\n\
 只有干预研判可以带 disposition：continue、end 或 replace。";
 
@@ -40,6 +40,7 @@ pub struct TaskBrief<'a> {
     pub status: &'a str,
     pub detail: &'a str,
     pub report: Option<&'a str>,
+    pub verification: Option<&'a str>,
     pub in_effective_batch: bool,
 }
 
@@ -68,6 +69,8 @@ pub struct TeamSnapshot<'a> {
     pub intervention_note: &'a str,
     pub recovery: bool,
     pub fresh_session: bool,
+    /// 为 true 表示当前 Discuss 回合由组长在验收阶段发起，用于只读交叉审校产出。
+    pub peer_review: bool,
 }
 
 pub fn build_leader_prompt(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
@@ -128,10 +131,15 @@ fn render(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
 fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
     let body = match stage {
         Stage::Triage => format!(
-            "# 组长研判\n当前目标：{}\n能直接答复就使用 reply，不要为了显得忙而发起讨论或派工。\n\
-派工时每个任务的 detail 要写清要做什么、交付什么、怎样算完成。\n\
+            "# 组长研判\n当前目标：{}\n单人快通道：能直接答复就使用 reply；目标单一明确时可直接一步 assign 给最合适的一名成员，不要为了显得忙而发起多余讨论。\n\
+派工时每个任务的 detail 要写清要做什么、交付什么、怎样算完成，必要时附带 deliverables（files/requiredHeadings/criteria/checkCommand）供系统自动核验。\n\
 把活拆小：单个执行任务控制在十分钟左右，预计更久的拆成多个可独立验证的任务。\n\n{PROTOCOL}",
             snapshot.goal.trim()
+        ),
+        Stage::Discuss if snapshot.peer_review => format!(
+            "# 只读交叉审校\n审校议题：{}\n请只读检查当前批次任务的交付产物与汇报，指出具体缺口、风险或给出放行结论。\n本回合严禁修改任何文件。\n\n当前任务与客观核验事实：\n{}",
+            snapshot.topic.trim(),
+            format_tasks(snapshot.tasks)
         ),
         Stage::Discuss => format!(
             "# 成员讨论\n议题：{}\n请给出立场和理由，可以反驳他人。本回合不得修改文件。",
@@ -175,8 +183,16 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
                     snapshot.rework_limit
                 )
             };
+            let remaining_discuss = snapshot.discuss_round_limit.saturating_sub(snapshot.discuss_rounds);
+            let review_discuss_rule = if remaining_discuss > 0 {
+                format!(
+                    "如需多视角复核重要产出，可使用 discuss 指派其他成员进行只读并行交叉审校（当前剩余 {remaining_discuss} 轮讨论/审校额度），审校后回到本阶段拍板。"
+                )
+            } else {
+                "讨论/审校轮次已用满，请直接用 reply、rework 或 assign 做出验收决定。".to_string()
+            };
             format!(
-                "# 组长验收\n对照项目规章和各成员的边界检查。{rework_rule}\n\
+                "# 组长验收\n对照项目规章、客观产物核验结果和各成员的边界检查。{rework_rule}\n{review_discuss_rule}\n\
 状态 blocked 表示任务因权限受阻没有完成，不算完成；它需要用户授权后才能重跑。\n\
 需要新派工时同样把活拆小：单个执行任务控制在十分钟左右。\n{}\n\n{PROTOCOL}",
                 format_tasks(snapshot.tasks)
@@ -203,7 +219,8 @@ fn format_tasks(tasks: &[TaskBrief<'_>]) -> String {
     tasks.iter().map(|task| {
         let report = task.report.unwrap_or("尚无汇报");
         let batch = if task.in_effective_batch { "当前有效批次" } else { "非当前有效任务" };
-        format!("- 编号 {}｜{}｜{}｜{}｜状态 {}｜汇报：{}", task.id, task.title, task.assignee, batch, task.status, report)
+        let verified = task.verification.map(|v| format!("｜产物核验：{v}")).unwrap_or_default();
+        format!("- 编号 {}｜{}｜{}｜{}｜状态 {}{}｜汇报：{}", task.id, task.title, task.assignee, batch, task.status, verified, report)
     }).collect::<Vec<_>>().join("\n")
 }
 
@@ -280,7 +297,7 @@ mod tests {
 
     fn task_brief<'a>() -> TaskBrief<'a> {
         TaskBrief { id: "task-7", title: "登录校验", assignee: "前端", status: "done", detail: "写清校验规则",
-            report: Some("已经写好校验"), in_effective_batch: true }
+            report: Some("已经写好校验"), verification: None, in_effective_batch: true }
     }
 
     fn snapshot<'a>(
@@ -294,6 +311,7 @@ mod tests {
             discuss_round_limit: 3, rework_limit: 2,
             decision: Some("有效决议：用手写校验"), tasks, current_task: current,
             intervention_note: "用户补充了验收标准", recovery: false, fresh_session: false,
+            peer_review: false,
         }
     }
 
@@ -385,7 +403,7 @@ mod tests {
         let (project, leader, _) = world();
         let roster = vec![leader.clone()];
         let tasks = vec![TaskBrief { id: "t1", title: "校验", assignee: "前端", status: "failed", detail: "补齐失败路径",
-            report: Some("写到一半失败"), in_effective_batch: true }];
+            report: Some("写到一半失败"), verification: None, in_effective_batch: true }];
         let mut recent: Vec<Message> = (0..25).map(|index| message(index, &format!("历史{index}"), None)).collect();
         recent.push(message(200, "越界消息不能出现", None));
         let mut snap = snapshot(&project, &leader, &roster, &[], &[], &recent, &tasks, None);

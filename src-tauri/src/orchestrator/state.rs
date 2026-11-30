@@ -99,10 +99,21 @@ impl Default for StoredSnapshot {
     }
 }
 
+pub(super) fn default_return_phase() -> String {
+    "decide".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(super) enum StoredPending {
-    Discuss { agent_ids: Vec<String>, topic: String, launched: bool },
+    Discuss {
+        agent_ids: Vec<String>,
+        topic: String,
+        launched: bool,
+        /// 讨论结束后的返回阶段："decide"（常规讨论）或 "review"（验收期只读交叉审校）。
+        #[serde(default = "default_return_phase")]
+        return_phase: String,
+    },
 }
 
 pub(super) struct RunRow {

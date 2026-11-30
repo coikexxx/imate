@@ -324,7 +324,7 @@ pub(super) fn continue_instruction_in(tx: &Connection, instruction: &Instruction
             Ok(valid) => {
                 clear_stash(tx, &fresh.id)?;
                 tx.execute("UPDATE instructions SET resume_phase = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), fresh.id])?;
-                return replay_action(tx, &fresh, valid, stashed_run_id.as_deref());
+                return replay_action(tx, &fresh, valid, stashed_run_id.as_deref(), &phase);
             }
             Err(error) => return Err(error),
         }
@@ -381,7 +381,13 @@ pub(super) fn replace_batch(
 }
 
 /// 重放暂存的组长动作。`run_id` 是产生该动作的组长运行；旧数据没有记录时为 None，决议消息不链接。
-pub(super) fn replay_action(conn: &Connection, instruction: &Instruction, parsed: protocol::ParsedLeaderTurn, run_id: Option<&str>) -> AppResult<()> {
+pub(super) fn replay_action(
+    conn: &Connection,
+    instruction: &Instruction,
+    parsed: protocol::ParsedLeaderTurn,
+    run_id: Option<&str>,
+    origin_phase: &str,
+) -> AppResult<()> {
     let leader = leader(conn, &instruction.project_id)?;
     match parsed.action.kind {
         ActionKind::Assign { decision, tasks } => {
@@ -418,8 +424,9 @@ pub(super) fn replay_action(conn: &Connection, instruction: &Instruction, parsed
             set_project_status(conn, &instruction.project_id, "idle")
         }
         ActionKind::Discuss { to, topic } => {
+            let return_phase = if origin_phase == "review" { "review" } else { "decide" }.to_string();
             let stored = StoredSnapshot {
-                pending: Some(StoredPending::Discuss { agent_ids: to, topic, launched: false }),
+                pending: Some(StoredPending::Discuss { agent_ids: to, topic, launched: false, return_phase }),
                 limits: load_snapshot(&instruction.context_snapshot_json)?.limits,
                 ..StoredSnapshot::default()
             };

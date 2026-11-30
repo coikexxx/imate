@@ -95,13 +95,15 @@ pub(super) fn schedule_leader(conn: &Connection, instruction: &Instruction, stag
 
 pub(super) fn schedule_discuss(conn: &Connection, instruction: &Instruction) -> AppResult<Vec<TurnSpec>> {
     let mut stored = load_snapshot(&instruction.context_snapshot_json)?;
-    let Some(StoredPending::Discuss { agent_ids, topic, launched }) = stored.pending.clone() else {
+    let Some(StoredPending::Discuss { agent_ids, topic, launched, return_phase }) = stored.pending.clone() else {
         return Err(invalid("讨论阶段缺少成员和议题"));
     };
     if launched {
-        set_phase(conn, &instruction.id, "decide")?;
+        let target_phase = if return_phase == "review" { "review" } else { "decide" };
+        let target_stage = if target_phase == "review" { Stage::Review } else { Stage::Decide };
+        set_phase(conn, &instruction.id, target_phase)?;
         let refreshed = instructions::get(conn, &instruction.id)?;
-        return schedule_leader(conn, &refreshed, Stage::Decide);
+        return schedule_leader(conn, &refreshed, target_stage);
     }
     if !reserve(conn, instruction, agent_ids.len() as i64)? {
         return Ok(Vec::new());
@@ -116,7 +118,7 @@ pub(super) fn schedule_discuss(conn: &Connection, instruction: &Instruction) -> 
         let run_id = insert_run(conn, &agent, "discuss", &instruction.id, None, prompt_bound, false)?;
         specs.push(spec(run_id, agent.id, &instruction.id, None, "discuss", prompt, prompt_bound, false));
     }
-    stored.pending = Some(StoredPending::Discuss { agent_ids, topic, launched: true });
+    stored.pending = Some(StoredPending::Discuss { agent_ids, topic, launched: true, return_phase });
     stored.message_bound = Some(bound);
     save_snapshot(conn, &instruction.id, &stored)?;
     set_project_status(conn, &instruction.project_id, "discussing")?;
@@ -276,8 +278,14 @@ pub(super) fn compose_prompt(
             reports.iter().find(|(message_id, _)| *message_id == id).map(|(_, content)| content.as_str())
         });
         TaskBrief {
-            id: &task.id, title: &task.title, assignee, status: &task.status, detail: &task.detail,
-            report, in_effective_batch: in_effective_batch(instruction, task),
+            id: &task.id,
+            title: &task.title,
+            assignee,
+            status: &task.status,
+            detail: &task.detail,
+            report,
+            verification: task.verification.as_ref().map(|v| v.summary.as_str()),
+            in_effective_batch: in_effective_batch(instruction, task),
         }
     }).collect();
     let current_brief = current.and_then(|task| briefs.iter().find(|brief| brief.id == task.id));
@@ -292,6 +300,11 @@ pub(super) fn compose_prompt(
     let fresh = crate::store::runs::resumable_session(conn, agent, mode)?.is_none();
     let rounds = instruction.discuss_rounds.max(0) as u32;
     let guard = instruction_limits(instruction)?;
+    let peer_review = stage == Stage::Discuss
+        && matches!(
+            load_snapshot(&instruction.context_snapshot_json)?.pending,
+            Some(StoredPending::Discuss { ref return_phase, .. }) if return_phase == "review"
+        );
     let snapshot = TeamSnapshot {
         message_bound: bound,
         rules_version: &rules_version,
@@ -314,6 +327,7 @@ pub(super) fn compose_prompt(
         intervention_note: instruction.wait_reason.as_deref().unwrap_or(""),
         recovery: fresh,
         fresh_session: fresh,
+        peer_review,
     };
     let prompt = match stage {
         Stage::Discuss | Stage::Execute => prompts::build_member_prompt(stage, &snapshot)?,
