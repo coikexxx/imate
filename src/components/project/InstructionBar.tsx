@@ -1,6 +1,7 @@
 import { errorHint } from "../../lib/errorHint";
 import { instructionBarState } from "../../lib/instructionActions";
 import { describeWaitReason } from "../../lib/runErrors";
+import { activeInstructionBanner } from "../../lib/verification";
 import type { Instruction, TaskItem } from "../../types";
 import { Button, buttonClass, inputClass } from "../ui/ui";
 
@@ -11,6 +12,7 @@ interface Props {
   supplement: string;
   busy: boolean;
   cleanupRequired: boolean;
+  retryNotice?: string | null;
   onSupplementChange: (value: string) => void;
   onRetry: () => void;
   onSupplement: () => void;
@@ -25,6 +27,7 @@ export function InstructionBar({
   supplement,
   busy,
   cleanupRequired,
+  retryNotice,
   onSupplementChange,
   onRetry,
   onSupplement,
@@ -39,8 +42,21 @@ export function InstructionBar({
   const blocked = tasks.filter((task) => task.status === "blocked");
   const canAuthorize = blocked.length > 0 && instruction?.status === "waiting_user";
   const wait = describeWaitReason(instruction?.waitReason);
+  const activeBanner = activeInstructionBanner(instruction, retryNotice);
 
-  if (!canAuthorize && !actions.showActions) return null;
+  if (!canAuthorize && !actions.showActions) {
+    if (!activeBanner) return null;
+    return (
+      <div className="border-t border-line bg-surface-subtle/80 px-4 py-2 text-xs text-ink-secondary">
+        <p className="flex flex-wrap items-center gap-2 leading-5">
+          <span className="inline-flex items-center rounded-md border border-line bg-surface px-1.5 py-0.5 text-[11px] font-medium text-ink">
+            {activeBanner.label}
+          </span>
+          <span className="min-w-0 flex-1 break-words">{activeBanner.detail}</span>
+        </p>
+      </div>
+    );
+  }
 
   if (wait?.kind === "turn_limit") {
     return (

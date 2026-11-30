@@ -7,6 +7,11 @@ import {
   sortTrajectory,
   trajectorySummary,
 } from "../../lib/trajectory";
+import {
+  formatPendingDeliverables,
+  formatVerificationChecks,
+  verificationBadge,
+} from "../../lib/verification";
 import type { Agent, TaskItem } from "../../types";
 import { Icon } from "../ui/Icon";
 
@@ -29,6 +34,7 @@ interface Props {
 /** 团队轨迹：概览 + 时间轴。默认展示全部任务，可只看未结束。 */
 export function TrajectoryPanel({ tasks, agents }: Props) {
   const [onlyOpen, setOnlyOpen] = useState(false);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const scroll = useRef<HTMLDivElement>(null);
   const current = useRef<HTMLLIElement>(null);
   const summary = trajectorySummary(tasks);
@@ -36,6 +42,10 @@ export function TrajectoryPanel({ tasks, agents }: Props) {
   const visible = filterTrajectory(ordered, onlyOpen);
   const firstOpen = ordered.findIndex((task) => (OPEN_TASK_STATUSES as readonly string[]).includes(task.status));
   const anchorId = firstOpen > 0 ? ordered[firstOpen - 1].id : ordered[firstOpen]?.id ?? null;
+
+  function toggleVerification(taskId: string) {
+    setExpandedIds((prev) => ({ ...prev, [taskId]: !prev[taskId] }));
+  }
 
   useEffect(() => {
     const box = scroll.current;
@@ -105,6 +115,12 @@ export function TrajectoryPanel({ tasks, agents }: Props) {
               const row = taskRowLabel(task, agents);
               const { ref, text } = parseTaskRef(row.title);
               const tone = TONE[task.status] ?? "pending";
+              const badge = verificationBadge(task);
+              const expanded = Boolean(expandedIds[task.id]);
+              const checks = expanded && task.verification ? formatVerificationChecks(task.verification) : [];
+              const pendingItems = expanded && !task.verification && task.deliverables
+                ? formatPendingDeliverables(task.deliverables)
+                : [];
               return (
                 <li key={task.id} ref={task.id === anchorId ? current : undefined} className={`studio-trajectory-item is-${tone}`}>
                   <span className="studio-trajectory-node" aria-hidden="true" />
@@ -117,7 +133,51 @@ export function TrajectoryPanel({ tasks, agents }: Props) {
                       <span>{row.member}</span>
                       <span aria-hidden="true">·</span>
                       <span className="studio-trajectory-status">{row.status}</span>
+                      {badge && (
+                        <button
+                          type="button"
+                          className={`studio-trajectory-verify is-${badge.tone}`}
+                          aria-expanded={expanded}
+                          onClick={() => toggleVerification(task.id)}
+                        >
+                          {badge.label}
+                        </button>
+                      )}
                     </p>
+                    {expanded && (checks.length > 0 || pendingItems.length > 0) && (
+                      <div className="studio-trajectory-checks">
+                        {task.verification?.summary && (
+                          <p className="studio-trajectory-check-summary">{task.verification.summary}</p>
+                        )}
+                        <ul className="studio-trajectory-check-list">
+                          {checks.map((check, index) => (
+                            <li key={`${check.kindLabel}-${check.target}-${index}`} className={check.passed ? "is-ok" : "is-warn"}>
+                              <span className="studio-trajectory-check-mark" aria-hidden="true">
+                                {check.passed ? "✓" : "!"}
+                              </span>
+                              <div className="studio-trajectory-check-main">
+                                <p className="studio-trajectory-check-target">
+                                  <span className="studio-trajectory-check-kind">{check.kindLabel}</span>
+                                  <code>{check.target}</code>
+                                </p>
+                                {check.detail && <p className="studio-trajectory-check-detail">{check.detail}</p>}
+                              </div>
+                            </li>
+                          ))}
+                          {pendingItems.map((item, index) => (
+                            <li key={`${item.kindLabel}-${item.target}-${index}`} className="is-neutral">
+                              <span className="studio-trajectory-check-mark" aria-hidden="true">·</span>
+                              <div className="studio-trajectory-check-main">
+                                <p className="studio-trajectory-check-target">
+                                  <span className="studio-trajectory-check-kind">{item.kindLabel}</span>
+                                  <code>{item.target}</code>
+                                </p>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                   </div>
                 </li>
               );

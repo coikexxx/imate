@@ -1,6 +1,13 @@
 /** 任务轨迹的纯函数：编号抽取、概览统计、排序与筛选。 */
 
-type TaskLike = { id: string; title: string; status: string; orderIndex: number; createdAt: number };
+type TaskLike = {
+  id: string;
+  title: string;
+  status: string;
+  orderIndex: number;
+  createdAt: number;
+  verification?: { passed: boolean } | null;
+};
 
 /** 与后端状态一致；顺序用于概览计数与「未结束」判断。 */
 export const OPEN_TASK_STATUSES = ["running", "pending", "blocked"] as const;
@@ -34,9 +41,13 @@ export interface TrajectorySummary {
   open: number;
   /** 已完成占比，四舍五入到整数；没有任务时为 0。 */
   donePercent: number;
+  /** 已有客观核验通过记录的任务数。 */
+  verifiedPassed: number;
+  /** 已有客观核验缺口记录的任务数。 */
+  verifiedFailed: number;
 }
 
-export function trajectorySummary(tasks: Pick<TaskLike, "status">[]): TrajectorySummary {
+export function trajectorySummary(tasks: Array<Pick<TaskLike, "status"> & { verification?: { passed: boolean } | null }>): TrajectorySummary {
   const count = (status: string) => tasks.filter((task) => task.status === status).length;
   const total = tasks.length;
   const done = count("done");
@@ -53,6 +64,8 @@ export function trajectorySummary(tasks: Pick<TaskLike, "status">[]): Trajectory
     cancelled: count("cancelled"),
     open: running + pending + blocked,
     donePercent: total > 0 ? Math.round((done / total) * 100) : 0,
+    verifiedPassed: tasks.filter((task) => task.verification?.passed === true).length,
+    verifiedFailed: tasks.filter((task) => task.verification?.passed === false).length,
   };
 }
 

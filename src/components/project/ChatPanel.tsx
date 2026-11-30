@@ -6,6 +6,7 @@ import { errorHint } from "../../lib/errorHint";
 import { mentionCandidates, parseMention, shouldSendOnEnter } from "../../lib/mentions";
 import { modelNote } from "../../lib/modelNote";
 import { describeCleanup, describeRunFinished } from "../../lib/runErrors";
+import { extractActiveRetryNotice } from "../../lib/verification";
 import { shirtColor } from "../../office/layout";
 import { attachProjectEvents, projectStore } from "../../stores/project";
 import type { Agent, Instruction, ProjectStatus, TaskItem } from "../../types";
@@ -184,6 +185,11 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
   const visibleCleanup = projectMatches ? state.cleanupRequired : [];
   const lastRun = projectMatches ? state.lastRun : null;
   const runNotice = lastRun ? describeRunFinished(lastRun.status, lastRun.error) : null;
+  const retryNotice = extractActiveRetryNotice(
+    instruction,
+    visibleMessages[visibleMessages.length - 1],
+    visibleStreams.some((item) => item.text.trim().length > 0),
+  );
   const hint = errorHint(lastRun?.error) ?? errorHint(state.error);
   const busy = projectMatches && (Boolean(state.activeRunId) || state.sending);
   const canQueue = instruction?.projectId === projectId && instruction.kind === "team" && instruction.status === "running";
@@ -512,6 +518,7 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
           supplement={supplement}
           busy={acting || busy}
           cleanupRequired={visibleCleanup.length > 0}
+          retryNotice={retryNotice}
           onSupplementChange={setSupplement}
           onRetry={() => void resume("retry")}
           onSupplement={() => void resume("supplement", supplement)}

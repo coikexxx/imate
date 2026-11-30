@@ -59,4 +59,19 @@ describe("回合终态文案", () => {
     expect(notice?.next).toMatch(/放弃后发新指令/);
     expect(notice?.next).not.toMatch(/补充说明可以继续/);
   });
+
+  it("识别瞬时上游或网络故障，区分于普通参数/业务失败", () => {
+    for (const error of [
+      "HTTP 429 Too Many Requests",
+      "503 Service Unavailable",
+      "upstream connection reset by peer",
+      "检测到上游限流，退避重试后仍未恢复",
+    ]) {
+      const notice = describeRunFinished("failed", error);
+      expect(notice, error).toMatchObject({ kind: "transient", title: "上游或网络瞬时故障", detail: error });
+      expect(notice?.next).toMatch(/自动退避重试|稍后重试/);
+    }
+    const waitNotice = describeWaitReason("网络瞬时中断：ECONNRESET");
+    expect(waitNotice).toMatchObject({ kind: "transient", title: "上游或网络瞬时故障" });
+  });
 });
