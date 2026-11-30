@@ -168,8 +168,28 @@ pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> 
         prompt_agent.session_id = None;
     }
     let (mut prompt, bound) = compose_prompt(conn, instruction, &prompt_agent, Stage::Execute, Some(&task), "", None)?;
+    if let Some(deliverables) = task.deliverables.as_ref().filter(|d| !d.is_empty()) {
+        let mut lines = vec!["\n\n# 交付契约（提交后将自动核验）".to_string()];
+        if !deliverables.files.is_empty() {
+            lines.push(format!("- 必出非空文件：{}", deliverables.files.join("、")));
+        }
+        if !deliverables.required_headings.is_empty() {
+            lines.push(format!("- 必含章节/要点：{}", deliverables.required_headings.join("、")));
+        }
+        if !deliverables.criteria.is_empty() {
+            lines.push(format!("- 验收标准：{}", deliverables.criteria.join("；")));
+        }
+        if let Some(cmd) = deliverables.check_command.as_deref() {
+            lines.push(format!("- 核验命令：{cmd}"));
+        }
+        prompt.push_str(&lines.join("\n"));
+    }
     if let Some(feedback) = rework_feedback.as_deref().filter(|text| !text.trim().is_empty()) {
-        prompt.push_str(&format!("\n\n# 返工意见\n组长验收打回了该任务，请按以下意见修改后再汇报：\n{}", feedback.trim()));
+        if let Some(gaps) = feedback.strip_prefix(super::outcome::VERIFY_GAP_MARKER) {
+            prompt.push_str(&format!("\n\n# 产物核验未通过\n上一回合提交未通过系统客观核验，请直接补齐以下缺口后再汇报：\n{}", gaps.trim()));
+        } else {
+            prompt.push_str(&format!("\n\n# 返工意见\n组长验收打回了该任务，请按以下意见修改后再汇报：\n{}", feedback.trim()));
+        }
     }
     if elevated {
         prompt.push_str(&format!(

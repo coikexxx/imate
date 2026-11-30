@@ -131,9 +131,31 @@ pub(super) async fn drive_team(app: tauri::AppHandle, project_id: String, mut pe
             match handle.await {
                 Ok((spec, StepResult::Outcome(outcome))) => {
                     let state = app.state::<AppState>();
+                    // 客观产物核验（含可选命令）必须在持有数据库锁之外执行，避免阻塞事件和界面查询。
+                    let verification = if spec.mode == "execute" && outcome.status == "ok" && outcome.cleanup_complete {
+                        let target = spec.task_id.as_deref().and_then(|task_id| {
+                            let conn = state.db_lock().ok()?;
+                            let task = crate::store::instructions::get_task(&conn, task_id).ok()?;
+                            let project = projects::get(&conn, &project_id).ok()?;
+                            Some((PathBuf::from(project.folder_path), task))
+                        });
+                        if let Some((folder, task)) = target {
+                            tauri::async_runtime::spawn_blocking(move || {
+                                use crate::orchestrator::verifier::{DeliverableVerifier, TaskVerifier};
+                                DeliverableVerifier::default().verify(&folder, &task).ok().flatten()
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let Ok(conn) = state.db_lock() else { halted = true; continue };
                     let floor = max_message_id(&conn, &project_id).unwrap_or(0);
-                    let applied = apply_team_outcome(&conn, &spec.run_id, &outcome);
+                    let applied = apply_team_outcome_with_verification(&conn, &spec.run_id, &outcome, verification);
                     let saved = runs::get(&conn, &spec.run_id).ok();
                     emit_messages_after(&app, &conn, &project_id, &spec, floor);
                     drop(conn);
@@ -376,12 +398,22 @@ pub(super) fn wait_instruction(conn: &Connection, project_id: &str, reason: &str
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn apply_team_outcome(conn: &Connection, run_id: &str, outcome: &crate::runner::RunOutcome) -> AppResult<()> {
+    apply_team_outcome_with_verification(conn, run_id, outcome, None)
+}
+
+pub(super) fn apply_team_outcome_with_verification(
+    conn: &Connection,
+    run_id: &str,
+    outcome: &crate::runner::RunOutcome,
+    verification: Option<crate::store::instructions::TaskVerification>,
+) -> AppResult<()> {
     // 迟到或重复的结果不进入兜底，避免把已恢复的指令再次置为等待。
     if runs::get(conn, run_id)?.status != "running" {
         return Err(AppError::Invalid("运行已结束".into()));
     }
-    match crate::orchestrator::apply_outcome(conn, run_id, outcome) {
+    match crate::orchestrator::apply_outcome_with_verification(conn, run_id, outcome, verification) {
         Ok(()) => Ok(()),
         Err(error) => {
             if let Err(cleanup) = crate::orchestrator::fail_outcome(conn, run_id, outcome, &error.to_string()) {

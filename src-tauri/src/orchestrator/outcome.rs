@@ -3,16 +3,30 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::error::{AppError, AppResult};
 use crate::runner::RunOutcome;
 use crate::store::agents::{self, Agent};
-use crate::store::instructions::{self, Instruction, NewTask, TaskRecord};
+use crate::store::instructions::{self, Instruction, NewTask, TaskRecord, TaskVerification};
 use crate::store::messages;
 use crate::store::now_ms;
 use super::intervention::{apply_intervention, arm_next_input, park_leader};
 use super::protocol::{parse_final, rework_target_id, ActionKind, LimitContext};
 use super::remedy::protocol_failed;
 use super::state::*;
+use super::verifier::format_gap_feedback;
+
+pub(super) const VERIFY_GAP_MARKER: &str = "__VERIFY_GAP__\n";
 
 /// 记录一个已经预留的回合结果，并推进阶段。不在这里启动下一回合。
+#[cfg(test)]
 pub fn apply_outcome(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> AppResult<()> {
+    apply_outcome_with_verification(conn, run_id, outcome, None)
+}
+
+/// 记录一个已经预留的回合结果，并附带在数据库锁外已算出的客观产物核验报告。
+pub fn apply_outcome_with_verification(
+    conn: &Connection,
+    run_id: &str,
+    outcome: &RunOutcome,
+    verification: Option<TaskVerification>,
+) -> AppResult<()> {
     let run = load_run(conn, run_id)?;
     if run.status != "running" {
         return Err(invalid("运行已结束"));
@@ -29,7 +43,7 @@ pub fn apply_outcome(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> A
     if run.mode == "execute" && run.task_id.is_none() {
         apply_mention(conn, &run, &instruction, &agent, outcome)
     } else if run.mode == "execute" {
-        apply_execute(conn, &run, &instruction, &agent, outcome)
+        apply_execute(conn, &run, &instruction, &agent, outcome, verification)
     } else if is_leader {
         apply_leader(conn, &run, &instruction, &agent, outcome)
     } else {
@@ -199,7 +213,14 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
     Ok(())
 }
 
-pub(super) fn apply_execute(conn: &Connection, run: &RunRow, instruction: &Instruction, agent: &Agent, outcome: &RunOutcome) -> AppResult<()> {
+pub(super) fn apply_execute(
+    conn: &Connection,
+    run: &RunRow,
+    instruction: &Instruction,
+    agent: &Agent,
+    outcome: &RunOutcome,
+    verification: Option<TaskVerification>,
+) -> AppResult<()> {
     let task_id = run.task_id.clone().ok_or_else(|| invalid("执行回合缺少任务"))?;
     let task = instructions::get_task(conn, &task_id)?;
     let content = if outcome.final_text.trim().is_empty() {
@@ -218,8 +239,52 @@ pub(super) fn apply_execute(conn: &Connection, run: &RunRow, instruction: &Instr
     if let Some(denial) = denial {
         return handle_denial(conn, run, instruction, agent, outcome, &task, report.id, denial);
     }
+    let mut bounced_by_verifier = false;
+    let mut verification_exhausted = false;
     if outcome.status == "ok" {
-        instructions::finish_task(conn, &task_id, "done", Some(report.id))?;
+        if let Some(check_report) = verification {
+            instructions::set_task_verification(conn, &task_id, &check_report)?;
+            if check_report.passed {
+                instructions::finish_task(conn, &task_id, "done", Some(report.id))?;
+            } else {
+                let limit = i64::from(instruction_limits(instruction)?.reworks_per_task);
+                if task.rework_count < limit {
+                    // 客观产物核验未通过且未达返工上限：直接退回原执行成员自修，不消耗组长回合。
+                    conn.execute(
+                        "UPDATE tasks SET status = 'pending', rework_count = rework_count + 1, \
+                         report_message_id = ?1, finished_at = NULL WHERE id = ?2",
+                        params![report.id, task_id],
+                    )?;
+                    let fresh_inst = instructions::get(conn, &instruction.id)?;
+                    let mut snap = load_snapshot(&fresh_inst.context_snapshot_json)?;
+                    snap.rework_task = Some(task_id.clone());
+                    snap.rework_feedback = Some(format!("{VERIFY_GAP_MARKER}{}", format_gap_feedback(&check_report)));
+                    save_snapshot(conn, &instruction.id, &snap)?;
+                    messages::insert(
+                        conn,
+                        &instruction.project_id,
+                        "system",
+                        None,
+                        "system",
+                        &format!("任务「{}」客观产物核验未通过（{}），已自动退回成员补齐。", task.title, check_report.summary),
+                    )?;
+                    bounced_by_verifier = true;
+                } else {
+                    instructions::finish_task(conn, &task_id, "failed", Some(report.id))?;
+                    messages::insert(
+                        conn,
+                        &instruction.project_id,
+                        "system",
+                        None,
+                        "system",
+                        &format!("任务「{}」客观产物核验仍未通过且已达返工上限（{}），移交组长裁决。", task.title, check_report.summary),
+                    )?;
+                    verification_exhausted = true;
+                }
+            }
+        } else {
+            instructions::finish_task(conn, &task_id, "done", Some(report.id))?;
+        }
     } else {
         instructions::finish_task(conn, &task_id, "failed", Some(report.id))?;
     }
@@ -231,7 +296,13 @@ pub(super) fn apply_execute(conn: &Connection, run: &RunRow, instruction: &Instr
         params![instruction.id, instruction.current_batch],
         |row| row.get(0),
     )?;
-    let next_phase = if pending == 0 || outcome.status != "ok" { "review" } else { "execute" };
+    let next_phase = if bounced_by_verifier {
+        "execute"
+    } else if pending == 0 || outcome.status != "ok" || verification_exhausted {
+        "review"
+    } else {
+        "execute"
+    };
     if has_queued(conn, &instruction.id)? {
         ensure_resume_phase(conn, &instruction.id, next_phase)?;
         let fresh = instructions::get(conn, &instruction.id)?;

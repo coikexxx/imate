@@ -489,7 +489,6 @@ pub fn insert_batch_in(
 }
 
 /// 写入客观产物核验结果（可在调用方事务内执行）。
-#[allow(dead_code, reason = "Task 5 客观产物事实门禁接入写入")]
 pub fn set_task_verification(conn: &Connection, task_id: &str, verification: &TaskVerification) -> AppResult<()> {
     let json = serde_json::to_string(verification)
         .map_err(|error| invalid(format!("核验结果序列化失败：{error}")))?;

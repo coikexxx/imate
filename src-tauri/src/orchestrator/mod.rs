@@ -1,6 +1,7 @@
 pub mod prompts;
 pub mod protocol;
 pub mod retry;
+pub mod verifier;
 mod intervention;
 mod outcome;
 mod remedy;
@@ -13,7 +14,9 @@ pub use intervention::{
 };
 #[cfg(test)]
 pub use intervention::open_direct_instruction;
-pub use outcome::{apply_outcome, fail_launch, fail_outcome};
+#[cfg(test)]
+pub use outcome::apply_outcome;
+pub use outcome::{apply_outcome_with_verification, fail_launch, fail_outcome};
 pub use remedy::rebuild_turn;
 pub use scheduler::advance;
 pub use state::TurnSpec;
@@ -1652,6 +1655,76 @@ mod tests {
         assert_eq!(crate::store::runs::get(&conn, &intervention[0].run_id).unwrap().status, "running");
         let inst = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
         assert!(load_snapshot(&inst.context_snapshot_json).unwrap().stashed_text.is_some());
+    }
+
+    #[test]
+    fn verifier_bounces_missing_deliverable_without_leader_turn_and_stops_at_rework_limit() {
+        use crate::orchestrator::verifier::{DeliverableVerifier, TaskVerifier};
+        let (conn, project_id, agents) = setup(&["调研"]);
+        let folder = std::path::PathBuf::from(projects::get(&conn, &project_id).unwrap().folder_path);
+        std::fs::create_dir_all(&folder).unwrap();
+        start_team(&conn, &project_id);
+        let leader = advance(&conn, &project_id).unwrap();
+        let assign = fence(
+            "派工。",
+            r#"{"action":"assign","decision":"产出文档","tasks":[{"to":"调研","title":"写分析","detail":"输出 out.md","deliverables":{"files":["out.md"],"requiredHeadings":["结论"]}}]}"#,
+        );
+        apply_outcome(&conn, &leader[0].run_id, &ok_text(&assign)).unwrap();
+        let exec1 = advance(&conn, &project_id).unwrap();
+        assert!(exec1[0].prompt.contains("# 交付契约"));
+        let task_id = exec1[0].task_id.clone().unwrap();
+
+        // 第 1 次：成员声称完成但磁盘未创建 out.md -> 客观门禁直接退回成员自修，不进 Review
+        let v1 = DeliverableVerifier::default().verify(&folder, &instructions::get_task(&conn, &task_id).unwrap()).unwrap();
+        apply_outcome_with_verification(&conn, &exec1[0].run_id, &ok_text("已写完 out.md"), v1).unwrap();
+        let after1 = instructions::get_task(&conn, &task_id).unwrap();
+        assert_eq!(after1.status, "pending");
+        assert_eq!(after1.rework_count, 1);
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap().unwrap().phase, "execute");
+
+        // 第 2 次调度仍然是原执行成员，且提示词带入客观缺口
+        let exec2 = advance(&conn, &project_id).unwrap();
+        assert_eq!(exec2[0].agent_id, agents[1].id);
+        assert!(exec2[0].prompt.contains("# 产物核验未通过"));
+        assert!(exec2[0].prompt.contains("out.md"));
+
+        // 补齐文件与必备章节后复检通过 -> 进入 Review
+        std::fs::write(folder.join("out.md"), "# 分析\n\n## 结论\n通过。").unwrap();
+        let v2 = DeliverableVerifier::default().verify(&folder, &instructions::get_task(&conn, &task_id).unwrap()).unwrap();
+        apply_outcome_with_verification(&conn, &exec2[0].run_id, &ok_text("已补齐"), v2).unwrap();
+        let after2 = instructions::get_task(&conn, &task_id).unwrap();
+        assert_eq!(after2.status, "done");
+        assert!(after2.verification.as_ref().unwrap().passed);
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap().unwrap().phase, "review");
+
+        // 另测达到返工上限后不再无限打回，改为 failed 并移交 Review
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn verifier_hands_over_to_review_when_rework_limit_is_exhausted() {
+        use crate::store::instructions::{TaskVerification, VerificationCheck};
+        let (conn, project_id, _) = setup(&["调研"]);
+        start_team(&conn, &project_id);
+        let leader = advance(&conn, &project_id).unwrap();
+        let assign = fence(
+            "派工。",
+            r#"{"action":"assign","decision":"产出文档","tasks":[{"to":"调研","title":"写分析","detail":"输出 out.md","deliverables":{"files":["out.md"]}}]}"#,
+        );
+        apply_outcome(&conn, &leader[0].run_id, &ok_text(&assign)).unwrap();
+        let exec = advance(&conn, &project_id).unwrap();
+        let task_id = exec[0].task_id.clone().unwrap();
+        // 预设已达默认返工上限 2 次
+        conn.execute("UPDATE tasks SET rework_count = 2 WHERE id = ?1", [&task_id]).unwrap();
+        let failed_v = TaskVerification {
+            passed: false,
+            checked_at: 1,
+            checks: vec![VerificationCheck { kind: "file".into(), target: "out.md".into(), passed: false, detail: "文件不存在".into() }],
+            summary: "0/1 项通过，1 项未通过：out.md（文件不存在）".into(),
+        };
+        apply_outcome_with_verification(&conn, &exec[0].run_id, &ok_text("还是没写"), Some(failed_v)).unwrap();
+        assert_eq!(instructions::get_task(&conn, &task_id).unwrap().status, "failed");
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap().unwrap().phase, "review");
     }
 }
 
