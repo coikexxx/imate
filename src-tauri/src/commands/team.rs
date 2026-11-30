@@ -1,0 +1,511 @@
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::Connection;
+use serde_json::json;
+use tauri::{Manager, State};
+use tokio::sync::watch;
+
+use crate::adapters::RunMode;
+use crate::cli_registry;
+use crate::error::{AppError, AppResult};
+use crate::store::agents::{self, Agent};
+use crate::store::messages;
+use crate::store::{projects, runs};
+use super::runtime::{
+    emit_events, finished_status, live_status, load_owners, lock, record_reported_model,
+    record_requested_model, remove_owner, require_project_cleanup_confirmed, save_owner, AppState,
+    RuntimeSnapshot, SendMessageResponse,
+};
+
+pub(super) enum AcceptedMessage {
+    Queued(SendMessageResponse),
+    Instruction(crate::store::instructions::Instruction),
+    Direct,
+}
+
+pub(super) enum StepResult { Outcome(crate::runner::RunOutcome), NotStarted(String) }
+
+pub(super) fn unstarted_team_terminal(conn: &Connection, run_id: &str, reason: String) -> (String, Option<String>) {
+    match runs::get(conn, run_id) {
+        Ok(run) if run.status != "running" => (run.status, run.error.or(Some(reason))),
+        _ => ("failed".into(), Some(reason)),
+    }
+}
+
+pub(super) fn emit_run_finished(app: &tauri::AppHandle, project_id: &str, spec: &crate::orchestrator::TurnSpec, status: &str, error: Option<String>) {
+    // 中断是持久化终态，实时事件沿用失败契约，界面另查待清理记录。
+    let status = if status == "interrupted" { "failed" } else { status };
+    emit_events(app, vec![("run:finished", json!({"projectId": project_id, "runId": spec.run_id,
+        "agentId": spec.agent_id, "seq": 1, "status": status, "error": error}))]);
+}
+
+/// 占住项目和工作目录，直到这条指令的调度结束。回合之间也不放开。
+pub(super) fn begin_team_hold(app: &tauri::AppHandle, project_id: &str, hold: &str) -> Result<watch::Receiver<bool>, String> {
+    let state = app.state::<AppState>();
+    let mut runtime = state.runtime_lock().map_err(|e| e.to_string())?;
+    let folder = {
+        let conn = state.db_lock().map_err(|e| e.to_string())?;
+        require_project_cleanup_confirmed(&conn, project_id).map_err(|e| e.to_string())?;
+        let project = projects::get(&conn, project_id).map_err(|e| e.to_string())?;
+        Path::new(&project.folder_path).canonicalize().map_err(|_| "项目目录不存在或无法读取".to_string())?
+    };
+    let receiver = runtime.reserve(project_id, hold).map_err(|e| e.to_string())?;
+    if let Err(error) = runtime.reserve_directory(&folder, hold) {
+        runtime.remove(project_id, hold);
+        return Err(error.to_string());
+    }
+    Ok(receiver)
+}
+
+pub(super) fn end_team_hold(app: &tauri::AppHandle, project_id: &str, hold: &str) {
+    if let Ok(mut runtime) = app.state::<AppState>().runtime_lock() { runtime.remove(project_id, hold); }
+}
+
+/// 调度没能开始：已经预留的回合全部记为没有启动，指令等待用户。
+pub(super) fn park_team(app: &tauri::AppHandle, project_id: &str, pending: &[crate::orchestrator::TurnSpec], reason: &str) {
+    if let Ok(conn) = app.state::<AppState>().db_lock() {
+        let mut launch_failed = false;
+        for spec in pending {
+            launch_failed |= crate::orchestrator::fail_launch(&conn, &spec.run_id, reason).is_ok();
+        }
+        if launch_failed { let _ = wait_instruction(&conn, project_id, reason); }
+    }
+    for spec in pending { emit_unstarted_team_terminal(app, project_id, spec, reason.to_string()); }
+}
+
+pub(super) async fn drive_team(app: tauri::AppHandle, project_id: String, mut pending: Vec<crate::orchestrator::TurnSpec>) {
+    let hold = format!("hold:{project_id}");
+    let cancellation = match begin_team_hold(&app, &project_id, &hold) {
+        Ok(receiver) => receiver,
+        Err(reason) => { park_team(&app, &project_id, &pending, &reason); return; }
+    };
+    loop {
+        if pending.is_empty() {
+            let outcome = {
+                let state = app.state::<AppState>();
+                let Ok(conn) = state.db_lock() else { break };
+                let Ok(active) = crate::store::instructions::active_instruction(&conn, &project_id) else { break };
+                if active.as_ref().map(|item| item.status.as_str()) != Some("running") { break; }
+                let floor = max_message_id(&conn, &project_id).unwrap_or(0);
+                match crate::orchestrator::advance(&conn, &project_id) {
+                    Ok(specs) if !specs.is_empty() => Ok(specs),
+                    Ok(_) => {
+                        // 回合触顶等场景下 advance 已落库系统提示并切为 waiting_user，须推送新增消息并通知前端刷新。
+                        emit_messages_after_run(&app, &conn, &project_id, "", floor);
+                        Err(None)
+                    }
+                    Err(error) => {
+                        let reason = error.to_string();
+                        let _ = wait_instruction(&conn, &project_id, &reason);
+                        let _ = messages::insert(&conn, &project_id, "system", None, "system", &format!("团队调度出错：{reason}"));
+                        emit_messages_after_run(&app, &conn, &project_id, "", floor);
+                        Err(Some(reason))
+                    }
+                }
+            };
+            match outcome {
+                Ok(specs) => pending = specs,
+                Err(error) => {
+                    let status = if error.is_some() { "failed" } else { "ok" };
+                    emit_events(&app, vec![("run:finished", json!({"projectId": &project_id, "runId": "",
+                        "agentId": "", "seq": 1, "status": status, "error": error}))]);
+                    break;
+                }
+            }
+        }
+        let batch = std::mem::take(&mut pending);
+        if batch.iter().any(|spec| !instruction_running(&app, &spec.instruction_id)) {
+            for spec in &batch { emit_unstarted_team_terminal(&app, &project_id, spec, "指令已停止".into()); }
+            break;
+        }
+        // 同一批（并行讨论）一起启动。执行和组长回合每批只有一个。
+        let handles: Vec<_> = batch.iter().cloned().map(|spec| {
+            let (app, project_id, hold, cancellation) = (app.clone(), project_id.clone(), hold.clone(), cancellation.clone());
+            tauri::async_runtime::spawn(async move { run_with_rebuild(&app, &project_id, spec, &hold, cancellation).await })
+        }).collect();
+        // 结果按批内顺序依次落库，消息顺序可预期。有回合出问题也要等完其余的。
+        let mut halted = false;
+        let mut unstarted = Vec::new();
+        for (handle, original) in handles.into_iter().zip(batch.iter()) {
+            match handle.await {
+                Ok((spec, StepResult::Outcome(outcome))) => {
+                    let state = app.state::<AppState>();
+                    let Ok(conn) = state.db_lock() else { halted = true; continue };
+                    let floor = max_message_id(&conn, &project_id).unwrap_or(0);
+                    let applied = apply_team_outcome(&conn, &spec.run_id, &outcome);
+                    let saved = runs::get(&conn, &spec.run_id).ok();
+                    emit_messages_after(&app, &conn, &project_id, &spec, floor);
+                    drop(conn);
+                    let error = saved.as_ref().and_then(|run| run.error.clone()).or_else(|| match &applied {
+                        Ok(()) => outcome.error.clone(),
+                        Err(failure) => Some(failure.to_string()),
+                    });
+                    let status = saved.as_ref().filter(|run| run.status != "running").map(|run| run.status.as_str())
+                        .unwrap_or_else(|| finished_status(&outcome.status, applied.is_ok()));
+                    emit_run_finished(&app, &project_id, &spec, status, error);
+                    if applied.is_err() { halted = true; }
+                }
+                Ok((spec, StepResult::NotStarted(reason))) => {
+                    unstarted.push((spec, reason));
+                    halted = true;
+                }
+                Err(_) => {
+                    let reason = "运行任务异常退出，请人工检查残留进程";
+                    if let Ok(conn) = app.state::<AppState>().db_lock() {
+                        let _ = crate::orchestrator::fail_launch(&conn, &original.run_id, reason);
+                        let _ = wait_instruction(&conn, &project_id, reason);
+                    }
+                    emit_unstarted_team_terminal(&app, &project_id, original, reason.into());
+                    halted = true;
+                }
+            }
+        }
+        // 同批清理失败会在结果落库时一并取消其余回合，等这些终态确定后再发送。
+        for (spec, reason) in unstarted {
+            emit_unstarted_team_terminal(&app, &project_id, &spec, reason);
+        }
+        if halted { break; }
+    }
+    end_team_hold(&app, &project_id, &hold);
+}
+
+pub(super) fn emit_unstarted_team_terminal(app: &tauri::AppHandle, project_id: &str, spec: &crate::orchestrator::TurnSpec, reason: String) {
+    let state = app.state::<AppState>();
+    let (status, error) = match state.db_lock() {
+        Ok(conn) => unstarted_team_terminal(&conn, &spec.run_id, reason),
+        Err(_) => ("failed".into(), Some(reason)),
+    };
+    emit_run_finished(app, project_id, spec, &status, error);
+}
+
+/// 跑一个回合。会话在启动阶段被拒绝时重建一次再跑。
+pub(super) async fn run_with_rebuild(
+    app: &tauri::AppHandle, project_id: &str, mut spec: crate::orchestrator::TurnSpec, hold: &str, cancellation: watch::Receiver<bool>,
+) -> (crate::orchestrator::TurnSpec, StepResult) {
+    loop {
+        let step = run_orchestrated(app, project_id, &spec, hold, cancellation.clone()).await;
+        let rebuilt = match &step {
+            StepResult::Outcome(outcome) => app.state::<AppState>().db_lock().ok()
+                .and_then(|conn| crate::orchestrator::rebuild_turn(&conn, &spec.run_id, outcome).ok().flatten()),
+            StepResult::NotStarted(_) => None,
+        };
+        match rebuilt {
+            // rebuild_turn 第二次一定返回 None，这个循环最多多跑一圈。
+            Some(next) => {
+                emit_run_finished(app, project_id, &spec, "failed", Some("旧会话不可用，已清空并重开一次".into()));
+                spec = next;
+            }
+            None => return (spec, step),
+        }
+    }
+}
+
+pub(super) async fn run_orchestrated(
+    app: &tauri::AppHandle, project_id: &str, spec: &crate::orchestrator::TurnSpec, hold: &str, cancellation: watch::Receiver<bool>,
+) -> StepResult {
+    let state = app.state::<AppState>();
+    // 回合没能启动：结束这次 run，指令等待用户，并让同批已经在跑的成员停下。
+    // 调用它之前必须已经放开数据库锁。
+    let refuse = |reason: &str| -> StepResult {
+        if let Ok(mut runtime) = state.runtime_lock() {
+            if runtime.accepts_events(project_id, hold) {
+                if let Ok(conn) = state.db_lock() {
+                    if crate::orchestrator::fail_launch(&conn, &spec.run_id, reason).is_ok() {
+                        let _ = wait_instruction(&conn, project_id, reason);
+                    }
+                }
+                runtime.cancel(project_id);
+            }
+        }
+        StepResult::NotStarted(reason.to_string())
+    };
+    let prepared: Result<(Agent, PathBuf, Option<String>), &'static str> = (|| {
+        let conn = state.db_lock().map_err(|_| "数据库连接不可用")?;
+        let mut agent = agents::get(&conn, &spec.agent_id).map_err(|_| "成员不存在")?;
+        agent.model = crate::cli_config::effective_model(&conn, &agent.cli, agent.model.as_deref())
+            .map_err(|_| "无法读取应用配置")?;
+        let project = projects::get(&conn, project_id).map_err(|_| "项目不存在")?;
+        let folder = Path::new(&project.folder_path).canonicalize().map_err(|_| "项目目录不存在或无法读取")?;
+        let session = if crate::execution_permissions::isolated_elevation(&agent.cli, agent.execution_permission.as_deref(), &spec.mode, spec.elevated) {
+            None
+        } else {
+            runs::resumable_session(&conn, &agent, &spec.mode)
+                .map_err(|_| "无法读取会话的运行模式")?.map(str::to_owned)
+        };
+        Ok((agent, folder, session))
+    })();
+    let (agent, folder, session) = match prepared {
+        Ok(value) => value,
+        Err(reason) => return refuse(reason),
+    };
+    let resolved = tauri::async_runtime::spawn_blocking({
+        let cli_id = agent.cli.clone();
+        move || cli_registry::resolve_cli(&cli_id)
+    }).await;
+    let cli = match resolved {
+        Ok(Ok(cli)) => cli,
+        Ok(Err(error)) => return refuse(&format!("CLI 不可用：{error}")),
+        Err(_) => return refuse("CLI 不可用"),
+    };
+    let mode = if spec.mode == "discuss" { RunMode::Discuss } else { RunMode::Execute };
+    let baseline = state.db_lock().ok()
+        .and_then(|conn| session.as_deref().and_then(|id| runs::latest_usage(&conn, &agent.id, id).ok().flatten()))
+        .and_then(|value| serde_json::from_value(value).ok());
+    // 与直接点名路径一致：带上代理环境和 Dsh 设置。它自己会拿数据库锁，调用时不能持有锁。
+    let adapter = match state.make_member_runtime_adapter(&cli, mode, baseline, &agent, spec.elevated) {
+        Ok(adapter) => adapter,
+        Err(error) => return refuse(&error.to_string()),
+    };
+    let request = crate::adapters::TurnRequest { prompt: spec.prompt.clone(), session_id: session,
+        cwd: folder.clone(), mode, model: agent.model.clone() };
+    record_requested_model(&state, &spec.run_id, request.model.as_deref());
+    let run_id = spec.run_id.clone();
+    let agent_id = spec.agent_id.clone();
+    {
+        let Ok(mut runtime) = state.runtime_lock() else { return refuse("运行预留已失效"); };
+        if !runtime.accepts_launch(project_id, hold, &folder) {
+            // 停止或待清理分支负责结束指令，不能在这里覆盖其终态。
+            let still_active = runtime.accepts_events(project_id, hold);
+            drop(runtime);
+            let reason = "运行预留已失效";
+            return if still_active { refuse(reason) } else { StepResult::NotStarted(reason.into()) };
+        }
+        let owned = state.db_lock().and_then(|conn| save_owner(&conn, &state.new_owner(&run_id, Some(project_id), None, &folder)));
+        if let Err(error) = owned {
+            drop(runtime);
+            return refuse(&error.to_string());
+        }
+        runtime.team_started(project_id, RuntimeSnapshot { project_id: project_id.to_string(), run_id: run_id.clone(),
+            agent_id: agent_id.clone(), message_id: None, status: "thinking".into(), seq: 0, partial_text: String::new() });
+    }
+    emit_events(app, vec![("agent:status", json!({"projectId": project_id, "runId": run_id, "agentId": agent_id, "status": "thinking"}))]);
+    let mut shown: &'static str = "thinking";
+    let outcome = crate::runner::run_turn_managed(adapter, request, cancellation, |event| {
+        record_reported_model(&app.state::<AppState>(), &run_id, &event);
+        let next = live_status(mode, &event, shown);
+        if next == shown { return; }
+        shown = next;
+        if let Ok(mut runtime) = app.state::<AppState>().runtime_lock() { runtime.team_status(project_id, &run_id, next); }
+        emit_events(app, vec![("agent:status", json!({"projectId": project_id, "runId": run_id, "agentId": agent_id, "status": next}))]);
+    }, spec.limits.runner_config(),
+        Some(state.data_dir.join("runs").join(format!("{run_id}.log"))),
+        |pid| app.state::<AppState>().mark_started_under(project_id, hold, &run_id, pid)).await;
+    if let Ok(mut runtime) = state.runtime_lock() {
+        runtime.team_finished(project_id, &run_id);
+        if outcome.cleanup_complete {
+            if let Ok(conn) = state.db_lock() { let _ = remove_owner(&conn, &run_id); }
+        } else {
+            runtime.block_directory(folder, &run_id);
+            runtime.cancel(project_id);
+            if let Ok(conn) = state.db_lock() {
+                if let Ok(owners) = load_owners(&conn) {
+                    if let Some(mut owner) = owners.into_iter().find(|owner| owner.run_id == run_id) {
+                        owner.cleanup_required = true;
+                        let _ = save_owner(&conn, &owner);
+                    }
+                }
+            }
+        }
+    }
+    StepResult::Outcome(outcome)
+}
+
+pub(super) fn instruction_running(app: &tauri::AppHandle, instruction_id: &str) -> bool {
+    app.state::<AppState>().db_lock().ok().and_then(|conn| {
+        crate::store::instructions::get(&conn, instruction_id).ok()
+    }).is_some_and(|item| item.status == "running")
+}
+
+pub(super) fn max_message_id(conn: &Connection, project_id: &str) -> AppResult<i64> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(id), 0) FROM messages WHERE project_id = ?1", [project_id], |row| row.get(0))?)
+}
+
+pub(super) fn emit_messages_after(app: &tauri::AppHandle, conn: &Connection, project_id: &str, spec: &crate::orchestrator::TurnSpec, floor: i64) {
+    emit_messages_after_run(app, conn, project_id, &spec.run_id, floor);
+}
+
+pub(super) fn emit_messages_after_run(app: &tauri::AppHandle, conn: &Connection, project_id: &str, run_id: &str, floor: i64) {
+    let ids = conn.prepare("SELECT id FROM messages WHERE project_id = ?1 AND id > ?2 ORDER BY id")
+        .and_then(|mut statement| {
+            let rows = statement.query_map(rusqlite::params![project_id, floor], |row| row.get::<_, i64>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        });
+    let Ok(ids) = ids else { return };
+    for id in ids {
+        if let Ok(message) = messages::get(conn, id) {
+            emit_events(app, vec![("message:new", json!({"projectId": project_id, "runId": run_id, "message": message}))]);
+        }
+    }
+}
+
+pub(super) fn wait_instruction(conn: &Connection, project_id: &str, reason: &str) -> AppResult<()> {
+    let now = crate::store::now_ms();
+    conn.execute(
+        "UPDATE instructions SET status = 'waiting_user', wait_reason = ?1, updated_at = ?2 \
+         WHERE project_id = ?3 AND status = 'running'",
+        rusqlite::params![reason, now, project_id],
+    )?;
+    conn.execute("UPDATE runs SET status = 'cancelled', ended_at = ?1, error = ?2 WHERE instruction_id IN \
+        (SELECT id FROM instructions WHERE project_id = ?3) AND status = 'running'",
+        rusqlite::params![now, reason, project_id])?;
+    conn.execute("UPDATE projects SET status = 'waiting_user', updated_at = ?1 WHERE id = ?2", rusqlite::params![now, project_id])?;
+    Ok(())
+}
+
+pub(super) fn apply_team_outcome(conn: &Connection, run_id: &str, outcome: &crate::runner::RunOutcome) -> AppResult<()> {
+    // 迟到或重复的结果不进入兜底，避免把已恢复的指令再次置为等待。
+    if runs::get(conn, run_id)?.status != "running" {
+        return Err(AppError::Invalid("运行已结束".into()));
+    }
+    match crate::orchestrator::apply_outcome(conn, run_id, outcome) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if let Err(cleanup) = crate::orchestrator::fail_outcome(conn, run_id, outcome, &error.to_string()) {
+                return Err(AppError::Invalid(format!("回合结果处理失败：{error}；保存失败状态时出错：{cleanup}")));
+            }
+            Err(error)
+        }
+    }
+}
+
+#[tauri::command]
+pub fn list_instructions(state: State<'_, AppState>, project_id: String) -> AppResult<Vec<crate::store::instructions::Instruction>> {
+    let conn = state.db_lock()?;
+    Ok(crate::store::instructions::active_instruction(&conn, &project_id)?.into_iter().collect())
+}
+
+#[tauri::command]
+pub fn list_tasks(state: State<'_, AppState>, instruction_id: String) -> AppResult<Vec<crate::store::instructions::TaskRecord>> {
+    let conn = state.db_lock()?;
+    crate::store::instructions::list_tasks(&conn, &instruction_id)
+}
+
+#[tauri::command]
+pub fn get_project_elevation(state: State<'_, AppState>, project_id: String) -> AppResult<bool> {
+    let conn = lock(&state)?;
+    projects::elevation_allowed(&conn, &project_id)
+}
+
+#[tauri::command]
+pub fn save_project_elevation(state: State<'_, AppState>, project_id: String, allowed: bool) -> AppResult<bool> {
+    let conn = lock(&state)?;
+    projects::set_elevation_allowed(&conn, &project_id, allowed)?;
+    Ok(allowed)
+}
+
+impl AppState {
+    pub(super) fn accept_team_message(&self, project_id: &str, text: &str) -> AppResult<AcceptedMessage> {
+        let runtime = self.runtime_lock()?;
+        let conn = self.db_lock()?;
+        require_project_cleanup_confirmed(&conn, project_id)?;
+        let active = crate::store::instructions::active_instruction(&conn, project_id)?;
+        if active.as_ref().is_some_and(|item| item.status == "running") {
+            let user_message = crate::orchestrator::queue_user_text(&conn, project_id, text)?;
+            let run_id = conn.query_row(
+                "SELECT runs.id FROM runs JOIN instructions ON instructions.id = runs.instruction_id \
+                 WHERE instructions.project_id = ?1 AND runs.status = 'running' ORDER BY runs.started_at DESC LIMIT 1",
+                [project_id], |row| row.get(0),
+            ).unwrap_or_default();
+            return Ok(AcceptedMessage::Queued(SendMessageResponse { run_id, user_message, agent_message_id: 0 }));
+        }
+        runtime.ensure_project_idle(project_id)?;
+        if text.starts_with('@') && active.is_none() { return Ok(AcceptedMessage::Direct); }
+        let instruction = crate::orchestrator::begin_user_instruction(&conn, project_id, text)?;
+        Ok(AcceptedMessage::Instruction(instruction))
+    }
+
+    pub(super) fn resume_team(&self, instruction_id: &str, action: &str, note: Option<&str>) -> AppResult<crate::store::instructions::Instruction> {
+        let runtime = self.runtime_lock()?;
+        let conn = self.db_lock()?;
+        if matches!(action, "retry" | "supplement") {
+            let instruction = crate::store::instructions::get(&conn, instruction_id)?;
+            require_project_cleanup_confirmed(&conn, &instruction.project_id)?;
+            runtime.ensure_project_idle(&instruction.project_id)?;
+        }
+        crate::orchestrator::resume_instruction(&conn, instruction_id, action, note)
+    }
+
+    pub(super) fn authorize_blocked_team_task(&self, task_id: &str) -> AppResult<crate::store::instructions::Instruction> {
+        let runtime = self.runtime_lock()?;
+        let conn = self.db_lock()?;
+        let task = crate::store::instructions::get_task(&conn, task_id)?;
+        require_project_cleanup_confirmed(&conn, &task.project_id)?;
+        runtime.ensure_project_idle(&task.project_id)?;
+        crate::orchestrator::authorize_blocked_task(&conn, task_id)
+    }
+}
+
+/// 用户在受阻任务上点「授权并继续」：只对这一次重试有效，随后自动用最高权限重跑。
+#[tauri::command]
+pub async fn retry_blocked_task(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> AppResult<crate::store::instructions::Instruction> {
+    let instruction = state.authorize_blocked_team_task(&task_id)?;
+    let project_id = instruction.project_id.clone();
+    let specs = {
+        let conn = state.db_lock()?;
+        match crate::orchestrator::advance(&conn, &project_id) {
+            Ok(specs) => specs,
+            Err(error) => {
+                let _ = crate::orchestrator::stop_instruction(&conn, &project_id);
+                return Err(error);
+            }
+        }
+    };
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn(async move { drive_team(worker_app, project_id, specs).await; });
+    Ok(instruction)
+}
+
+#[tauri::command]
+pub async fn resume_instruction(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    instruction_id: String,
+    action: String,
+    note: Option<String>,
+) -> AppResult<crate::store::instructions::Instruction> {
+    let instruction = state.resume_team(&instruction_id, &action, note.as_deref())?;
+    if instruction.status != "running" {
+        return Ok(instruction);
+    }
+    let project_id = instruction.project_id.clone();
+    let specs = {
+        let conn = state.db_lock()?;
+        match crate::orchestrator::advance(&conn, &project_id) {
+            Ok(specs) => specs,
+            Err(error) => {
+                let _ = crate::orchestrator::stop_instruction(&conn, &project_id);
+                return Err(error);
+            }
+        }
+    };
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn(async move { drive_team(worker_app, project_id, specs).await; });
+    Ok(instruction)
+}
+
+#[tauri::command]
+pub async fn stop_project(state: State<'_, AppState>, project_id: String) -> AppResult<()> {
+    let run_id = {
+        let mut runtime = state.runtime_lock()?;
+        let id = runtime.runs.get(&project_id).map(|(id, _)| id.clone());
+        // 先保存停止终态。回合看到取消信号时，指令和运行记录已经更新。
+        let stopped = state.db_lock().and_then(|conn| crate::orchestrator::stop_instruction(&conn, &project_id));
+        runtime.cancel(&project_id);
+        stopped?;
+        id
+    };
+    if let Some(run_id) = run_id {
+        let start = tokio::time::Instant::now();
+        while state.runtime_lock()?.current(&project_id, &run_id) {
+            if start.elapsed() > Duration::from_secs(8) { return Err(AppError::Invalid("停止仍在清理中，请检查运行状态".into())); }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    Ok(())
+}
+
