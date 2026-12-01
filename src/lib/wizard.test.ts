@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import type { AgentInput, RuleDoc } from "../types";
 import {
   isValidRuleFilename,
+  nextEditingIndexAfterRemove,
+  personaSummary,
+  removeAgentAt,
+  setLeaderAt,
   uniqueRuleFilename,
+  updateAgentAt,
   validateAgent,
   validateBasics,
   validateRules,
@@ -95,5 +100,57 @@ describe("validateTeam", () => {
     expect(validateTeam([agent("老王", true), agent("小李", true)])).toBe("需要且只能有一个组长");
     const nine = Array.from({ length: 9 }, (_, i) => agent(`成员${i}`, i === 0));
     expect(validateTeam(nine)).toBe("每个项目最多 8 个成员");
+  });
+});
+
+describe("向导成员列表维护", () => {
+  it("updateAgentAt 原地更新并在勾选组长时自动卸任原组长", () => {
+    const list = [agent("技术组长", true), agent("研发工程师", false), agent("测试工程师", false)];
+    const updated = updateAgentAt(list, 1, {
+      ...list[1],
+      name: "后端研发",
+      cli: "codex",
+      model: "gpt-5",
+      isLeader: true,
+    });
+    expect(updated.map((a) => [a.name, a.cli, a.model, a.isLeader])).toEqual([
+      ["技术组长", "claude", null, false],
+      ["后端研发", "codex", "gpt-5", true],
+      ["测试工程师", "claude", null, false],
+    ]);
+  });
+
+  it("updateAgentAt 避免唯一组长被误清空", () => {
+    const list = [agent("技术组长", true), agent("研发工程师", false)];
+    const updated = updateAgentAt(list, 0, { ...list[0], name: "架构组长", isLeader: false });
+    expect(updated[0].name).toBe("架构组长");
+    expect(updated[0].isLeader).toBe(true);
+    expect(updated[1].isLeader).toBe(false);
+  });
+
+  it("setLeaderAt 将目标成员设为唯一组长", () => {
+    const list = [agent("技术组长", true), agent("研发工程师", false), agent("测试工程师", false)];
+    const switched = setLeaderAt(list, 2);
+    expect(switched.map((a) => a.isLeader)).toEqual([false, false, true]);
+  });
+
+  it("removeAgentAt 移除组长时由首位成员接任，并同步修正 editingIndex", () => {
+    const list = [agent("技术组长", true), agent("研发工程师", false), agent("测试工程师", false)];
+    const afterRemoveLeader = removeAgentAt(list, 0);
+    expect(afterRemoveLeader.map((a) => [a.name, a.isLeader])).toEqual([
+      ["研发工程师", true],
+      ["测试工程师", false],
+    ]);
+    expect(nextEditingIndexAfterRemove(2, 0)).toBe(1);
+    expect(nextEditingIndexAfterRemove(1, 1)).toBeNull();
+    expect(nextEditingIndexAfterRemove(0, 2)).toBe(0);
+    expect(nextEditingIndexAfterRemove(null, 0)).toBeNull();
+  });
+
+  it("personaSummary 优先提取定位首行并去掉列表前缀", () => {
+    expect(personaSummary(PERSONA)).toBe("测试成员");
+    expect(personaSummary("## 定位\n\n\n## 职责\n\n- 负责核心接口开发\n- 编写单测\n")).toBe(
+      "负责核心接口开发",
+    );
   });
 });

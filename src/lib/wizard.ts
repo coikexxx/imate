@@ -57,3 +57,52 @@ export function validateTeam(agents: AgentInput[]): string | null {
   if (agents.filter((agent) => agent.isLeader).length !== 1) return "需要且只能有一个组长";
   return null;
 }
+
+/** 原地更新向导中的某个成员；设为组长时自动卸任原组长，并确保组长不会被误清空。 */
+export function updateAgentAt(agents: AgentInput[], index: number, updated: AgentInput): AgentInput[] {
+  if (index < 0 || index >= agents.length) return agents;
+  const hasOtherLeader = agents.some((agent, i) => i !== index && agent.isLeader);
+  const nextAgent: AgentInput =
+    !updated.isLeader && !hasOtherLeader ? { ...updated, isLeader: true } : updated;
+  return agents.map((agent, i) => {
+    if (i === index) return nextAgent;
+    return nextAgent.isLeader ? { ...agent, isLeader: false } : agent;
+  });
+}
+
+/** 将指定成员切换为唯一组长。 */
+export function setLeaderAt(agents: AgentInput[], index: number): AgentInput[] {
+  if (index < 0 || index >= agents.length) return agents;
+  return agents.map((agent, i) => ({ ...agent, isLeader: i === index }));
+}
+
+/** 移除指定成员；若删掉的是组长，则由剩余第一位接任组长。 */
+export function removeAgentAt(agents: AgentInput[], index: number): AgentInput[] {
+  if (index < 0 || index >= agents.length) return agents;
+  const rest = agents.filter((_, i) => i !== index);
+  if (agents[index].isLeader && rest.length > 0) {
+    rest[0] = { ...rest[0], isLeader: true };
+  }
+  return rest;
+}
+
+/** 移除成员后同步修正当前正在编辑的索引，避免错位编辑到其他成员。 */
+export function nextEditingIndexAfterRemove(
+  editingIndex: number | null,
+  removedIndex: number,
+): number | null {
+  if (editingIndex === null) return null;
+  if (editingIndex === removedIndex) return null;
+  return removedIndex < editingIndex ? editingIndex - 1 : editingIndex;
+}
+
+/** 提取成员人设的一行摘要（优先取「定位」，为空则回退到「职责」）。 */
+export function personaSummary(persona: string): string {
+  const parts = parsePersona(persona);
+  const candidate = parts.定位 || parts.职责;
+  const firstLine = candidate
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[-*•]\s*/, "").trim())
+    .find((line) => line.length > 0);
+  return firstLine ?? "";
+}

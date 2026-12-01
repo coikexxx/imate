@@ -11,7 +11,17 @@ import { Button, Field, buttonClass, inputClass } from "../components/ui/ui";
 import { closedCliIds } from "../lib/cliConfig";
 import { assistantAvailable } from "../lib/clis";
 import { INDUSTRY_PACKS, buildPackAgents, buildPackRules, type IndustryPack } from "../lib/industryPacks";
-import { MAX_AGENTS, validateBasics, validateRules, validateTeam } from "../lib/wizard";
+import {
+  MAX_AGENTS,
+  nextEditingIndexAfterRemove,
+  personaSummary,
+  removeAgentAt,
+  setLeaderAt,
+  updateAgentAt,
+  validateBasics,
+  validateRules,
+  validateTeam,
+} from "../lib/wizard";
 import type { AgentInput, CliInfo, DraftInput, DraftMember, PersonaTemplate, RuleDoc } from "../types";
 
 const STEPS = [
@@ -33,6 +43,7 @@ export default function ProjectWizard() {
   const [rules, setRules] = useState<RuleDoc[]>([]);
   const [agents, setAgents] = useState<AgentInput[]>([]);
   const [adding, setAdding] = useState(false);
+  const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [ruleTemplates, setRuleTemplates] = useState<RuleDoc[]>([]);
   const [personaTemplates, setPersonaTemplates] = useState<PersonaTemplate[]>([]);
   const [clis, setClis] = useState<CliInfo[]>([]);
@@ -57,11 +68,9 @@ export default function ProjectWizard() {
       setRules(buildPackRules(pack, ruleTpls));
     }
     const defaultCli = cliList.find((c) => c.supported && c.installed && !closed.has(c.id))?.id ?? "";
-    if (personaTpls.length > 0 && defaultCli) {
-      setAgents(buildPackAgents(pack, personaTpls, defaultCli));
-    } else {
-      setAgents([]);
-    }
+    setAgents(personaTpls.length > 0 && defaultCli ? buildPackAgents(pack, personaTpls, defaultCli) : []);
+    setAdding(false);
+    setEditingIndex(null);
   }
 
   function applyIndustryPack(pack: IndustryPack) {
@@ -82,13 +91,16 @@ export default function ProjectWizard() {
 
   const draftContext = (
     extra: Pick<DraftInput, "memberName" | "role" | "targetFilename">,
+    excludeAgentIndex?: number,
   ): Omit<DraftInput, "draftId" | "currentText" | "feedback"> => ({
     ...extra,
     folderPath,
     projectName: name.trim(),
     description: description.trim(),
     rules,
-    members: agents.map((agent): DraftMember => ({ name: agent.name, role: agent.role, persona: agent.persona })),
+    members: agents
+      .filter((_, idx) => idx !== excludeAgentIndex)
+      .map((agent): DraftMember => ({ name: agent.name, role: agent.role, persona: agent.persona })),
   });
 
   useEffect(() => {
@@ -145,7 +157,20 @@ export default function ProjectWizard() {
   function goBack() {
     setError(null);
     setAdding(false);
+    setEditingIndex(null);
     setStep(step - 1);
+  }
+
+  function startAddAgent() {
+    setEditingIndex(null);
+    setAdding(true);
+    setError(null);
+  }
+
+  function startEditAgent(index: number) {
+    setAdding(false);
+    setEditingIndex(index);
+    setError(null);
   }
 
   function addAgent(input: AgentInput) {
@@ -156,11 +181,27 @@ export default function ProjectWizard() {
     setError(null);
   }
 
+  function saveEditedAgent(index: number, input: AgentInput) {
+    setAgents((current) => updateAgentAt(current, index, input));
+    setEditingIndex(null);
+    setError(null);
+  }
+
+  function makeLeader(index: number) {
+    setAgents((current) => setLeaderAt(current, index));
+    setError(null);
+  }
+
   function removeAgent(index: number) {
-    const rest = agents.filter((_, i) => i !== index);
-    // 删掉的是组长时，让剩下的第一个人接任
-    if (agents[index].isLeader && rest.length > 0) rest[0] = { ...rest[0], isLeader: true };
-    setAgents(rest);
+    setAgents((current) => removeAgentAt(current, index));
+    setEditingIndex((current) => nextEditingIndexAfterRemove(current, index));
+    setError(null);
+  }
+
+  function permissionLabelOf(cliId: string, permissionId?: string | null): string | null {
+    if (!permissionId) return null;
+    const options = clis.find((c) => c.id === cliId)?.executionPermissions?.options;
+    return options?.find((opt) => opt.id === permissionId)?.label ?? permissionId;
   }
 
   async function finish() {
@@ -328,34 +369,145 @@ export default function ProjectWizard() {
 
           {step === 2 && (
             <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3.5">
+                <p className="text-[13px] text-ink-secondary">
+                  点击成员或「编辑」可修改角色、CLI、模型、执行权限与四段式人设；至少配置 1 名组长（最多 {MAX_AGENTS} 人）。
+                </p>
+                {(adding || editingIndex !== null) && (
+                  <span className="rounded-md border border-accent-border bg-accent-soft px-2 py-0.5 text-xs font-medium text-accent">
+                    请先保存或取消当前成员编辑
+                  </span>
+                )}
+              </div>
+
               {agents.length > 0 && (
-                <ul className="space-y-2">
-                  {agents.map((agent, i) => (
-                    <li
-                      key={agent.name}
-                      className="flex items-center justify-between gap-3 rounded-lg border border-line bg-surface-subtle/50 px-3.5 py-2.5 text-sm"
-                    >
-                      <span className="min-w-0">
-                        <span className="font-medium text-ink">{agent.name}</span>
-                        <span className="ml-2 text-xs text-ink-secondary">
-                          {agent.role} · {clis.find((c) => c.id === agent.cli)?.label ?? agent.cli}
-                        </span>
-                        {agent.isLeader && (
-                          <span className="ml-2 rounded-md border border-accent-border bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent">
-                            组长
-                          </span>
+                <ul className="space-y-2.5">
+                  {agents.map((agent, i) => {
+                    const editing = editingIndex === i;
+                    const cliLabel = clis.find((c) => c.id === agent.cli)?.label ?? agent.cli;
+                    const permissionLabel = permissionLabelOf(agent.cli, agent.executionPermission);
+                    const summary = personaSummary(agent.persona);
+                    return (
+                      <li
+                        key={`${i}-${agent.name}`}
+                        className={
+                          editing
+                            ? "rounded-xl border border-accent-border bg-paper p-5"
+                            : "flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-surface-subtle/50 px-3.5 py-2.5 text-sm transition-colors hover:border-line-strong hover:bg-surface"
+                        }
+                      >
+                        {editing ? (
+                          <div className="space-y-4">
+                            <div className="flex items-center justify-between gap-2 border-b border-line pb-3">
+                              <div className="flex items-center gap-2 text-sm font-medium text-ink">
+                                <span>正在编辑：{agent.name}</span>
+                                {agent.isLeader && (
+                                  <span className="rounded-md border border-accent-border bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent">
+                                    组长
+                                  </span>
+                                )}
+                              </div>
+                              <Button
+                                className="min-h-8 px-2.5 py-1 text-xs"
+                                onClick={() => setEditingIndex(null)}
+                              >
+                                收起
+                              </Button>
+                            </div>
+                            <AgentForm
+                              key={`edit-${i}-${agent.name}`}
+                              initial={agent}
+                              clis={clis}
+                              templates={personaTemplates}
+                              takenNames={agents.filter((_, idx) => idx !== i).map((a) => a.name)}
+                              forceLeader={agent.isLeader}
+                              submitLabel="保存修改"
+                              onSubmit={(input) => saveEditedAgent(i, input)}
+                              onCancel={() => setEditingIndex(null)}
+                              draftContext={
+                                folderPath.trim() && name.trim() && assistantReady
+                                  ? draftContext({ memberName: null, role: null, targetFilename: null }, i)
+                                  : undefined
+                              }
+                              assistantUnavailableReason={assistantReason}
+                            />
+                          </div>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => startEditAgent(i)}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <span className="font-medium text-ink">{agent.name}</span>
+                                {agent.isLeader && (
+                                  <span className="rounded-md border border-accent-border bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent">
+                                    组长
+                                  </span>
+                                )}
+                                <span className="text-xs text-ink-secondary">
+                                  {agent.role} · {cliLabel}
+                                </span>
+                                {agent.model && (
+                                  <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary ring-1 ring-inset ring-line">
+                                    {agent.model}
+                                  </span>
+                                )}
+                                {agent.reasoningEffort && (
+                                  <span className="rounded bg-surface px-1.5 py-0.5 text-[11px] text-ink-secondary ring-1 ring-inset ring-line">
+                                    推理 {agent.reasoningEffort}
+                                  </span>
+                                )}
+                                {permissionLabel && (
+                                  <span className="rounded bg-surface px-1.5 py-0.5 text-[11px] text-ink-secondary ring-1 ring-inset ring-line">
+                                    {permissionLabel}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-1 truncate text-xs text-ink-muted">
+                                {summary || "点击编辑完善成员定位与职责"}
+                              </p>
+                            </button>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {!agent.isLeader && (
+                                <Button
+                                  className="min-h-8 px-2.5 py-1 text-xs"
+                                  onClick={() => makeLeader(i)}
+                                >
+                                  设为组长
+                                </Button>
+                              )}
+                              <Button
+                                className="min-h-8 px-2.5 py-1 text-xs"
+                                onClick={() => startEditAgent(i)}
+                              >
+                                编辑
+                              </Button>
+                              <Button
+                                variant="danger"
+                                className="min-h-8 px-2.5 py-1 text-xs"
+                                onClick={() => removeAgent(i)}
+                              >
+                                移除
+                              </Button>
+                            </div>
+                          </>
                         )}
-                      </span>
-                      <Button variant="danger" onClick={() => removeAgent(i)}>
-                        移除
-                      </Button>
-                    </li>
-                  ))}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
 
               {adding ? (
-                <div className="rounded-xl border border-line bg-paper p-5">
+                <div className="rounded-xl border border-accent-border bg-paper p-5">
+                  <div className="mb-4 flex items-center justify-between gap-2 border-b border-line pb-3">
+                    <span className="text-sm font-medium text-ink">新增团队成员</span>
+                    <Button className="min-h-8 px-2.5 py-1 text-xs" onClick={() => setAdding(false)}>
+                      收起
+                    </Button>
+                  </div>
                   <AgentForm
                     clis={clis}
                     templates={personaTemplates}
@@ -373,7 +525,7 @@ export default function ProjectWizard() {
                   />
                 </div>
               ) : (
-                <Button disabled={agents.length >= MAX_AGENTS} onClick={() => setAdding(true)}>
+                <Button disabled={agents.length >= MAX_AGENTS} onClick={startAddAgent}>
                   <Icon name="plus" width="15" height="15" />
                   添加成员（{agents.length}/{MAX_AGENTS}）
                 </Button>
@@ -418,7 +570,12 @@ export default function ProjectWizard() {
               下一步<Icon name="arrow" width="15" height="15" />
             </Button>
           ) : (
-            <Button variant="primary" disabled={saving || adding} onClick={finish}>
+            <Button
+              variant="primary"
+              disabled={saving || adding || editingIndex !== null}
+              title={adding || editingIndex !== null ? "请先保存或取消当前成员编辑" : undefined}
+              onClick={finish}
+            >
               {saving ? "正在创建…" : "完成创建"}
             </Button>
           )}
