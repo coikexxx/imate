@@ -51,7 +51,7 @@ export function MemberList({ agents, clis, onAdd, onEdit, statuses = {}, onMenti
                   <span className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
                     <span className="truncate">{agent.name}</span>
                     {agent.isLeader && (
-                      <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.2 text-[10px] font-medium text-accent">
+                      <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent">
                         组长
                       </span>
                     )}
@@ -80,7 +80,7 @@ export function MemberList({ agents, clis, onAdd, onEdit, statuses = {}, onMenti
           );
         })}
       </ul>
-      <div className="p-3">
+      <div className="border-t border-line bg-surface-subtle p-3">
         <Button className="w-full" disabled={agents.length >= MAX_AGENTS} onClick={onAdd}>
           <Icon name="plus" width="15" height="15" />添加成员
         </Button>

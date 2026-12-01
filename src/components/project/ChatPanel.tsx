@@ -36,7 +36,7 @@ function Tips({ label, children }: { label: string; children: ReactNode }) {
       <span
         id={id}
         role="tooltip"
-        className="pointer-events-none invisible absolute bottom-full left-1/2 z-20 mb-2 w-72 -translate-x-1/2 rounded-lg border border-line bg-surface px-3 py-2 text-xs leading-5 text-ink-secondary opacity-0 shadow-[0_8px_24px_rgba(24,25,23,0.1)] transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100"
+        className="pointer-events-none invisible absolute bottom-full left-0 z-30 mb-2 w-72 rounded-lg border border-line bg-surface px-3 py-2 text-xs leading-5 text-ink-secondary opacity-0 shadow-[0_8px_24px_rgba(24,25,23,0.1)] transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 sm:left-1/2 sm:-translate-x-1/2"
       >
         {children}
       </span>
@@ -443,7 +443,7 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
                 <p className="mb-1.5 flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-medium text-ink">{sender(message.senderAgentId, message.senderType)}</span>
                   {badge && (
-                    <span className={`rounded px-1.5 py-0.2 text-[11px] font-medium leading-4 ${badge.className}`}>
+                    <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium leading-4 ${badge.className}`}>
                       {badge.text}
                     </span>
                   )}
@@ -485,7 +485,7 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
               <div className="min-w-0">
                 <p className="mb-1.5 flex items-center gap-2 text-xs">
                   <span className="font-medium text-ink">{sender(stream.agentId, "assistant")}</span>
-                  <span className="rounded bg-accent-soft px-1.5 py-0.2 text-[11px] font-medium text-accent">输出中</span>
+                  <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium leading-4 text-accent">输出中</span>
                 </p>
                 <div className="studio-message-content">
                   <MessageContent text={stream.text} folderPath={folderPath} onOpenFile={onPreviewFile} />
@@ -572,7 +572,7 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
         <div className="studio-composer-box">
           <textarea
             ref={textarea}
-            className="w-full min-w-0 resize-none bg-transparent px-3.5 py-2.5 text-sm leading-5 text-ink placeholder:text-ink-muted focus:outline-none disabled:cursor-not-allowed disabled:text-ink-muted"
+            className="block min-h-[60px] w-full min-w-0 resize-none rounded-t-[11px] bg-transparent px-3.5 pt-3 pb-2.5 text-sm leading-5 text-ink outline-none placeholder:text-ink-muted focus:outline-none focus-visible:outline-none disabled:cursor-not-allowed disabled:text-ink-muted"
             rows={2}
             aria-label="消息内容"
             placeholder="给组长下发任务，或输入 @成员 直接点名"

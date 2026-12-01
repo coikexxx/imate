@@ -93,7 +93,7 @@ export function RulesEditor({ rules, templates, onChange }: Props) {
             </Button>
           </div>
           <textarea
-            className={`${inputClass} h-72 font-mono text-[13px] leading-relaxed`}
+            className={`${inputClass} min-h-[280px] resize-y font-mono text-[13px] leading-relaxed`}
             aria-label="规章正文"
             value={current.content}
             onChange={(e) => patch({ content: e.target.value })}

@@ -34,31 +34,55 @@
   --ease-interface: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-html, body, #root { height: 100%; }
-html { color-scheme: light; -webkit-font-smoothing: antialiased; }
-body {
-  margin: 0;
-  background: var(--color-paper);
-  color: var(--color-ink);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  font-size: 14px;
-  line-height: 1.5;
-}
+@layer base {
+  html, body, #root { height: 100%; }
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(118, 120, 114, 0.32) transparent;
+  }
+  html {
+    color-scheme: light;
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    margin: 0;
+    background: var(--color-paper);
+    color: var(--color-ink);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }
 
-button:not(:disabled), a, select:not(:disabled), input[type="checkbox"]:not(:disabled) { cursor: pointer; }
-:where(button, a, input, select, textarea):focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-}
-input[type="checkbox"], input[type="radio"] { accent-color: var(--color-accent); }
-:where(a, button, input, select, textarea) {
-  transition-property: color, background-color, border-color, box-shadow, opacity, transform;
-  transition-duration: 140ms;
-  transition-timing-function: var(--ease-interface);
+  button:not(:disabled), a, select:not(:disabled), input[type="checkbox"]:not(:disabled), input[type="radio"]:not(:disabled) {
+    cursor: pointer;
+  }
+  /* 仅对非文本类交互控件保留柔和的键盘焦点环；文本输入统一采用 border + 柔和光晕，避免双层硬框。 */
+  :where(button, a, summary, [role="tab"], [role="switch"], input[type="checkbox"], input[type="radio"]):focus-visible {
+    outline: 2px solid rgba(37, 92, 66, 0.45);
+    outline-offset: 2px;
+  }
+  input:not([type="checkbox"]):not([type="radio"]):focus,
+  input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+  textarea:focus,
+  textarea:focus-visible {
+    outline: none;
+  }
+  input[type="checkbox"], input[type="radio"] { accent-color: var(--color-accent); }
+  :where(a, button, input, select, textarea) {
+    transition-property: color, background-color, border-color, box-shadow, opacity, transform;
+    transition-duration: 140ms;
+    transition-timing-function: var(--ease-interface);
+  }
 }
 
 .ui-input:not(textarea) { min-height: 36px; }
 .ui-input::placeholder { color: var(--color-ink-muted); opacity: 1; }
+.ui-input:focus,
+.ui-input:focus-visible {
+  outline: none;
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 3px rgba(37, 92, 66, 0.11);
+}
 
 /* 全局导航与外壳 */
 .studio-shell {
@@ -133,6 +157,10 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--color-accent);
 .studio-nav-link svg { color: #8a9d90; flex-shrink: 0; }
 .studio-nav-link:hover { background: var(--color-nav-hover); color: #eef3ef; }
 .studio-nav-link:hover svg { color: #c8d6cc; }
+.studio-nav :where(a, button):focus-visible {
+  outline: 2px solid rgba(168, 198, 159, 0.7);
+  outline-offset: 1px;
+}
 .studio-nav-link.is-active {
   background: var(--color-nav-raised);
   color: #f7f9f7;
@@ -908,9 +936,17 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--color-accent);
   background: var(--color-surface);
   transition: border-color 140ms var(--ease-interface), box-shadow 140ms var(--ease-interface);
 }
+.studio-composer-box:hover:not(:focus-within) {
+  border-color: #a8a8a0;
+}
 .studio-composer-box:focus-within {
   border-color: var(--color-accent);
-  box-shadow: 0 0 0 3px rgba(37, 92, 66, 0.08);
+  box-shadow: 0 0 0 3px rgba(37, 92, 66, 0.11);
+}
+.studio-composer-box textarea:focus,
+.studio-composer-box textarea:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 .studio-empty-chat {
   display: flex;
@@ -943,7 +979,12 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--color-accent);
   color: var(--color-ink);
 }
 .studio-select:hover:not(:disabled) { border-color: #9e9e96; }
-.studio-select.is-open { border-color: var(--color-accent); box-shadow: 0 0 0 3px rgba(37, 92, 66, 0.08); }
+.studio-select.is-open,
+.studio-select:focus-visible {
+  outline: none;
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 3px rgba(37, 92, 66, 0.11);
+}
 .studio-select:disabled { cursor: not-allowed; background: var(--color-surface-subtle); color: var(--color-ink-muted); }
 .studio-select-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .studio-select-value.is-placeholder { color: var(--color-ink-muted); }

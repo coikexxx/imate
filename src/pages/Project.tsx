@@ -242,7 +242,7 @@ export default function Project() {
                 <Icon name={key} width="15" height="15" />
                 {TAB_LABELS[key]}
                 {key === "files" && changedFiles.length > 0 && (
-                  <span className="rounded bg-warn-soft px-1.5 py-0.2 font-mono text-[11px] font-medium tabular-nums text-warn">
+                  <span className="rounded bg-warn-soft px-1.5 py-0.5 font-mono text-[11px] font-medium leading-none tabular-nums text-warn">
                     {changedFiles.length}
                   </span>
                 )}
@@ -371,7 +371,7 @@ export default function Project() {
                   <Icon name={key === "trajectory" ? "trajectory" : "team"} width="14" height="14" />
                   {key === "trajectory" ? "轨迹" : "团队成员"}
                   {key === "trajectory" && tasks.length > 0 && (
-                    <span className="rounded bg-surface px-1.5 py-0.2 font-mono text-[11px] tabular-nums text-ink-muted">
+                    <span className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] leading-none tabular-nums text-ink-muted">
                       {tasks.length}
                     </span>
                   )}

@@ -22,7 +22,7 @@ export default function Settings() {
 
   return (
     <AppShell>
-      <main className="studio-page">
+      <main className="studio-page max-w-5xl">
         <header className="studio-page-head">
           <div>
             <p className="studio-kicker"><Icon name="settings" width="14" height="14" />工作空间 / 设置</p>
