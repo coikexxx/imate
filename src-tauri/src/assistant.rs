@@ -44,6 +44,8 @@ pub struct DraftResponse {
     pub run_id: String,
     pub draft: Option<DraftValue>,
     pub raw_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_reply: Option<String>,
     pub session_id: Option<String>,
     pub error: Option<String>,
 }
@@ -72,7 +74,10 @@ pub fn validate_input(input: &DraftInput, kind: DraftKind) -> AppResult<()> {
     if input.feedback.as_ref().is_some_and(|value| value.trim().is_empty()) {
         return Err(invalid("重写意见不能为空"));
     }
-    if input.feedback.is_some() && input.current_text.as_deref().is_none_or(|text| text.trim().is_empty()) {
+    if input.feedback.is_some()
+        && !(kind == DraftKind::Rules && input.target_filename.is_some())
+        && input.current_text.as_deref().is_none_or(|text| text.trim().is_empty())
+    {
         return Err(invalid("重写时缺少当前草稿"));
     }
     if kind == DraftKind::Persona {
@@ -104,9 +109,16 @@ pub fn build_prompt(kind: DraftKind, input: &DraftInput) -> String {
     }
     match kind {
         DraftKind::Rules => {
-            prompt.push_str("\n请按项目性质起草一份或多份完整 Markdown 规章，至少包含协作规范。只按下列分隔行输出，不要添加说明、围栏或前言：\n=== FILE: 文件名.md ===\nMarkdown 正文\n=== FILE: 另一份.md ===\nMarkdown 正文\n=== END ===\n");
+            prompt.push_str("\n请结合项目资料、现有规章与用户要求起草或修订 Markdown 规章。你可以先用 1~3 句简短中文向用户说明本次修改或新增了哪些要点，随后必须严格按下列分隔行输出完整规章正文（分隔行之后不要添加围栏或多余文字）：\n=== FILE: 文件名.md ===\nMarkdown 正文\n=== FILE: 另一份.md ===\nMarkdown 正文\n=== END ===\n");
             if let Some(filename) = &input.target_filename {
-                prompt.push_str(&format!("本次仅重写文件 `{filename}`，最终只能输出这一份同名文件。\n"));
+                let exists = input.rules.iter().any(|r| r.filename == *filename);
+                if exists {
+                    prompt.push_str(&format!("本次仅针对已有规章 `{filename}` 进行修改与完善（其他现有规章仅作一致性参考），最终只能输出 `{filename}` 这一份完整文件。\n"));
+                } else {
+                    prompt.push_str(&format!("本次要新增一份名为 `{filename}` 的新规章（参考现有规章避免冲突），最终只能输出 `{filename}` 这一份完整文件。\n"));
+                }
+            } else {
+                prompt.push_str("至少包含协作规范，并根据项目性质保留或补充其他必要规章。\n");
             }
         }
         DraftKind::Persona => {
@@ -169,6 +181,32 @@ pub fn parse_rules(raw: &str) -> AppResult<Vec<RuleDoc>> {
     Ok(docs)
 }
 
+/// 对话式规章回复解析：提取首个 `=== FILE: ... ===` 之前的简短中文说明作为助理回复，
+/// 并将文件区块交由严格解析器 `parse_rules` 校验。
+pub fn parse_rules_with_reply(raw: &str) -> AppResult<(Option<String>, Vec<RuleDoc>)> {
+    let mut preamble_lines = Vec::new();
+    let mut file_lines = Vec::new();
+    let mut found_file = false;
+    for line in raw.lines() {
+        if !found_file {
+            if parse_file_header(line).is_some() {
+                found_file = true;
+                file_lines.push(line);
+            } else {
+                preamble_lines.push(line);
+            }
+        } else {
+            file_lines.push(line);
+        }
+    }
+    if !found_file {
+        return Err(invalid("规章草稿缺少 FILE 分隔行"));
+    }
+    let rules = parse_rules(&file_lines.join("\n"))?;
+    let reply = preamble_lines.join("\n").trim().to_string();
+    Ok(((!reply.is_empty()).then_some(reply), rules))
+}
+
 fn make_rule(filename: String, lines: Vec<String>) -> AppResult<RuleDoc> {
     let content = lines.join("\n").trim().to_string();
     if content.is_empty() { return Err(invalid(format!("规章正文不能为空：{filename}"))); }
@@ -229,11 +267,12 @@ impl AppState {
         if drafts.closed.contains(&input.draft_id) { return Err(invalid("草稿已关闭，请创建新的草稿会话")); }
         let existing = drafts.sessions.get(&input.draft_id);
         let same_context = existing.is_some_and(|session| session.folder == folder && session.cli_id == cli.info.id && session.kind == kind);
+        // 已有同上下文会话时续接多轮对话；首次带用户要求发言时直接开启新会话。
         let session_id = if input.feedback.is_some() && same_context {
             existing.and_then(|session| session.session_id.clone())
-                .ok_or_else(|| invalid("当前草稿没有可续接的助理会话"))?
-                .into()
-        } else { None };
+        } else {
+            None
+        };
         let reservation = crate::store::new_id();
         let cancellation = runtime.reserve(&key, &reservation)?;
         if let Err(error) = runtime.reserve_directory(&folder, &reservation)
@@ -291,11 +330,21 @@ impl AppState {
 
         let raw_text = if outcome.final_text.is_empty() { outcome.partial_text.clone() } else { outcome.final_text.clone() };
         let mut draft = None;
+        let mut assistant_reply = None;
         let mut error = if closed { Some("草稿已取消".into()) } else { outcome.error.clone() };
         if !closed && outcome.status == "ok" && outcome.cleanup_complete {
             match started.kind {
-                DraftKind::Rules => match parse_rules(&raw_text) {
-                    Ok(rules) if started.input.target_filename.as_ref().is_none_or(|target| rules.len() == 1 && rules[0].filename == *target) => draft = Some(DraftValue::Rules(rules)),
+                DraftKind::Rules => match parse_rules_with_reply(&raw_text) {
+                    Ok((reply, rules))
+                        if started
+                            .input
+                            .target_filename
+                            .as_ref()
+                            .is_none_or(|target| rules.len() == 1 && rules[0].filename == *target) =>
+                    {
+                        assistant_reply = reply;
+                        draft = Some(DraftValue::Rules(rules));
+                    }
                     Ok(_) => error = Some("规章重写结果必须仅包含当前选中的同名文件".into()),
                     Err(parse_error) => error = Some(parse_error.to_string()),
                 },
@@ -307,7 +356,7 @@ impl AppState {
         }
         if !outcome.cleanup_complete { error = Some("助理进程清理未完成，目录保持阻塞，请人工确认残留进程".into()); }
         Ok(DraftResponse { draft_id: started.input.draft_id.clone(), run_id: started.run_id.clone(), draft,
-            raw_text, session_id, error })
+            raw_text, assistant_reply, session_id, error })
     }
 
     pub fn close_draft(&self, draft_id: &str) -> AppResult<Option<String>> {
@@ -565,5 +614,32 @@ mod tests {
         assert!(state.runtime_lock().unwrap().is_empty());
         assert!(commands::load_owners(&state.db_lock().unwrap()).unwrap().is_empty());
         assert_eq!(crate::store::runs::get(&state.db_lock().unwrap(), &started.run_id).unwrap().status, "cancelled");
+    }
+
+    #[test]
+    fn first_turn_conversational_feedback_and_reply_preamble_work_for_targeted_new_rule() {
+        let folder = tempfile::tempdir().unwrap();
+        let state = AppState::new(crate::store::open_in_memory().unwrap(), folder.path().into()).unwrap();
+        let mut data = input(folder.path());
+        data.target_filename = Some("UI设计规范.md".into());
+        data.current_text = None;
+        data.feedback = Some("新增一份强调可读性与间距一致性的 UI 设计规范".into());
+        let started = state.prepare_draft(DraftKind::Rules, &data, &cli()).unwrap();
+        assert!(started.request.session_id.is_none());
+        assert!(started.request.prompt.contains("新增一份名为 `UI设计规范.md`"));
+        let raw = "已为你起草 UI 设计规范，重点覆盖排版与间距基准。\n\n=== FILE: UI设计规范.md ===\n# UI 设计规范\n\n- 保持留白与对齐一致。\n=== END ===";
+        let response = state.finish_draft(&started, outcome(raw)).unwrap();
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(
+            response.assistant_reply.as_deref(),
+            Some("已为你起草 UI 设计规范，重点覆盖排版与间距基准。")
+        );
+        match response.draft {
+            Some(DraftValue::Rules(rules)) => {
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0].filename, "UI设计规范.md");
+            }
+            other => panic!("expected single rule draft, got {other:?}"),
+        }
     }
 }

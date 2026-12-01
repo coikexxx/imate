@@ -314,6 +314,7 @@ export interface DraftResponse {
   runId: string;
   draft: RuleDoc[] | string | null;
   rawText: string;
+  assistantReply?: string | null;
   sessionId: string | null;
   error: string | null;
 }
