@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use serde_json::Value;
 use super::{AgentEvent, CliAdapter, CommandSpec, RunMode, TurnRequest, Usage};
@@ -14,7 +14,9 @@ pub struct GrokAdapter {
     elevated: bool,
     execution_permission: Option<&'static str>,
     reasoning_effort: Option<String>,
-    active_tools: HashSet<String>,
+    /// tool_use_id →（工具名、脱敏后的可读摘要），供权限受阻时生成说明。
+    active_tools: HashMap<String, (String, String)>,
+    denial_sent: bool,
     saw_stream_text: bool,
     failed: bool,
     completed: bool,
@@ -23,7 +25,7 @@ pub struct GrokAdapter {
 impl GrokAdapter {
     pub fn new(program: PathBuf, mode: RunMode) -> Self {
         Self { program, path_env: None, mode, bounded_background_wait: false, streaming_controls: false, elevated: false,
-            execution_permission: None, reasoning_effort: None, active_tools: HashSet::new(), saw_stream_text: false, failed: false, completed: false }
+            execution_permission: None, reasoning_effort: None, active_tools: HashMap::new(), denial_sent: false, saw_stream_text: false, failed: false, completed: false }
     }
     pub fn with_environment(mut self, resolved: &ResolvedCli) -> Self {
         self.program = resolved.program.clone();
@@ -53,6 +55,63 @@ fn stable_version(version: &str) -> Option<(u32, u32, u32)> {
     };
     let version = (number()?, number()?, number()?);
     parts.next().is_none().then_some(version)
+}
+
+fn extract_tool_result_text(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if (trimmed.starts_with('[') || trimmed.starts_with('{'))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                let before = out.len();
+                extract_tool_result_text(&parsed, out);
+                if out.len() > before {
+                    return;
+                }
+            }
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                extract_tool_result_text(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(text) = map.get("text").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                out.push(text.trim().to_string());
+            } else if let Some(content) = map.get("content") {
+                extract_tool_result_text(content, out);
+            } else if let Some(message) = map.get("message").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                out.push(message.trim().to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 识别 Grok 无头模式在非 bypassPermissions 档位（如 acceptEdits/default/dontAsk）下因需要交互审批而取消工具调用。
+/// 普通命令退出失败不当作权限受阻。
+fn grok_denied_text(block: &Value) -> Option<String> {
+    if block["is_error"].as_bool() != Some(true) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    extract_tool_result_text(&block["content"], &mut parts);
+    let text = parts.join("\n");
+    let lower = text.to_ascii_lowercase();
+    let matched = [
+        "user cancelled the execution for tool",
+        "cannot ask for approval",
+        "permission required",
+        "requires approval",
+        "denied by permission",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    matched.then_some(text)
 }
 
 impl CliAdapter for GrokAdapter {
@@ -131,9 +190,10 @@ impl CliAdapter for GrokAdapter {
                             }
                             Some("tool_use") => {
                                 if let Some(id) = block["id"].as_str() {
-                                    if self.active_tools.insert(id.into()) {
+                                    if !self.active_tools.contains_key(id) {
                                         let name = block["name"].as_str().unwrap_or("工具");
                                         let summary = super::format_tool_activity(name, &block["input"]);
+                                        self.active_tools.insert(id.into(), (name.into(), summary.clone()));
                                         events.push(AgentEvent::ToolUse { name: name.into(), summary });
                                         events.push(AgentEvent::ToolState { active: true });
                                     }
@@ -141,8 +201,20 @@ impl CliAdapter for GrokAdapter {
                             }
                             Some("tool_result") => {
                                 if let Some(id) = block["tool_use_id"].as_str() {
-                                    self.active_tools.remove(id);
+                                    let info = self.active_tools.remove(id);
                                     events.push(AgentEvent::ToolState { active: !self.active_tools.is_empty() });
+                                    if !self.denial_sent {
+                                        if let Some(reason) = grok_denied_text(block) {
+                                            let (tool, summary) = info.unwrap_or_else(|| ("工具".into(), String::new()));
+                                            let detail = if !summary.is_empty() {
+                                                format!("{summary}（当前权限档位需要审批，无头模式无法交互确认）")
+                                            } else {
+                                                format!("{tool}（{}）", super::denial_detail(&reason))
+                                            };
+                                            self.denial_sent = true;
+                                            events.push(AgentEvent::ToolDenied { tool, detail });
+                                        }
+                                    }
                                 }
                             }
                             _ => {}
@@ -156,11 +228,18 @@ impl CliAdapter for GrokAdapter {
             }
             Some("result") => {
                 if v["is_error"].as_bool().unwrap_or(false) || v["subtype"] != "success" {
-                    let message = v["errors"].as_array()
+                    let raw_message = v["errors"].as_array()
                         .map(|errors| errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("；"))
                         .filter(|text| !text.is_empty())
                         .or_else(|| v["result"].as_str().filter(|text| !text.is_empty()).map(str::to_owned))
                         .unwrap_or_else(|| "Grok 回合失败".into());
+                    let message = if self.denial_sent
+                        && (v["stop_reason"].as_str() == Some("cancelled") || raw_message == "cancelled")
+                    {
+                        "当前权限档位拒绝了工具执行（无头模式无法交互审批）".into()
+                    } else {
+                        raw_message
+                    };
                     return self.fail(message);
                 }
                 let usage = v.get("usage").filter(|u| u.is_object()).map(|u| {
@@ -414,5 +493,43 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(deltas, vec!["第一轮", "第二轮", "第三轮", "第四轮"]);
+    }
+
+    #[test]
+    fn headless_permission_cancellation_emits_tool_denied_and_clear_error() {
+        let mut adapter = GrokAdapter::new("grok".into(), RunMode::Execute);
+        adapter.set_execution_permission(Some("acceptEdits"));
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"s97","permissionMode":"acceptEdits","model":"grok-4.7"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"call-1","name":"run_terminal_command","input":{"command":"API_KEY=secret123 curl -sS https://api.gateio.ws/api/v4/spot/candlesticks && date"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"User cancelled the execution for tool `run_terminal_command`\"}}]","is_error":true}]}}"#,
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"stop_reason":"cancelled","errors":["cancelled"]}"#,
+        ];
+        let events: Vec<AgentEvent> = lines.iter().flat_map(|line| adapter.parse_line(line)).collect();
+        let denial = events.iter().find_map(|e| match e {
+            AgentEvent::ToolDenied { tool, detail } => Some((tool.as_str(), detail.as_str())),
+            _ => None,
+        });
+        let (tool, detail) = denial.expect("Grok 无头审批取消必须上报 ToolDenied 以触发自动提权或人工授权");
+        assert_eq!(tool, "run_terminal_command");
+        assert!(detail.contains("curl"), "{detail}");
+        assert!(!detail.contains("secret123"), "权限拒绝说明不得泄露密钥：{detail}");
+        let err = events.iter().find_map(|e| match e {
+            AgentEvent::Error { message } => Some(message.as_str()),
+            _ => None,
+        });
+        assert_eq!(err, Some("当前权限档位拒绝了工具执行（无头模式无法交互审批）"));
+    }
+
+    #[test]
+    fn ordinary_tool_error_is_not_misclassified_as_permission_denial() {
+        let mut adapter = GrokAdapter::new("grok".into(), RunMode::Execute);
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"s98","permissionMode":"bypassPermissions","model":"grok-4.7"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"call-2","name":"run_terminal_command","input":{"command":"curl https://example.invalid"}}]}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-2","content":"curl: (22) The requested URL returned error: 404","is_error":true}]}}"#,
+        ];
+        let events: Vec<AgentEvent> = lines.iter().flat_map(|line| adapter.parse_line(line)).collect();
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::ToolDenied { .. })));
     }
 }

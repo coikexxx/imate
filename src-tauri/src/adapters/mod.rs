@@ -370,7 +370,7 @@ pub(crate) fn format_tool_activity(tool_name: &str, input: &serde_json::Value) -
 
     if matches!(
         lower.as_str(),
-        "bash" | "shell" | "exec" | "terminal" | "command_execution" | "run_command" | "execute_command"
+        "bash" | "shell" | "exec" | "terminal" | "command_execution" | "run_command" | "execute_command" | "run_terminal_command"
     ) {
         return cmd.map(sanitize_command_summary).unwrap_or_else(|| "运行命令".into());
     }
@@ -388,7 +388,7 @@ pub(crate) fn format_tool_activity(tool_name: &str, input: &serde_json::Value) -
     }
     if matches!(
         lower.as_str(),
-        "edit" | "multiedit" | "edit_file" | "apply_patch" | "patch" | "file_change" | "replace_file_content"
+        "edit" | "multiedit" | "edit_file" | "apply_patch" | "patch" | "file_change" | "replace_file_content" | "search_replace"
     ) {
         return match path {
             Some(p) => format!("编辑文件：{p}"),
