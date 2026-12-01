@@ -8,10 +8,11 @@ interface Props {
   projectId: string;
   changed: string[];
   tick: number;
+  onPreviewFile?: (path: string) => void;
 }
 
-/** 只读文件树。点击文件用系统默认程序打开，点击目录折叠或展开。 */
-export function FileTree({ projectId, changed, tick }: Props) {
+/** 只读文件树。点击文件优先在应用内只读预览，未提供回调时回退系统默认程序打开。 */
+export function FileTree({ projectId, changed, tick, onPreviewFile }: Props) {
   const [listing, setListing] = useState<FileListing | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [error, setError] = useState<string | null>(null);
@@ -45,6 +46,10 @@ export function FileTree({ projectId, changed, tick }: Props) {
 
   function openFile(path: string) {
     setError(null);
+    if (onPreviewFile) {
+      onPreviewFile(path);
+      return;
+    }
     api.openFile(projectId, path).catch((failure) => setError(String(failure)));
   }
 

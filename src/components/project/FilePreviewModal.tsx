@@ -1,0 +1,122 @@
+import { useEffect, useState } from "react";
+import { api } from "../../api";
+import type { FilePreview } from "../../types";
+import { Icon } from "../ui/Icon";
+import { Button } from "../ui/ui";
+import { MessageContent } from "./MessageContent";
+
+interface Props {
+  projectId: string;
+  folderPath: string;
+  path: string;
+  onSelectPath: (nextPath: string) => void;
+  onClose: () => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/** 应用内只读文件预览弹窗：Markdown 走富文本渲染，代码/CSV 等走等宽纯文本，支持一键外部打开。 */
+export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, onClose }: Props) {
+  const [preview, setPreview] = useState<FilePreview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let disposed = false;
+    setLoading(true);
+    setError(null);
+    api
+      .readProjectFile(projectId, path)
+      .then((data) => {
+        if (!disposed) {
+          setPreview(data);
+          setLoading(false);
+        }
+      })
+      .catch((failure) => {
+        if (!disposed) {
+          setPreview(null);
+          setError(String(failure));
+          setLoading(false);
+        }
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [projectId, path]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  function openExternal() {
+    api.openFile(projectId, path).catch((failure) => setError(String(failure)));
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`预览文件 ${path}`}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-xl">
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-subtle/60 px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <Icon name="file" width="15" height="15" className="shrink-0 text-accent" />
+            <span className="truncate font-mono text-[13px] font-medium text-ink" title={path}>
+              {path}
+            </span>
+            {preview && (
+              <span className="shrink-0 rounded bg-surface px-1.5 py-0.5 text-[11px] text-ink-muted">
+                {formatBytes(preview.sizeBytes)}
+              </span>
+            )}
+            {preview?.truncated && (
+              <span className="shrink-0 rounded bg-warn-soft px-1.5 py-0.5 text-[11px] text-warn">
+                已截断（仅预览前 256 KB）
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button className="px-2.5 py-1 text-xs" onClick={openExternal}>
+              用默认程序打开
+            </Button>
+            <Button className="px-2.5 py-1 text-xs" variant="ghost" onClick={onClose}>
+              关闭
+            </Button>
+          </div>
+        </header>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[13.5px] leading-relaxed text-ink">
+          {loading && <p className="text-sm text-ink-muted">正在读取文件内容…</p>}
+          {error && (
+            <div role="alert" className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger">
+              {error}
+            </div>
+          )}
+          {!loading && !error && preview && (
+            preview.isMarkdown ? (
+              <MessageContent text={preview.content} folderPath={folderPath} onOpenFile={onSelectPath} />
+            ) : (
+              <pre className="studio-md-pre m-0 max-h-none text-xs leading-6">
+                <code>{preview.content}</code>
+              </pre>
+            )
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -81,6 +81,8 @@ pub fn run() {
             commands::list_persona_templates,
             commands::list_files,
             commands::open_file,
+            commands::read_project_file,
+            commands::suggest_rule_lessons,
             commands::watch_project,
         ])
         .build(tauri::generate_context!())

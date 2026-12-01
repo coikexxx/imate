@@ -10,24 +10,28 @@ pub struct GrokAdapter {
     path_env: Option<std::ffi::OsString>,
     mode: RunMode,
     bounded_background_wait: bool,
+    streaming_controls: bool,
     elevated: bool,
     execution_permission: Option<&'static str>,
     reasoning_effort: Option<String>,
     active_tools: HashSet<String>,
+    saw_stream_text: bool,
     failed: bool,
     completed: bool,
 }
 
 impl GrokAdapter {
     pub fn new(program: PathBuf, mode: RunMode) -> Self {
-        Self { program, path_env: None, mode, bounded_background_wait: false, elevated: false,
-            execution_permission: None, reasoning_effort: None, active_tools: HashSet::new(), failed: false, completed: false }
+        Self { program, path_env: None, mode, bounded_background_wait: false, streaming_controls: false, elevated: false,
+            execution_permission: None, reasoning_effort: None, active_tools: HashSet::new(), saw_stream_text: false, failed: false, completed: false }
     }
     pub fn with_environment(mut self, resolved: &ResolvedCli) -> Self {
         self.program = resolved.program.clone();
         self.path_env = Some(resolved.path_env.clone());
-        self.bounded_background_wait = resolved.info.version.as_deref()
-            .and_then(stable_version).is_some_and(|version| version >= (1, 0, 89));
+        let parsed = resolved.info.version.as_deref().and_then(stable_version);
+        self.bounded_background_wait = parsed.is_some_and(|version| version >= (1, 0, 89));
+        // 1.0.92 实测支持：启用增量流事件防长思考静默，关闭跨会话全局记忆与嵌套子代理防卡顿和串味。
+        self.streaming_controls = parsed.is_some_and(|version| version >= (1, 0, 92));
         self
     }
     /// plan 只是讨论意图：它拦住工作目录里的写，但 grok 仍会写自己的会话目录。
@@ -67,6 +71,13 @@ impl CliAdapter for GrokAdapter {
             // 1.0.89 实测支持。给短后台任务留出收尾时间，超期由 CLI 报错并清理。
             args.extend(["--background-wait-timeout".into(), "60".into()]);
         }
+        if self.streaming_controls {
+            args.extend([
+                "--include-partial-messages".into(),
+                "--no-memory".into(),
+                "--no-subagents".into(),
+            ]);
+        }
         if let Some(id) = &req.session_id { args.extend(["-r".into(), id.clone()]); }
         if let Some(model) = req.model.as_ref().filter(|model| !model.trim().is_empty()) {
             args.extend(["-m".into(), model.clone()]);
@@ -89,12 +100,32 @@ impl CliAdapter for GrokAdapter {
                 events.extend(super::model_event(&v));
                 events
             }
+            Some("stream_event") => {
+                let inner = &v["event"];
+                match inner["type"].as_str() {
+                    Some("message_start") => {
+                        self.saw_stream_text = false;
+                        vec![]
+                    }
+                    Some("content_block_delta") => {
+                        let delta = &inner["delta"];
+                        if delta["type"].as_str() == Some("text_delta") {
+                            if let Some(text) = delta["text"].as_str().filter(|s| !s.is_empty()) {
+                                self.saw_stream_text = true;
+                                return vec![AgentEvent::TextDelta { text: text.into() }];
+                            }
+                        }
+                        vec![]
+                    }
+                    _ => vec![],
+                }
+            }
             Some("assistant" | "user") => {
                 let mut events = vec![];
                 let Some(content) = v["message"]["content"].as_array() else { return events; };
                 for block in content {
                     match block["type"].as_str() {
-                        Some("text") if v["type"] == "assistant" => {
+                        Some("text") if v["type"] == "assistant" && !self.saw_stream_text => {
                             if let Some(text) = block["text"].as_str() { events.push(AgentEvent::TextDelta { text: text.into() }); }
                         }
                         Some("tool_use") => {
@@ -320,5 +351,38 @@ mod tests {
         assert!(matches!(long.as_slice(), [AgentEvent::SessionStarted { .. }]));
         let limit = adapter.parse_line(&init(&format!(r#","model":"{}""#, "m".repeat(200))));
         assert_eq!(reported(&limit), ["m".repeat(200).as_str()]);
+    }
+
+    #[test]
+    fn streaming_controls_enable_on_1_0_92_and_deduplicate_partial_text() {
+        let resolved = ResolvedCli {
+            info: CliInfo {
+                id: "grok".into(), label: "Grok".into(), installed: true, supported: true,
+                path: None, version: Some("1.0.92".into()),
+            },
+            program: "grok".into(), path_env: Default::default(),
+            environment_source: cli_registry::EnvironmentSource::Process,
+        };
+        let req = TurnRequest { prompt: "hi".into(), session_id: None, cwd: std::env::temp_dir(), mode: RunMode::Discuss, model: None };
+        let spec = GrokAdapter::new("grok".into(), RunMode::Discuss).with_environment(&resolved).build_command(&req);
+        assert!(spec.args.iter().any(|a| a == "--include-partial-messages"));
+        assert!(spec.args.iter().any(|a| a == "--no-memory"));
+        assert!(spec.args.iter().any(|a| a == "--no-subagents"));
+
+        let stream = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s92\",\"permissionMode\":\"plan\",\"model\":\"grok-4.7\"}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"思考中\"}}}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"你好\"}}}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"世界\"}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"你好世界\"}]}}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"你好世界\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}\n"
+        );
+        let events = feed(stream, RunMode::Discuss);
+        let streamed: String = events.iter().filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(streamed, "你好世界", "增量文本与完整 assistant 消息不得重复拼接");
     }
 }

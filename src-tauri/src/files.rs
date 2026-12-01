@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
@@ -8,6 +9,8 @@ use crate::error::{AppError, AppResult};
 pub const IGNORED_DIRS: [&str; 8] = [".git", "node_modules", ".imates", "target", "dist", ".venv", "__pycache__", ".idea"];
 /// 单次列出的条目上限，避免超大目录卡住界面。
 pub const MAX_ENTRIES: usize = 2000;
+/// 应用内只读文件预览的单次读取上限（256 KiB）。
+pub const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +25,16 @@ pub struct FileEntry {
 pub struct FileListing {
     pub entries: Vec<FileEntry>,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilePreview {
+    pub path: String,
+    pub content: String,
+    pub size_bytes: u64,
+    pub truncated: bool,
+    pub is_markdown: bool,
 }
 
 pub fn is_ignored(name: &str) -> bool {
@@ -117,6 +130,48 @@ pub fn display_path(path: &Path) -> String {
     }
 }
 
+/// 在项目文件夹内安全只读读取文本文件用于应用内预览。拒绝越界路径、目录与二进制文件，超长时按 UTF-8 边界截断。
+pub fn read_file_preview(folder: &Path, relative: &str) -> AppResult<FilePreview> {
+    let normalized = relative.trim().replace('\\', "/");
+    let clean = normalized.trim_start_matches("./");
+    let target = resolve_inside(folder, clean)?;
+    let meta = std::fs::metadata(&target)?;
+    if meta.is_dir() {
+        return Err(AppError::Invalid("请选择文件而非目录".into()));
+    }
+    let size_bytes = meta.len();
+    let file = std::fs::File::open(&target)?;
+    let mut buf = Vec::new();
+    file.take((MAX_PREVIEW_BYTES + 1) as u64).read_to_end(&mut buf)?;
+    let truncated = buf.len() > MAX_PREVIEW_BYTES;
+    if truncated {
+        buf.truncate(MAX_PREVIEW_BYTES);
+    }
+    let probe_len = buf.len().min(8192);
+    if buf[..probe_len].contains(&0) {
+        return Err(AppError::Invalid("该文件为二进制格式，请点击「用默认程序打开」查看".into()));
+    }
+    // 截断时可能落在多字节 UTF-8 字符中间，向前退到合法边界。
+    let mut end = buf.len();
+    if truncated {
+        while end > 0 && std::str::from_utf8(&buf[..end]).is_err() && buf.len() - end < 4 {
+            end -= 1;
+        }
+    }
+    let content = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let is_markdown = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdx"));
+    Ok(FilePreview {
+        path: clean.to_string(),
+        content,
+        size_bytes,
+        truncated,
+        is_markdown,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,5 +239,28 @@ mod tests {
         assert_eq!(display_path(std::path::Path::new(r"\\?\C:\项目\a.txt")), r"C:\项目\a.txt");
         assert_eq!(display_path(std::path::Path::new(r"\\?\UNC\server\share\a.txt")), r"\\?\UNC\server\share\a.txt");
         assert_eq!(display_path(std::path::Path::new("/项目/a.txt")), "/项目/a.txt");
+    }
+
+    #[test]
+    fn read_file_preview_reads_markdown_truncates_large_and_rejects_binary_or_escape() {
+        let dir = project();
+        let preview = read_file_preview(dir.path(), "./docs/深层/说明.md").unwrap();
+        assert_eq!(preview.path, "docs/深层/说明.md");
+        assert_eq!(preview.content, "d");
+        assert!(preview.is_markdown);
+        assert!(!preview.truncated);
+
+        std::fs::write(dir.path().join("bin.dat"), [0x89u8, 0x50, 0x00, 0x47]).unwrap();
+        assert!(read_file_preview(dir.path(), "bin.dat").unwrap_err().to_string().contains("二进制"));
+        assert!(read_file_preview(dir.path(), "docs").is_err());
+        assert!(read_file_preview(dir.path(), "../outside.txt").is_err());
+
+        let big = "中".repeat((MAX_PREVIEW_BYTES / 3) + 100);
+        std::fs::write(dir.path().join("big.txt"), &big).unwrap();
+        let big_preview = read_file_preview(dir.path(), "big.txt").unwrap();
+        assert!(big_preview.truncated);
+        assert!(!big_preview.is_markdown);
+        assert!(big_preview.content.len() <= MAX_PREVIEW_BYTES);
+        assert!(big_preview.content.chars().all(|c| c == '中'));
     }
 }

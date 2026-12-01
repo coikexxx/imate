@@ -36,13 +36,20 @@ impl TaskVerifier for DeliverableVerifier {
             return Ok(None);
         };
         let has_cmd = deliverables.check_command.as_deref().is_some_and(|c| !c.trim().is_empty());
-        if deliverables.files.is_empty() && deliverables.required_headings.is_empty() && !has_cmd {
+        if deliverables.files.is_empty()
+            && deliverables.required_headings.is_empty()
+            && deliverables.forbidden_terms.is_empty()
+            && deliverables.required_terms.is_empty()
+            && !has_cmd
+        {
             return Ok(None);
         }
 
         let root = project_folder.canonicalize().unwrap_or_else(|_| project_folder.to_path_buf());
         let mut checks = Vec::new();
         let mut corpus = String::new();
+        let mut doc_files: Vec<(String, String)> = Vec::new();
+        let mut all_files: Vec<(String, String)> = Vec::new();
 
         for rel in &deliverables.files {
             let candidate = project_folder.join(rel);
@@ -95,8 +102,13 @@ impl TaskVerifier for DeliverableVerifier {
             if let Ok(file) = File::open(&canonical) {
                 let mut buf = Vec::new();
                 if file.take(MAX_READ_BYTES).read_to_end(&mut buf).is_ok() {
-                    corpus.push_str(&String::from_utf8_lossy(&buf));
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    corpus.push_str(&text);
                     corpus.push('\n');
+                    if is_document_file(&canonical) {
+                        doc_files.push((rel.clone(), text.clone()));
+                    }
+                    all_files.push((rel.clone(), text));
                 }
             }
             checks.push(VerificationCheck {
@@ -130,6 +142,40 @@ impl TaskVerifier for DeliverableVerifier {
                     passed: false,
                     detail: "产物正文中未找到该章节或要点".into(),
                 });
+            }
+        }
+
+        // 0 Token 确定性行业合规门禁：合并任务显式声明与项目 .imates/rules/*.md 自动提取的红线条款。
+        let rule_gates = parse_rule_gates(project_folder);
+        let mut seen_forbid = std::collections::HashSet::new();
+        for term in &deliverables.forbidden_terms {
+            let key = term.to_lowercase();
+            if seen_forbid.insert(key) {
+                checks.push(check_forbidden_term(term, &all_files, false));
+            }
+        }
+        if !doc_files.is_empty() {
+            for term in &rule_gates.forbidden_terms {
+                let key = term.to_lowercase();
+                if seen_forbid.insert(key) {
+                    checks.push(check_forbidden_term(term, &doc_files, true));
+                }
+            }
+        }
+
+        let mut seen_require = std::collections::HashSet::new();
+        for term in &deliverables.required_terms {
+            let key = term.to_lowercase();
+            if seen_require.insert(key) {
+                checks.push(check_required_term(term, &all_files));
+            }
+        }
+        if !doc_files.is_empty() {
+            for term in &rule_gates.required_terms {
+                let key = term.to_lowercase();
+                if seen_require.insert(key) {
+                    checks.push(check_required_term(term, &doc_files));
+                }
             }
         }
 
@@ -292,6 +338,150 @@ fn sanitize_tail(raw: &str, max_chars: usize) -> String {
     }
 }
 
+#[derive(Debug, Default)]
+struct RuleGates {
+    forbidden_terms: Vec<String>,
+    required_terms: Vec<String>,
+}
+
+fn is_document_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt" | "html" | "htm"))
+}
+
+fn split_gate_terms(raw: &str) -> Vec<String> {
+    raw.split(['、', ',', '，', ';', '；'])
+        .map(|part| part.trim().trim_matches(|c| matches!(c, '「' | '」' | '"' | '\'' | '`')))
+        .filter(|part| !part.is_empty() && part.chars().count() <= 160)
+        .map(str::to_string)
+        .collect()
+}
+
+/// 从项目 `.imates/rules/*.md` 确定性提取结构化门禁条目（0 Token），支持：
+/// - `- 门禁禁用词：词1、词2` / `<!-- imates:forbid 词1, 词2 -->`
+/// - `- 门禁必含：必须出现的完整声明` / `<!-- imates:require 声明 -->`
+fn parse_rule_gates(project_folder: &Path) -> RuleGates {
+    let mut gates = RuleGates::default();
+    let Ok(rules) = crate::rules::list(project_folder) else {
+        return gates;
+    };
+    let push_unique = |target: &mut Vec<String>, term: String, max: usize| {
+        if target.len() < max && !target.iter().any(|existing| existing.eq_ignore_ascii_case(&term)) {
+            target.push(term);
+        }
+    };
+    for rule in rules {
+        for raw_line in rule.content.lines() {
+            let line = raw_line.trim();
+            if let Some(inner) = line
+                .strip_prefix("<!--")
+                .and_then(|rest| rest.strip_suffix("-->"))
+                .map(str::trim)
+            {
+                if let Some(body) = inner.strip_prefix("imates:forbid").map(str::trim) {
+                    for term in split_gate_terms(body) {
+                        push_unique(&mut gates.forbidden_terms, term, 32);
+                    }
+                    continue;
+                }
+                if let Some(body) = inner.strip_prefix("imates:require").map(str::trim) {
+                    let clean = body.trim().trim_matches(|c| matches!(c, '「' | '」' | '"' | '\'' | '`'));
+                    if !clean.is_empty() {
+                        push_unique(&mut gates.required_terms, clean.to_string(), 16);
+                    }
+                    continue;
+                }
+            }
+            let stripped = line.trim_start_matches(|c| matches!(c, '-' | '*' | '•' | ' '));
+            for prefix in ["门禁禁用词：", "门禁禁用词:"] {
+                if let Some(body) = stripped.strip_prefix(prefix) {
+                    for term in split_gate_terms(body) {
+                        push_unique(&mut gates.forbidden_terms, term, 32);
+                    }
+                }
+            }
+            for prefix in ["门禁必含：", "门禁必含:"] {
+                if let Some(body) = stripped.strip_prefix(prefix) {
+                    let clean = body.trim().trim_matches(|c| matches!(c, '「' | '」' | '"' | '\'' | '`'));
+                    if !clean.is_empty() {
+                        push_unique(&mut gates.required_terms, clean.to_string(), 16);
+                    }
+                }
+            }
+        }
+    }
+    gates
+}
+
+/// 规则自检清单行（如「全文未出现『根治』」或「严禁使用禁用词」）在自动提取门禁中不视为违规正词。
+fn is_negated_self_check_line(line: &str) -> bool {
+    ["未出现", "不包含", "不含", "禁用词", "违禁词", "严禁使用", "禁止使用", "不使用", "已清零", "未涉及"]
+        .iter()
+        .any(|marker| line.contains(marker))
+}
+
+fn check_forbidden_term(term: &str, files: &[(String, String)], skip_negated_lines: bool) -> VerificationCheck {
+    if files.is_empty() {
+        return VerificationCheck {
+            kind: "forbidden_term".into(),
+            target: term.to_string(),
+            passed: false,
+            detail: "未声明可检查的文件，无法执行违禁词扫描".into(),
+        };
+    }
+    let needle = term.to_lowercase();
+    for (rel, content) in files {
+        for (idx, line) in content.lines().enumerate() {
+            if skip_negated_lines && is_negated_self_check_line(line) {
+                continue;
+            }
+            if line.to_lowercase().contains(&needle) {
+                return VerificationCheck {
+                    kind: "forbidden_term".into(),
+                    target: term.to_string(),
+                    passed: false,
+                    detail: format!("命中违禁词：{rel} 第 {} 行", idx + 1),
+                };
+            }
+        }
+    }
+    VerificationCheck {
+        kind: "forbidden_term".into(),
+        target: term.to_string(),
+        passed: true,
+        detail: "未命中违禁词".into(),
+    }
+}
+
+fn check_required_term(term: &str, files: &[(String, String)]) -> VerificationCheck {
+    if files.is_empty() {
+        return VerificationCheck {
+            kind: "required_term".into(),
+            target: term.to_string(),
+            passed: false,
+            detail: "未声明可检查的文件，无法核验必含声明".into(),
+        };
+    }
+    let needle = term.to_lowercase();
+    for (rel, content) in files {
+        if content.to_lowercase().contains(&needle) {
+            return VerificationCheck {
+                kind: "required_term".into(),
+                target: term.to_string(),
+                passed: true,
+                detail: format!("已在 {rel} 中完整匹配"),
+            };
+        }
+    }
+    VerificationCheck {
+        kind: "required_term".into(),
+        target: term.to_string(),
+        passed: false,
+        detail: "产物正文中缺少必含合规声明或原句".into(),
+    }
+}
+
 /// 生成供执行成员自修使用的客观缺口清单。
 pub(super) fn format_gap_feedback(verification: &TaskVerification) -> String {
     let lines: Vec<String> = verification
@@ -336,10 +526,8 @@ mod tests {
         let verifier = DeliverableVerifier::default();
         assert_eq!(verifier.verify(dir.path(), &task_with(None)).unwrap(), None);
         let criteria_only = TaskDeliverables {
-            files: vec![],
-            required_headings: vec![],
             criteria: vec!["逻辑清晰".into()],
-            check_command: None,
+            ..TaskDeliverables::default()
         };
         assert_eq!(verifier.verify(dir.path(), &task_with(Some(criteria_only))).unwrap(), None);
     }
@@ -355,8 +543,7 @@ mod tests {
         let task = task_with(Some(TaskDeliverables {
             files: vec!["docs/report.md".into()],
             required_headings: vec!["核心结论".into(), "竞品对比".into()],
-            criteria: vec![],
-            check_command: None,
+            ..TaskDeliverables::default()
         }));
         let result = DeliverableVerifier::default().verify(dir.path(), &task).unwrap().expect("应返回核验报告");
         assert!(result.passed, "{result:?}");
@@ -372,8 +559,7 @@ mod tests {
         let task = task_with(Some(TaskDeliverables {
             files: vec!["missing.md".into(), "empty.md".into(), "draft.md".into()],
             required_headings: vec!["行动建议".into()],
-            criteria: vec![],
-            check_command: None,
+            ..TaskDeliverables::default()
         }));
         let result = DeliverableVerifier::default().verify(dir.path(), &task).unwrap().expect("应返回核验报告");
         assert!(!result.passed);
@@ -393,9 +579,7 @@ mod tests {
         std::os::unix::fs::symlink(&secret, dir.path().join("escape.txt")).unwrap();
         let task = task_with(Some(TaskDeliverables {
             files: vec!["escape.txt".into()],
-            required_headings: vec![],
-            criteria: vec![],
-            check_command: None,
+            ..TaskDeliverables::default()
         }));
         let result = DeliverableVerifier::default().verify(dir.path(), &task).unwrap().expect("应返回核验报告");
         assert!(!result.passed);
@@ -406,10 +590,8 @@ mod tests {
     fn runs_optional_check_command_with_bounded_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let ok_task = task_with(Some(TaskDeliverables {
-            files: vec![],
-            required_headings: vec![],
-            criteria: vec![],
             check_command: Some("echo verify-ok".into()),
+            ..TaskDeliverables::default()
         }));
         let ok_res = DeliverableVerifier { command_timeout: Duration::from_secs(5) }
             .verify(dir.path(), &ok_task).unwrap().expect("应执行命令校验");
@@ -417,10 +599,8 @@ mod tests {
 
         let fail_cmd = if cfg!(windows) { "exit /b 2" } else { "echo fail-msg >&2; exit 2" };
         let fail_task = task_with(Some(TaskDeliverables {
-            files: vec![],
-            required_headings: vec![],
-            criteria: vec![],
             check_command: Some(fail_cmd.into()),
+            ..TaskDeliverables::default()
         }));
         let fail_res = DeliverableVerifier { command_timeout: Duration::from_secs(5) }
             .verify(dir.path(), &fail_task).unwrap().expect("应执行命令校验");
@@ -430,15 +610,52 @@ mod tests {
         #[cfg(unix)]
         {
             let slow_task = task_with(Some(TaskDeliverables {
-                files: vec![],
-                required_headings: vec![],
-                criteria: vec![],
                 check_command: Some("sleep 5".into()),
+                ..TaskDeliverables::default()
             }));
             let slow_res = DeliverableVerifier { command_timeout: Duration::from_millis(200) }
                 .verify(dir.path(), &slow_task).unwrap().expect("超时应返回失败报告");
             assert!(!slow_res.passed);
             assert!(slow_res.checks[0].detail.contains("超时"));
         }
+    }
+
+    #[test]
+    fn deterministic_compliance_gate_checks_rules_and_skips_code_and_self_check_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".imates/rules")).unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(
+            dir.path().join(".imates/rules/医疗科普合规规范.md"),
+            "# 医疗科普合规规范\n- 门禁禁用词：包治百病、根治\n- 门禁必含：本资料仅供科普，不可替代执业医师面诊\n",
+        ).unwrap();
+
+        // 命中禁用词且缺少必含声明 -> 0 Token 拦截
+        std::fs::write(dir.path().join("docs/guide.md"), "# 指南\n本疗法可快速根治高血压。\n").unwrap();
+        let task = task_with(Some(TaskDeliverables {
+            files: vec!["docs/guide.md".into()],
+            ..TaskDeliverables::default()
+        }));
+        let bad = DeliverableVerifier::default().verify(dir.path(), &task).unwrap().unwrap();
+        assert!(!bad.passed);
+        assert!(bad.checks.iter().any(|c| c.kind == "forbidden_term" && c.target == "根治" && !c.passed && c.detail.contains("第 2 行")));
+        assert!(bad.checks.iter().any(|c| c.kind == "required_term" && !c.passed));
+
+        // 修订后合规，且附带合规自查行（"全文未出现「根治」"）不误报
+        std::fs::write(
+            dir.path().join("docs/guide.md"),
+            "# 指南\n请遵医嘱服药。\n自查：全文未出现「根治」或「包治百病」。\n本资料仅供科普，不可替代执业医师面诊。\n",
+        ).unwrap();
+        let good = DeliverableVerifier::default().verify(dir.path(), &task).unwrap().unwrap();
+        assert!(good.passed, "{good:?}");
+
+        // 代码文件不触发自动文档合规门禁
+        std::fs::write(dir.path().join("app.js"), "// 根治\nexport const x = 1;\n").unwrap();
+        let code_task = task_with(Some(TaskDeliverables {
+            files: vec!["app.js".into()],
+            ..TaskDeliverables::default()
+        }));
+        let code_res = DeliverableVerifier::default().verify(dir.path(), &code_task).unwrap().unwrap();
+        assert!(code_res.passed, "{code_res:?}");
     }
 }

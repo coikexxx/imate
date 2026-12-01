@@ -251,9 +251,11 @@ export interface TaskDeliverables {
   requiredHeadings: string[];
   criteria: string[];
   checkCommand: string | null;
+  forbiddenTerms?: string[];
+  requiredTerms?: string[];
 }
 export interface VerificationCheck {
-  kind: "file" | "heading" | "command" | string;
+  kind: "file" | "heading" | "command" | "forbidden_term" | "required_term" | string;
   target: string;
   passed: boolean;
   detail: string;
@@ -316,3 +318,23 @@ export interface DraftResponse {
   error: string | null;
 }
 export interface AssistantDelta { draftId: string; runId: string; seq: number; text: string }
+
+export interface FilePreview {
+  path: string;
+  content: string;
+  sizeBytes: number;
+  truncated: boolean;
+  isMarkdown: boolean;
+}
+
+export interface RuleLesson {
+  source: string;
+  title: string;
+  clause: string;
+}
+
+export interface RuleLessonReport {
+  instructionId: string | null;
+  lessons: RuleLesson[];
+  suggestedMarkdown: string;
+}

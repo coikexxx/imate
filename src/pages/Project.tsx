@@ -6,6 +6,7 @@ import { api } from "../api";
 import { AppShell } from "../components/layout/AppShell";
 import { AgentForm } from "../components/project/AgentForm";
 import { ChatPanel } from "../components/project/ChatPanel";
+import { FilePreviewModal } from "../components/project/FilePreviewModal";
 import { FileTree } from "../components/project/FileTree";
 import { MemberList } from "../components/project/MemberList";
 import { ProjectUsagePanel } from "../components/project/ProjectUsagePanel";
@@ -56,6 +57,7 @@ export default function Project() {
   const [usageTick, setUsageTick] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [mention, setMention] = useState<string | undefined>();
+  const [previewFile, setPreviewFile] = useState<string | null>(null);
 
   const activeRunId = useStore(projectStore, (state) => (state.projectId === id ? state.activeRunId : null));
   const agentStatuses = useStore(projectStore, (state) => (state.projectId === id ? state.agentStatuses : EMPTY_AGENT_STATUSES));
@@ -281,6 +283,7 @@ export default function Project() {
                 onMentionUsed={consumeMention}
                 onFinished={refreshAfterRun}
                 onStatusChange={syncProjectStatus}
+                onPreviewFile={setPreviewFile}
               />
             </div>
 
@@ -310,11 +313,17 @@ export default function Project() {
             {tab === "files" && (
               <div id="project-panel-files" role="tabpanel" aria-labelledby="project-tab-files" className="studio-work-panel">
                 <div className="border-b border-line bg-paper/60 px-4 py-2.5 text-xs text-ink-secondary">
-                  点击文件在系统默认程序中打开 · 本轮变化只记录文件改动，不区分修改者
+                  点击文件在应用内只读预览（支持切换系统默认程序打开）· 本轮变化只记录文件改动，不区分修改者
                 </div>
                 <div className="min-h-0 flex-1">
                   {detail.folderExists ? (
-                    <FileTree key={project.folderPath} projectId={id} changed={changedFiles} tick={filesTick} />
+                    <FileTree
+                      key={project.folderPath}
+                      projectId={id}
+                      changed={changedFiles}
+                      tick={filesTick}
+                      onPreviewFile={setPreviewFile}
+                    />
                   ) : (
                     <p className="p-5 text-sm text-ink-muted">项目文件夹不存在，无法列出文件。</p>
                   )}
@@ -434,6 +443,16 @@ export default function Project() {
               </div>
             )}
           </Modal>
+        )}
+
+        {previewFile && (
+          <FilePreviewModal
+            projectId={id}
+            folderPath={project.folderPath}
+            path={previewFile}
+            onSelectPath={setPreviewFile}
+            onClose={() => setPreviewFile(null)}
+          />
         )}
       </div>
     </AppShell>

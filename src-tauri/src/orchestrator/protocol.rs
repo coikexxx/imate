@@ -383,6 +383,12 @@ fn normalize_deliverables(raw: Option<TaskDeliverables>) -> AppResult<Option<Tas
     if raw.criteria.len() > 10 {
         return Err(invalid("deliverables.criteria 最多 10 项"));
     }
+    if raw.forbidden_terms.len() > 32 {
+        return Err(invalid("deliverables.forbiddenTerms 最多 32 项"));
+    }
+    if raw.required_terms.len() > 16 {
+        return Err(invalid("deliverables.requiredTerms 最多 16 项"));
+    }
     let mut files = Vec::with_capacity(raw.files.len());
     for file in raw.files {
         let trimmed = file.trim().replace('\\', "/");
@@ -430,7 +436,27 @@ fn normalize_deliverables(raw: Option<TaskDeliverables>) -> AppResult<Option<Tas
         }
         None => None,
     };
-    let normalized = TaskDeliverables { files, required_headings, criteria, check_command };
+    let mut forbidden_terms = Vec::with_capacity(raw.forbidden_terms.len());
+    for term in raw.forbidden_terms {
+        let trimmed = term.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 120 || trimmed.chars().any(char::is_control) {
+            return Err(invalid("deliverables.forbiddenTerms 条目无效"));
+        }
+        if !forbidden_terms.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+            forbidden_terms.push(trimmed.to_string());
+        }
+    }
+    let mut required_terms = Vec::with_capacity(raw.required_terms.len());
+    for term in raw.required_terms {
+        let trimmed = term.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 240 || trimmed.chars().any(char::is_control) {
+            return Err(invalid("deliverables.requiredTerms 条目无效"));
+        }
+        if !required_terms.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+            required_terms.push(trimmed.to_string());
+        }
+    }
+    let normalized = TaskDeliverables { files, required_headings, criteria, check_command, forbidden_terms, required_terms };
     Ok((!normalized.is_empty()).then_some(normalized))
 }
 

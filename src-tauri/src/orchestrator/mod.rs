@@ -3,6 +3,7 @@ pub mod protocol;
 pub mod retry;
 pub mod verifier;
 mod intervention;
+pub mod lessons;
 mod outcome;
 mod remedy;
 mod scheduler;

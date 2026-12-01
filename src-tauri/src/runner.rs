@@ -175,6 +175,7 @@ pub async fn run_turn_managed(
     let start = Instant::now(); let mut last_output = start;
     let mut tool_start: Option<Instant> = None;
     let mut stdout_closed: Option<Instant> = None;
+    let mut saw_stdout = false;
     let mut stderr_closed = false;
     let mut exited: Option<Instant> = None;
     let mut completed_at: Option<Instant> = None;
@@ -231,8 +232,12 @@ pub async fn run_turn_managed(
                 break;
             }
         } else if now.duration_since(last_output) >= config.model_idle_timeout {
-            latched = Some(("timeout", "model_idle"));
-            out.error = Some("CLI 长时间没有输出，已停止".into());
+            latched = Some(("timeout", if saw_stdout { "model_idle" } else { "startup_idle" }));
+            out.error = Some(if saw_stdout {
+                "CLI 长时间没有输出，已停止".into()
+            } else {
+                "CLI 启动后未收到任何输出即静默超时，已停止（请检查网络代理、登录态或全局 MCP 初始化）".into()
+            });
             break;
         }
         let event = tokio::select! { item = rx.recv() => item, _ = tokio::time::sleep(Duration::from_millis(10)) => continue };
@@ -241,6 +246,7 @@ pub async fn run_turn_managed(
             Some(StreamEvent::Bytes(is_stdout, bytes)) => {
                 last_output = Instant::now();
                 if is_stdout {
+                    if !bytes.is_empty() { saw_stdout = true; }
                     for byte in bytes {
                         if byte == b'\n' {
                             if dropping_line { log_diagnostic(diagnostic_path.as_ref(), b"overlong line ignored"); }

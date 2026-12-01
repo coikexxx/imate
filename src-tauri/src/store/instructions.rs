@@ -23,6 +23,12 @@ pub struct TaskDeliverables {
     /// 可选：代码或自动化项目可附带的验证命令（最多 300 字符）。
     #[serde(default)]
     pub check_command: Option<String>,
+    /// 可选：0 Token 确定性门禁——严禁在交付文档中出现的违禁词或黑话（最多 32 项）。
+    #[serde(default)]
+    pub forbidden_terms: Vec<String>,
+    /// 可选：0 Token 确定性门禁——必须在交付文档中出现的合规免责原句或声明（最多 16 项）。
+    #[serde(default)]
+    pub required_terms: Vec<String>,
 }
 
 impl TaskDeliverables {
@@ -31,6 +37,8 @@ impl TaskDeliverables {
             && self.required_headings.is_empty()
             && self.criteria.is_empty()
             && self.check_command.as_deref().is_none_or(|c| c.trim().is_empty())
+            && self.forbidden_terms.is_empty()
+            && self.required_terms.is_empty()
     }
 }
 
@@ -786,7 +794,7 @@ mod tests {
             files: vec!["report.md".into()],
             required_headings: vec!["总结".into()],
             criteria: vec!["字数充足".into()],
-            check_command: None,
+            ..TaskDeliverables::default()
         };
         let inserted = insert_batch(&conn, &instruction.id, Some(&leader_id), "产出报告", &[NewTask {
             assignee_agent_id: member_id,

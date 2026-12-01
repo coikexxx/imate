@@ -6,6 +6,7 @@ import type {
   Agent,
   Message,
   FileListing,
+  FilePreview,
   ProjectRuntime,
   ProjectUsage,
   SendMessageResponse,
@@ -26,6 +27,7 @@ import type {
   ProjectDetail,
   ProjectSummary,
   RuleDoc,
+  RuleLessonReport,
   RuntimeSettings,
 } from "./types";
 
@@ -87,5 +89,9 @@ export const api = {
   listPersonaTemplates: () => invoke<PersonaTemplate[]>("list_persona_templates"),
   listFiles: (projectId: string) => invoke<FileListing>("list_files", { projectId }),
   openFile: (projectId: string, path: string) => invoke<void>("open_file", { projectId, path }),
+  readProjectFile: (projectId: string, path: string) =>
+    invoke<FilePreview>("read_project_file", { projectId, path }),
+  suggestRuleLessons: (projectId: string) =>
+    invoke<RuleLessonReport>("suggest_rule_lessons", { projectId }),
   watchProject: (projectId: string) => invoke<string[]>("watch_project", { projectId }),
 };

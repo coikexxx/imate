@@ -26,6 +26,8 @@ const CHECK_KIND_LABELS: Record<string, string> = {
   file: "文件",
   heading: "章节",
   command: "命令",
+  forbidden_term: "禁词红线",
+  required_term: "必含声明",
 };
 
 const RETRY_NOTICE_PATTERN = /^检测到.+自动第 \d+ 次重试/;
@@ -36,7 +38,9 @@ export function countMachineChecks(deliverables?: TaskDeliverables | null): numb
   const files = deliverables.files?.length ?? 0;
   const headings = deliverables.requiredHeadings?.length ?? 0;
   const command = deliverables.checkCommand?.trim() ? 1 : 0;
-  return files + headings + command;
+  const forbidden = deliverables.forbiddenTerms?.length ?? 0;
+  const required = deliverables.requiredTerms?.length ?? 0;
+  return files + headings + command + forbidden + required;
 }
 
 /** 计算任务行展示用的紧凑核验状态徽章；兼容无 deliverables/verification 字段的历史任务。 */
@@ -91,6 +95,12 @@ export function formatPendingDeliverables(deliverables: TaskDeliverables): Pendi
   }
   if (deliverables.checkCommand?.trim()) {
     items.push({ kindLabel: "命令", target: deliverables.checkCommand.trim() });
+  }
+  for (const term of deliverables.forbiddenTerms ?? []) {
+    if (term.trim()) items.push({ kindLabel: "禁词红线", target: term.trim() });
+  }
+  for (const term of deliverables.requiredTerms ?? []) {
+    if (term.trim()) items.push({ kindLabel: "必含声明", target: term.trim() });
   }
   return items;
 }

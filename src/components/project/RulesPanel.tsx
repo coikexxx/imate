@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api";
 import { assistantAvailable } from "../../lib/clis";
 import { isValidRuleFilename } from "../../lib/wizard";
-import type { Agent, CliInfo, DraftInput, DraftMember, Project, RuleDoc } from "../../types";
+import type { Agent, CliInfo, DraftInput, DraftMember, Project, RuleDoc, RuleLessonReport } from "../../types";
 import { Icon } from "../ui/Icon";
 import { Select } from "../ui/Select";
 import { Button, inputClass } from "../ui/ui";
@@ -33,6 +33,9 @@ export function RulesPanel({
   const [error, setError] = useState<string | null>(null);
   const [draftOpen, setDraftOpen] = useState(false);
   const [assistantDraftPending, setAssistantDraftPending] = useState(false);
+  const [lessonReport, setLessonReport] = useState<RuleLessonReport | null>(null);
+  const [lessonNotice, setLessonNotice] = useState<string | null>(null);
+  const [loadingLessons, setLoadingLessons] = useState(false);
 
   const reload = useCallback(
     async (prefer: string | null) => {
@@ -50,6 +53,33 @@ export function RulesPanel({
     reload(null).catch((e) => setError(String(e)));
     api.listRuleTemplates().then(setTemplates);
   }, [reload]);
+
+  async function loadLessons() {
+    setError(null);
+    setLessonNotice(null);
+    setLoadingLessons(true);
+    try {
+      const report = await api.suggestRuleLessons(projectId);
+      if (report.lessons.length === 0) {
+        setLessonReport(null);
+        setLessonNotice("近期团队协作未出现返工、门禁打回或中途补充，暂无需要沉淀的新条款。");
+      } else {
+        setLessonReport(report);
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLoadingLessons(false);
+    }
+  }
+
+  function appendLessonsToDraft() {
+    if (!lessonReport?.suggestedMarkdown.trim()) return;
+    const base = draft.trimEnd();
+    setDraft(base ? `${base}\n\n${lessonReport.suggestedMarkdown}\n` : `${lessonReport.suggestedMarkdown}\n`);
+    setLessonReport(null);
+    setLessonNotice("已追加到当前编辑草稿，审阅修改后点击「保存」即可正式写入规章。");
+  }
 
   const saved = rules.find((rule) => rule.filename === selected);
   const dirty = saved !== undefined && saved.content !== draft;
@@ -232,6 +262,14 @@ export function RulesPanel({
               <span className="flex-1" />
               <Button
                 className={compactButton}
+                disabled={loadingLessons || !saved}
+                title="从最近一次团队协作的返工、门禁打回与中途补充中提炼待审规章条款（0 Token）"
+                onClick={loadLessons}
+              >
+                {loadingLessons ? "提炼中…" : "从协作沉淀"}
+              </Button>
+              <Button
+                className={compactButton}
                 disabled={!assistantReady || !saved}
                 title={!assistantReady ? "没有已安装且已接入的 CLI" : "只重写当前选中规章"}
                 onClick={() => setDraftOpen(true)}
@@ -252,6 +290,41 @@ export function RulesPanel({
             </div>
 
             <div className="flex min-h-0 flex-1 flex-col gap-2 p-4">
+              {lessonReport && lessonReport.lessons.length > 0 && (
+                <div className="space-y-2 rounded-lg border border-accent-border bg-accent-soft/50 p-3 text-xs text-ink">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium">
+                      从最近协作中提炼出 {lessonReport.lessons.length} 条规章建议（人工确认后才写入）
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <Button className={compactButton} variant="primary" onClick={appendLessonsToDraft}>
+                        追加到当前草稿
+                      </Button>
+                      <Button className={compactButton} variant="ghost" onClick={() => setLessonReport(null)}>
+                        收起
+                      </Button>
+                    </div>
+                  </div>
+                  <ul className="space-y-1 text-ink-secondary">
+                    {lessonReport.lessons.map((item, idx) => (
+                      <li key={idx}>
+                        <span className="mr-1.5 rounded bg-surface px-1.5 py-0.5 text-[11px] font-medium text-ink">
+                          {item.source}
+                        </span>
+                        {item.clause}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {lessonNotice && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface-subtle px-3 py-1.5 text-xs text-ink-secondary">
+                  <span>{lessonNotice}</span>
+                  <button type="button" className="text-ink-muted hover:text-ink" onClick={() => setLessonNotice(null)}>
+                    关闭
+                  </button>
+                </div>
+              )}
               <textarea
                 className={`${inputClass} min-h-0 flex-1 resize-none font-mono text-[13px] leading-relaxed`}
                 aria-label="规章正文"

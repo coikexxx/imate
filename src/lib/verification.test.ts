@@ -151,4 +151,28 @@ describe("任务产物核验展示纯函数", () => {
     const review = activeInstructionBanner(makeInstruction({ phase: "review" }), null);
     expect(review?.label).toBe("验收核查");
   });
+
+  it("formats forbidden_term and required_term compliance checks and counts them", () => {
+    expect(
+      countMachineChecks({
+        files: ["docs/guide.md"],
+        requiredHeadings: ["## 免责声明"],
+        criteria: ["通俗易懂"],
+        checkCommand: null,
+        forbiddenTerms: ["根治", "包治百病"],
+        requiredTerms: ["本资料仅供科普"],
+      }),
+    ).toBe(5);
+
+    const formatted = formatVerificationChecks({
+      passed: false,
+      checkedAt: 1,
+      summary: "缺口",
+      checks: [
+        { kind: "forbidden_term", target: "根治", passed: false, detail: "命中违禁词：docs/guide.md 第 2 行" },
+        { kind: "required_term", target: "本资料仅供科普", passed: true, detail: "已在 docs/guide.md 中完整匹配" },
+      ],
+    });
+    expect(formatted.map((item) => item.kindLabel)).toEqual(["禁词红线", "必含声明"]);
+  });
 });

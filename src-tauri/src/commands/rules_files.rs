@@ -72,6 +72,18 @@ pub fn open_file(app: tauri::AppHandle, state: State<'_, AppState>, project_id: 
 }
 
 #[tauri::command]
+pub fn read_project_file(state: State<'_, AppState>, project_id: String, path: String) -> AppResult<crate::files::FilePreview> {
+    let folder = project_folder(&state, &project_id)?;
+    crate::files::read_file_preview(Path::new(&folder), &path)
+}
+
+#[tauri::command]
+pub fn suggest_rule_lessons(state: State<'_, AppState>, project_id: String) -> AppResult<crate::orchestrator::lessons::RuleLessonReport> {
+    let conn = lock(&state)?;
+    crate::orchestrator::lessons::extract_project_lessons(&conn, &project_id)
+}
+
+#[tauri::command]
 pub fn watch_project(app: tauri::AppHandle, state: State<'_, AppState>, project_id: String) -> AppResult<Vec<String>> {
     ensure_project_watch(&app, state.inner(), &project_id)?;
     Ok(state.watch.changed(&project_id))

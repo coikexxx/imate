@@ -16,6 +16,7 @@ import { Switch } from "../ui/Switch";
 import { Button } from "../ui/ui";
 import { InstructionBar } from "./InstructionBar";
 import { LiveActivityStrip } from "./LiveActivityStrip";
+import { MessageContent } from "./MessageContent";
 
 const EMPTY_TASKS: TaskItem[] = [];
 
@@ -65,9 +66,10 @@ interface Props {
   onMentionUsed?: () => void;
   onFinished?: () => void;
   onStatusChange?: (status: ProjectStatus) => void;
+  onPreviewFile?: (path: string) => void;
 }
 
-export function ChatPanel({ projectId, agents, folderPath, folderExists, mention, onMentionUsed, onFinished, onStatusChange }: Props) {
+export function ChatPanel({ projectId, agents, folderPath, folderExists, mention, onMentionUsed, onFinished, onStatusChange, onPreviewFile }: Props) {
   const state = useStore(projectStore);
   const [input, setInput] = useState("");
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -451,7 +453,17 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
                   )}
                 </p>
                 <div className="studio-message-content">
-                  {content || (stream?.finished ? "（本回合没有正文）" : "等待成员回复…")}
+                  {content ? (
+                    isUser ? (
+                      content
+                    ) : (
+                      <MessageContent text={rawContent} folderPath={folderPath} onOpenFile={onPreviewFile} />
+                    )
+                  ) : stream?.finished ? (
+                    "（本回合没有正文）"
+                  ) : (
+                    "等待成员回复…"
+                  )}
                 </div>
               </div>
             </article>
@@ -474,7 +486,9 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
                   <span className="font-medium text-ink">{sender(stream.agentId, "assistant")}</span>
                   <span className="rounded bg-accent-soft px-1.5 py-0.2 text-[11px] font-medium text-accent">输出中</span>
                 </p>
-                <div className="studio-message-content">{formatWorkspacePaths(stream.text, folderPath)}</div>
+                <div className="studio-message-content">
+                  <MessageContent text={stream.text} folderPath={folderPath} onOpenFile={onPreviewFile} />
+                </div>
               </div>
             </article>
           ))}
