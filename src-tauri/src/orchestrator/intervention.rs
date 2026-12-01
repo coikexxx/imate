@@ -433,9 +433,11 @@ pub(super) fn replay_action(
         }
         ActionKind::Discuss { to, topic } => {
             let return_phase = if origin_phase == "review" { "review" } else { "decide" }.to_string();
+            let prev = load_snapshot(&instruction.context_snapshot_json)?;
             let stored = StoredSnapshot {
                 pending: Some(StoredPending::Discuss { agent_ids: to, topic, launched: false, return_phase }),
-                limits: load_snapshot(&instruction.context_snapshot_json)?.limits,
+                limits: prev.limits,
+                elevated_agents: prev.elevated_agents,
                 ..StoredSnapshot::default()
             };
             conn.execute(

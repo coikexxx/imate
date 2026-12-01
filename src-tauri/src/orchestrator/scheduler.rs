@@ -154,7 +154,9 @@ fn parallel_file_set(task: &TaskRecord, snap: &StoredSnapshot) -> Option<Vec<Str
     if task.assignee_agent_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
         return None;
     }
-    if snap.is_task_elevated(&task.id) {
+    if snap.is_task_elevated(&task.id)
+        || task.assignee_agent_id.as_deref().is_some_and(|id| snap.elevated_agents.contains(id))
+    {
         return None;
     }
     let deliverables = task.deliverables.as_ref()?;
@@ -286,8 +288,14 @@ pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> 
     for task in selected {
         conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?1", [&task.id])?;
         let assignee = agents::get(conn, task.assignee_agent_id.as_deref().unwrap_or(""))?;
-        // 只消费一次：这一回合无论成败，下次都不再自动提权。
-        let (elevated, elevated_reason) = stored.take_task_elevation(&task.id);
+        // 优先消费任务级一次性提权；若本指令开启自动提权且该成员此前已因权限受阻提权过，
+        // 同指令后续任务或返工直接沿用最高权限，避免每个子任务都先撞墙重跑。
+        let (mut elevated, mut elevated_reason) = stored.take_task_elevation(&task.id);
+        let consumed_task_elevation = elevated;
+        if !elevated && instruction.elevated_allowed && stored.elevated_agents.contains(&assignee.id) {
+            elevated = true;
+            elevated_reason = Some("同指令内该成员此前因权限受阻已自动提权，本次沿用最高权限（指令结束后恢复原档位）".into());
+        }
         let rework_feedback = stored.rework_feedbacks.remove(&task.id).or_else(|| {
             if stored.rework_task.as_deref() == Some(task.id.as_str()) {
                 stored.rework_feedback.clone()
@@ -295,7 +303,7 @@ pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> 
                 None
             }
         });
-        if elevated {
+        if consumed_task_elevation {
             snapshot_changed = true;
         }
         if let Some(ref feedback) = rework_feedback {

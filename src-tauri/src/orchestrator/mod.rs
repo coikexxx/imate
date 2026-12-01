@@ -2277,5 +2277,61 @@ mod tests {
         assert_eq!(direct_inst.phase, "direct");
         assert_eq!(direct_inst.wait_reason, None);
     }
+
+    #[test]
+    fn preauthorized_member_reuses_elevation_for_rework_and_later_tasks_within_same_instruction() {
+        let (conn, project_id, _) = setup(&["前端"]);
+        projects::set_elevation_allowed(&conn, &project_id, true).unwrap();
+        start_team(&conn, &project_id);
+        let leader = advance(&conn, &project_id).unwrap().remove(0);
+        let assign = fence(
+            "拆两步执行。",
+            r#"{"action":"assign","decision":"拆两步","tasks":[{"to":"前端","title":"任务一","detail":"做第一步"},{"to":"前端","title":"任务二","detail":"做第二步"}]}"#,
+        );
+        apply_outcome(&conn, &leader.run_id, &ok_text(&assign)).unwrap();
+
+        // 任务一首次普通权限执行被拒 -> 自动提权重跑
+        let t1 = advance(&conn, &project_id).unwrap().remove(0);
+        assert!(!t1.elevated);
+        apply_outcome(&conn, &t1.run_id, &denied_text("权限受阻", "run_terminal_command（需要审批）")).unwrap();
+        let t1_retry = advance(&conn, &project_id).unwrap().remove(0);
+        assert!(t1_retry.elevated);
+        apply_outcome(&conn, &t1_retry.run_id, &ok_text("任务一完成")).unwrap();
+
+        // 同指令内同一成员的任务二直接沿用最高权限，不再白撞一次墙
+        let t2 = advance(&conn, &project_id).unwrap().remove(0);
+        assert!(t2.elevated, "开启自动提权时，同指令后续任务应直接沿用该成员已触发的提权");
+        apply_outcome(&conn, &t2.run_id, &ok_text("任务二完成")).unwrap();
+
+        // 组长在验收阶段先发起一轮只读复核讨论（验证 discuss 不会冲掉 elevated_agents），再打回任务一返工
+        let inst_id = instructions::active_instruction(&conn, &project_id).unwrap().unwrap().id;
+        let task1_id = instructions::list_tasks(&conn, &inst_id).unwrap()[0].id.clone();
+        let review = advance(&conn, &project_id).unwrap().remove(0);
+        let discuss = fence("请复核。", r#"{"action":"discuss","to":["前端"],"topic":"复核口径"}"#);
+        apply_outcome(&conn, &review.run_id, &ok_text(&discuss)).unwrap();
+        let reviewer = advance(&conn, &project_id).unwrap().remove(0);
+        apply_outcome(&conn, &reviewer.run_id, &ok_text("建议修改两处口径表述")).unwrap();
+
+        let review_after_discuss = advance(&conn, &project_id).unwrap().remove(0);
+        let rework = fence(
+            "修改两处口径。",
+            &format!(r#"{{"action":"rework","tasks":[{{"taskId":"{task1_id}","feedback":"改两处口径"}}]}}"#),
+        );
+        apply_outcome(&conn, &review_after_discuss.run_id, &ok_text(&rework)).unwrap();
+        let t1_rework = advance(&conn, &project_id).unwrap().remove(0);
+        assert_eq!(t1_rework.task_id.as_deref(), Some(task1_id.as_str()));
+        assert!(t1_rework.elevated, "经过审校讨论后的返工回合仍应直接沿用最高权限");
+        apply_outcome(&conn, &t1_rework.run_id, &ok_text("返工完成")).unwrap();
+
+        // 组长签收完成本条指令
+        let review2 = advance(&conn, &project_id).unwrap().remove(0);
+        let done = fence("全部验收通过。", r#"{"action":"reply","message":"交付完成"}"#);
+        apply_outcome(&conn, &review2.run_id, &ok_text(&done)).unwrap();
+
+        // 下一条新指令应自动恢复该成员的原权限档位
+        start_team(&conn, &project_id);
+        let next_exec = assign_one(&conn, &project_id);
+        assert!(!next_exec.elevated, "新指令必须恢复成员原权限档位");
+    }
 }
 

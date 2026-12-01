@@ -18,6 +18,8 @@ pub struct GrokAdapter {
     active_tools: HashMap<String, (String, String)>,
     denial_sent: bool,
     saw_stream_text: bool,
+    thinking_chars: usize,
+    last_thinking_report: usize,
     failed: bool,
     completed: bool,
 }
@@ -25,7 +27,8 @@ pub struct GrokAdapter {
 impl GrokAdapter {
     pub fn new(program: PathBuf, mode: RunMode) -> Self {
         Self { program, path_env: None, mode, bounded_background_wait: false, streaming_controls: false, elevated: false,
-            execution_permission: None, reasoning_effort: None, active_tools: HashMap::new(), denial_sent: false, saw_stream_text: false, failed: false, completed: false }
+            execution_permission: None, reasoning_effort: None, active_tools: HashMap::new(), denial_sent: false, saw_stream_text: false,
+            thinking_chars: 0, last_thinking_report: 0, failed: false, completed: false }
     }
     pub fn with_environment(mut self, resolved: &ResolvedCli) -> Self {
         self.program = resolved.program.clone();
@@ -114,6 +117,24 @@ fn grok_denied_text(block: &Value) -> Option<String> {
     matched.then_some(text)
 }
 
+fn grok_usage(v: &Value) -> Option<Usage> {
+    v.get("usage").filter(|u| u.is_object()).map(|u| {
+        // 样本里每个模型一项 costUSD；任何一项缺失或非法就不给费用。
+        let cost_usd = v["modelUsage"].as_object().filter(|models| !models.is_empty()).and_then(|models| {
+            models.values().map(|m| m["costUSD"].as_f64().filter(|n| n.is_finite() && *n >= 0.0))
+                .collect::<Option<Vec<_>>>().map(|costs| costs.into_iter().sum())
+        });
+        Usage {
+            input_tokens: u["input_tokens"].as_u64(),
+            output_tokens: u["output_tokens"].as_u64(),
+            cache_read_input_tokens: u["cache_read_input_tokens"].as_u64(),
+            cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(),
+            cost_usd,
+            raw_usage: Some(u.clone()),
+        }
+    })
+}
+
 impl CliAdapter for GrokAdapter {
     fn id(&self) -> &'static str { "grok" }
     fn set_elevated(&mut self, elevated: bool) { self.elevated = elevated; }
@@ -164,15 +185,40 @@ impl CliAdapter for GrokAdapter {
                 match inner["type"].as_str() {
                     Some("message_start") | Some("message_stop") => {
                         self.saw_stream_text = false;
+                        self.thinking_chars = 0;
+                        self.last_thinking_report = 0;
+                        vec![]
+                    }
+                    Some("content_block_start") if inner["content_block"]["type"].as_str() == Some("thinking") => {
+                        self.thinking_chars = 0;
+                        self.last_thinking_report = 0;
                         vec![]
                     }
                     Some("content_block_delta") => {
                         let delta = &inner["delta"];
-                        if delta["type"].as_str() == Some("text_delta") {
-                            if let Some(text) = delta["text"].as_str().filter(|s| !s.is_empty()) {
-                                self.saw_stream_text = true;
-                                return vec![AgentEvent::TextDelta { text: text.into() }];
+                        match delta["type"].as_str() {
+                            Some("text_delta") => {
+                                if let Some(text) = delta["text"].as_str().filter(|s| !s.is_empty()) {
+                                    self.saw_stream_text = true;
+                                    return vec![AgentEvent::TextDelta { text: text.into() }];
+                                }
                             }
+                            Some("thinking_delta") => {
+                                if let Some(text) = delta["thinking"].as_str().filter(|s| !s.is_empty()) {
+                                    self.thinking_chars += text.chars().count();
+                                    if self.last_thinking_report == 0 {
+                                        self.last_thinking_report = self.thinking_chars.max(1);
+                                        return vec![AgentEvent::Thinking { summary: "正在深度思考…".into() }];
+                                    }
+                                    if self.thinking_chars >= self.last_thinking_report + 250 {
+                                        self.last_thinking_report = self.thinking_chars;
+                                        return vec![AgentEvent::Thinking {
+                                            summary: format!("正在深度思考（已推理约 {} 字）…", self.thinking_chars),
+                                        }];
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         vec![]
                     }
@@ -227,6 +273,7 @@ impl CliAdapter for GrokAdapter {
                 events
             }
             Some("result") => {
+                let usage = grok_usage(&v);
                 if v["is_error"].as_bool().unwrap_or(false) || v["subtype"] != "success" {
                     let raw_message = v["errors"].as_array()
                         .map(|errors| errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("；"))
@@ -240,18 +287,13 @@ impl CliAdapter for GrokAdapter {
                     } else {
                         raw_message
                     };
-                    return self.fail(message);
+                    let mut events = Vec::new();
+                    if let Some(usage) = usage {
+                        events.push(AgentEvent::UsageReported { usage });
+                    }
+                    events.extend(self.fail(message));
+                    return events;
                 }
-                let usage = v.get("usage").filter(|u| u.is_object()).map(|u| {
-                    // 样本里每个模型一项 costUSD；任何一项缺失或非法就不给费用。
-                    let cost_usd = v["modelUsage"].as_object().filter(|models| !models.is_empty()).and_then(|models| {
-                        models.values().map(|m| m["costUSD"].as_f64().filter(|n| n.is_finite() && *n >= 0.0))
-                            .collect::<Option<Vec<_>>>().map(|costs| costs.into_iter().sum())
-                    });
-                    Usage { input_tokens: u["input_tokens"].as_u64(), output_tokens: u["output_tokens"].as_u64(),
-                        cache_read_input_tokens: u["cache_read_input_tokens"].as_u64(),
-                        cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(), cost_usd, raw_usage: Some(u.clone()) }
-                });
                 self.completed = true;
                 vec![AgentEvent::TurnCompleted { final_text: v["result"].as_str().unwrap_or_default().into(), usage }]
             }
@@ -531,5 +573,39 @@ mod tests {
         ];
         let events: Vec<AgentEvent> = lines.iter().flat_map(|line| adapter.parse_line(line)).collect();
         assert!(!events.iter().any(|e| matches!(e, AgentEvent::ToolDenied { .. })));
+    }
+
+    #[test]
+    fn failed_result_still_reports_real_usage_before_error_and_streams_thinking_pulse() {
+        let mut adapter = GrokAdapter::new("grok".into(), RunMode::Execute);
+        adapter.set_execution_permission(Some("acceptEdits"));
+        let long_thought = "思".repeat(260);
+        let lines = vec![
+            r#"{"type":"system","subtype":"init","session_id":"s99","permissionMode":"acceptEdits","model":"grok-4.7"}"#.to_string(),
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}"#.to_string(),
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"先看数据"}}}"#.to_string(),
+            format!(r#"{{"type":"stream_event","event":{{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":"{long_thought}"}}}}}}"#),
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"call-3","name":"run_terminal_command","input":{"command":"python3 - << 'PY'\nprint(1)\nPY","description":"Verify raw JSON completeness"}}]}}"#.to_string(),
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-3","content":"[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"User cancelled the execution for tool `run_terminal_command`\"}}]","is_error":true}]}}"#.to_string(),
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"stop_reason":"cancelled","usage":{"input_tokens":60000,"output_tokens":1200,"cache_read_input_tokens":30000,"cache_creation_input_tokens":0},"modelUsage":{"grok-4.7-build":{"costUSD":0.318}},"errors":["cancelled"]}"#.to_string(),
+        ];
+        let events: Vec<AgentEvent> = lines.iter().flat_map(|line| adapter.parse_line(line)).collect();
+        let thoughts: Vec<&str> = events.iter().filter_map(|e| match e {
+            AgentEvent::Thinking { summary } => Some(summary.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(thoughts.len(), 2, "思考脉冲应按阈值节流：{thoughts:?}");
+        assert_eq!(thoughts[0], "正在深度思考…");
+        assert!(thoughts[1].contains("264"), "{thoughts:?}");
+
+        let tool_summary = events.iter().find_map(|e| match e {
+            AgentEvent::ToolUse { summary, .. } => Some(summary.as_str()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(tool_summary, "运行命令：python3 -（Verify raw JSON completeness）");
+
+        let usage_pos = events.iter().position(|e| matches!(e, AgentEvent::UsageReported { usage } if usage.input_tokens == Some(60000) && usage.cost_usd == Some(0.318)));
+        let error_pos = events.iter().position(|e| matches!(e, AgentEvent::Error { .. }));
+        assert!(usage_pos.is_some() && error_pos.is_some() && usage_pos < error_pos, "失败回合的真实用量必须在 Error 之前上报");
     }
 }

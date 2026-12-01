@@ -61,6 +61,10 @@ pub(super) struct StoredSnapshot {
     /// 按任务 ID 隔离的一次性提权待重跑表（任务 ID -> 被拒说明），支持并行波次多任务同时自动提权不互相覆盖。
     #[serde(default)]
     pub(super) elevated_tasks: std::collections::BTreeMap<String, String>,
+    /// 当前指令开启自动提权时，已在执行回合因权限受阻而提权过的成员 ID；
+    /// 同指令内的后续任务或返工直接沿用最高权限，避免反复撞墙，指令结束后自动恢复原档位。手动授权不写入此集合。
+    #[serde(default)]
+    pub(super) elevated_agents: std::collections::BTreeSet<String>,
     /// 当前执行波次内是否出现真实失败（不含历史批次遗留失败），避免旧失败任务劫持后续串行返工或核验自修。
     #[serde(default)]
     pub(super) wave_failed: bool,
@@ -138,6 +142,7 @@ impl Default for StoredSnapshot {
             elevated_task: None,
             elevated_reason: None,
             elevated_tasks: std::collections::BTreeMap::new(),
+            elevated_agents: std::collections::BTreeSet::new(),
             wave_failed: false,
             requeued_in_wave: std::collections::BTreeSet::new(),
             pending_block_reason: None,

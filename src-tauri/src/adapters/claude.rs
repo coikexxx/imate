@@ -158,12 +158,6 @@ impl CliAdapter for ClaudeAdapter {
                 events
             }
             Some("result") => {
-                if v["is_error"].as_bool().unwrap_or(false) || v["subtype"] != "success" {
-                    let message = v["result"].as_str().map(str::to_owned)
-                        .or_else(|| v["errors"].as_array().map(|es| es.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("；")))
-                        .unwrap_or_else(|| "Claude 回合失败".into());
-                    return self.fail(message);
-                }
                 let usage = v.get("usage").filter(|u| u.is_object()).map(|u| {
                     let cost_usd = v["model_usage_since_last_result"].as_object().filter(|m| !m.is_empty()).and_then(|models| {
                         models.values().map(|m| m["costUSD"].as_f64().filter(|n| n.is_finite() && *n >= 0.0))
@@ -173,6 +167,17 @@ impl CliAdapter for ClaudeAdapter {
                         cache_read_input_tokens: u["cache_read_input_tokens"].as_u64(),
                         cache_creation_input_tokens: u["cache_creation_input_tokens"].as_u64(), cost_usd, raw_usage: Some(u.clone()) }
                 });
+                if v["is_error"].as_bool().unwrap_or(false) || v["subtype"] != "success" {
+                    let message = v["result"].as_str().map(str::to_owned)
+                        .or_else(|| v["errors"].as_array().map(|es| es.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("；")))
+                        .unwrap_or_else(|| "Claude 回合失败".into());
+                    let mut events = Vec::new();
+                    if let Some(usage) = usage {
+                        events.push(AgentEvent::UsageReported { usage });
+                    }
+                    events.extend(self.fail(message));
+                    return events;
+                }
                 self.completed = true;
                 let mut events = vec![];
                 // 只有旧版 CLI 或事件缺失时才走 result 兜底；正常路径已在 permission_denied 上报过。

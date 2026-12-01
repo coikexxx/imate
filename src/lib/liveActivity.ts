@@ -42,11 +42,22 @@ export function mergeRunActivity(
     }
   }
   const existing = current?.entries ?? [];
-  const nextEntries = existing.some((item) => item.seq === event.entry.seq)
-    ? existing
-    : [...existing, event.entry]
-        .sort((a, b) => a.at - b.at || a.seq - b.seq)
-        .slice(-MAX_LIVE_ENTRIES);
+  let nextEntries: RunActivityEntry[];
+  if (existing.some((item) => item.seq === event.entry.seq)) {
+    nextEntries = existing;
+  } else if (
+    event.entry.kind === "thinking" &&
+    existing.length > 0 &&
+    existing[existing.length - 1].kind === "thinking" &&
+    event.entry.seq > existing[existing.length - 1].seq
+  ) {
+    // 连续的深度思考脉冲原地刷新最新一条，避免把真实工具调用挤出历史轨迹
+    nextEntries = [...existing.slice(0, -1), event.entry];
+  } else {
+    nextEntries = [...existing, event.entry]
+      .sort((a, b) => a.at - b.at || a.seq - b.seq)
+      .slice(-MAX_LIVE_ENTRIES);
+  }
   return {
     projectId: event.projectId,
     runId: event.runId,

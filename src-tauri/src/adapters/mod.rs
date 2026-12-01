@@ -68,6 +68,10 @@ pub enum AgentEvent {
     SessionStarted { session_id: String },
     /// CLI 在事件流里回报的实际模型名（只有 Claude、Grok 的 init 事件带它）。
     ModelReported { model: String },
+    /// 失败回合或流中附带的真实用量回报（例如权限拒绝或报错退出前仍消耗了模型 token）。
+    UsageReported { usage: Usage },
+    /// 深度思考进度脉冲（用于长推理期间展示存活状态，不泄露思维链原文）。
+    Thinking { summary: String },
     TextDelta { text: String },
     ToolUse { name: String, summary: String },
     ToolState { active: bool },
@@ -359,6 +363,32 @@ fn first_str<'a>(value: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str>
         .filter(|text| !text.is_empty())
 }
 
+fn sanitize_description_summary(raw: &str) -> String {
+    let flat: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let tokens: Vec<String> = flat
+        .split_whitespace()
+        .map(|token| {
+            if let Some(redacted) = sanitize_url_token(token) {
+                redacted
+            } else if looks_secret_value(token) {
+                "***".to_string()
+            } else if let Some((left, right)) = token.split_once('=') {
+                if looks_secret_key(left) || looks_secret_value(right) {
+                    format!("{left}=***")
+                } else {
+                    token.to_string()
+                }
+            } else {
+                token.to_string()
+            }
+        })
+        .collect();
+    truncate_chars(&tokens.join(" "), 48)
+}
+
 /// 将各 CLI 适配器的工具调用归一为面向界面的中文可读短摘要。
 pub(crate) fn format_tool_activity(tool_name: &str, input: &serde_json::Value) -> String {
     let lower = tool_name.trim().to_ascii_lowercase();
@@ -366,13 +396,29 @@ pub(crate) fn format_tool_activity(tool_name: &str, input: &serde_json::Value) -
         .map(sanitize_path_summary)
         .filter(|s| !s.is_empty());
     let cmd = first_str(input, &["command", "CommandLine", "cmd", "script"]);
+    let desc = first_str(input, &["description", "Description", "title", "Title"]);
     let query = first_str(input, &["query", "Query", "pattern", "Pattern", "q", "url", "Url"]);
 
     if matches!(
         lower.as_str(),
         "bash" | "shell" | "exec" | "terminal" | "command_execution" | "run_command" | "execute_command" | "run_terminal_command"
     ) {
-        return cmd.map(sanitize_command_summary).unwrap_or_else(|| "运行命令".into());
+        return match cmd {
+            Some(raw_cmd) => {
+                let base = sanitize_command_summary(raw_cmd);
+                if raw_cmd.contains("<<") {
+                    if let Some(note) = desc.map(sanitize_description_summary).filter(|s| !s.is_empty()) {
+                        return format!("{base}（{note}）");
+                    }
+                }
+                base
+            }
+            None => desc
+                .map(sanitize_description_summary)
+                .filter(|s| !s.is_empty())
+                .map(|note| format!("运行命令：{note}"))
+                .unwrap_or_else(|| "运行命令".into()),
+        };
     }
     if matches!(lower.as_str(), "read" | "read_file" | "view_file" | "file_read" | "cat") {
         return match path {

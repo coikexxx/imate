@@ -192,9 +192,11 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
             let tx = conn.unchecked_transaction()?;
             save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
             let return_phase = if instruction.phase == "review" { "review" } else { "decide" }.to_string();
+            let prev = load_snapshot(&instruction.context_snapshot_json)?;
             let stored = StoredSnapshot {
                 pending: Some(StoredPending::Discuss { agent_ids: to, topic, launched: false, return_phase }),
-                limits: load_snapshot(&instruction.context_snapshot_json)?.limits,
+                limits: prev.limits,
+                elevated_agents: prev.elevated_agents,
                 ..StoredSnapshot::default()
             };
             tx.execute(
@@ -361,9 +363,11 @@ pub(super) fn handle_denial(
     let mut ended = outcome.clone();
     ended.status = "failed".into();
     // 只有适配器从 CLI 事件里认出的拒绝才能触发自动提权；成员自己写的「受阻」不能被当成提权理由。
+    // 以本回合是否已经处于提权态（!run.elevated）为守卫：已提权仍被拒时绝不死循环，
+    // 但同一任务后续返工若以普通权限运行、仍允许重新触发自动提权，不再被旧历史锁死。
     if instruction.elevated_allowed
         && denial.source == crate::adapters::DenialSource::Adapter
-        && !task_elevated_before(conn, &task.id)?
+        && !run.elevated
     {
         finish_run_with(conn, &run.id, outcome, "failed", &format!("权限受阻，已自动提权重跑：{}", denial.detail))?;
         // 任务回到待执行，由下一轮调度用高权限档重跑；同批其余任务保持待执行。
@@ -372,11 +376,12 @@ pub(super) fn handle_denial(
         let mut snapshot = load_snapshot(&fresh.context_snapshot_json)?;
         snapshot.active_rework_feedbacks.remove(&task.id);
         snapshot.elevated_tasks.insert(task.id.clone(), denial.detail.clone());
+        snapshot.elevated_agents.insert(agent.id.clone());
         snapshot.requeued_in_wave.insert(task.id.clone());
         save_snapshot(conn, &instruction.id, &snapshot)?;
         remember_agent(conn, run, agent, &ended)?;
         messages::insert(conn, &instruction.project_id, "system", None, "system", &format!(
-            "任务「{}」因权限受阻，未完成：{}。已按项目的高权限设置，用最高权限自动重跑一次。",
+            "任务「{}」因权限受阻，未完成：{}。已按项目的高权限设置，用最高权限自动重跑一次（本指令内该成员后续任务将沿用最高权限，结束后恢复原档位）。",
             task.title, denial.detail
         ))?;
         return finish_execute_wave(conn, instruction);
@@ -392,6 +397,10 @@ pub(super) fn handle_denial(
     let fresh = instructions::get(conn, &instruction.id)?;
     let mut snapshot = load_snapshot(&fresh.context_snapshot_json)?;
     snapshot.active_rework_feedbacks.remove(&task.id);
+    if run.elevated {
+        // 最高权限仍被拒绝时撤销同指令自动续用，避免后续任务继续盲目提权。
+        snapshot.elevated_agents.remove(&agent.id);
+    }
     if running_count(conn, &instruction.id)? > 0 {
         // 同波次还有其他并行任务在跑：先暂存受阻原因，待最后一个并行任务落库后再转 waiting_user。
         snapshot.pending_block_reason.get_or_insert(reason);
@@ -402,13 +411,6 @@ pub(super) fn handle_denial(
     snapshot.wave_failed = false;
     save_snapshot(conn, &instruction.id, &snapshot)?;
     mark_waiting(conn, &fresh, &final_reason)
-}
-
-/// 这条任务是否已经用过自动提权。用过再被拒就转人工，不无限重试。
-pub(super) fn task_elevated_before(conn: &Connection, task_id: &str) -> AppResult<bool> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM runs WHERE task_id = ?1 AND elevated = 1", [task_id], |row| row.get::<_, i64>(0),
-    )? > 0)
 }
 
 /// 成员按固定格式报告的受阻：`受阻：<操作>｜<原文摘要>`。识别不到就返回 None。

@@ -395,6 +395,10 @@ pub(super) async fn run_orchestrated(
                 last_activity_kind = "thinking";
                 Some(("thinking", "正在整理工具结果…".to_string()))
             }
+            crate::adapters::AgentEvent::Thinking { summary } => {
+                last_activity_kind = "thinking";
+                Some(("thinking", summary.clone()))
+            }
             crate::adapters::AgentEvent::TextDelta { .. } if last_activity_kind != "writing" => {
                 last_activity_kind = "writing";
                 Some(("writing", "正在生成回复…".to_string()))

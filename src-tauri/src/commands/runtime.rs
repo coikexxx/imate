@@ -91,6 +91,13 @@ impl RuntimeSnapshot {
             text: text.into(),
             at: crate::store::now_ms(),
         };
+        // 连续的思考进度脉冲原地刷新最后一条，避免把有信息量的工具轨迹挤出 6 条上限。
+        if kind == "thinking" && self.activities.last().is_some_and(|item| item.kind == "thinking") {
+            if let Some(last) = self.activities.last_mut() {
+                *last = entry.clone();
+                return entry;
+            }
+        }
         self.activities.push(entry.clone());
         if self.activities.len() > MAX_SNAPSHOT_ACTIVITIES {
             let overflow = self.activities.len() - MAX_SNAPSHOT_ACTIVITIES;

@@ -104,4 +104,31 @@ describe("实时执行活动纯函数", () => {
     expect(view.headline).toBe("写入文件：docs/brief.md");
     expect(view.trail.map((e) => e.text)).toEqual(["正在启动并思考…"]);
   });
+
+  it("连续思考脉冲原地刷新最新一条，不把之前的工具记录挤出历史轨迹", () => {
+    let state: LiveRunActivity | undefined;
+    for (const entry of [
+      { seq: 1, kind: "tool" as const, text: "运行命令：curl Gate API", at: 1_000 },
+      { seq: 2, kind: "tool" as const, text: "运行命令：python3 -（核验数据）", at: 2_000 },
+      { seq: 3, kind: "thinking" as const, text: "正在深度思考…", at: 3_000 },
+      { seq: 4, kind: "thinking" as const, text: "正在深度思考（已推理约 500 字）…", at: 4_000 },
+      { seq: 5, kind: "thinking" as const, text: "正在深度思考（已推理约 1200 字）…", at: 5_000 },
+    ]) {
+      state = mergeRunActivity(state, {
+        projectId: "p1",
+        runId: "r1",
+        agentId: "a1",
+        stage: "执行：测算",
+        startedAt: 1_000,
+        entry,
+      });
+    }
+    expect(state?.entries.map((e) => e.seq)).toEqual([1, 2, 5]);
+    const view = describeLiveRun(state!);
+    expect(view.headline).toBe("正在深度思考（已推理约 1200 字）…");
+    expect(view.trail.map((e) => e.text)).toEqual([
+      "运行命令：curl Gate API",
+      "运行命令：python3 -（核验数据）",
+    ]);
+  });
 });

@@ -154,6 +154,10 @@ impl AppState {
                 let was_tool = snapshot.activities.last().map(|a| a.kind.as_str()) == Some("tool");
                 was_tool.then(|| ("thinking", "正在整理工具结果…".to_string()))
             }
+            AgentEvent::Thinking { summary } => {
+                snapshot.status = "thinking".into();
+                Some(("thinking", summary))
+            }
             AgentEvent::Error { .. } => { snapshot.status = "error".into(); None }
             _ => None,
         };

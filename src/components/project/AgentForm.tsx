@@ -222,12 +222,22 @@ export function AgentForm({
       {permissions && (() => {
         const defaultExecLabel =
           permissions.options.find(({ id }) => id === permissions.defaultExecute)?.label ?? permissions.defaultExecute;
+        const grokStrictPermission =
+          cli === "grok" && Boolean(permission) && permission !== permissions.defaultExecute;
         return (
           <Field
             label="执行权限"
-            hint={`${
-              permissionLocked ? "项目空闲时可修改工具引擎和执行权限。" : "用于派工与直接点名，切换档位后会开启新会话。"
-            }讨论与审校阶段固定为只读查阅。`}
+            hint={
+              <>
+                {permissionLocked ? "项目空闲时可修改工具引擎和执行权限。" : "用于派工与直接点名，切换档位后会开启新会话。"}
+                讨论与审校阶段固定为只读查阅。
+                {grokStrictPermission && (
+                  <span className="mt-1 block text-warn">
+                    提示：Grok 无头模式在非「跳过常规审批」档位下，终端命令与部分文件编辑会被直接拦截取消；建议保持默认，或在项目内开启「受阻时自动提权」。
+                  </span>
+                )}
+              </>
+            }
           >
             <Select
               aria-label="执行权限"
