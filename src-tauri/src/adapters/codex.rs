@@ -187,8 +187,10 @@ fn command_denial(item: &Value) -> Option<String> {
     if !failed { return None; }
     let output = item["aggregated_output"].as_str().unwrap_or("");
     if !super::looks_like_permission_denial(output) { return None; }
-    let command = item["command"].as_str().unwrap_or("命令").split_whitespace().collect::<Vec<_>>().join(" ");
-    let command = if command.chars().count() > 160 { command.chars().take(160).collect::<String>() + "…" } else { command };
+    let command = item["command"]
+        .as_str()
+        .map(super::sanitize_command_summary)
+        .unwrap_or_else(|| "命令".into());
     Some(format!("{command}：{}", super::denial_detail(output)))
 }
 
@@ -400,6 +402,21 @@ mod tests {
         assert!(denial.1.contains("git commit"));
         assert!(denial.1.contains("Permission denied"));
         assert!(events.iter().any(|event| matches!(event, AgentEvent::ToolState { active: false })));
+    }
+
+    #[test]
+    fn permission_denied_command_redacts_secrets_in_detail() {
+        let mut adapter = CodexAdapter::new("codex".into(), RunMode::Execute, None);
+        let line = r#"{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"curl -u alice:codex_pw_123 https://bob:pass@api.example.com/x?token=tok_777","aggregated_output":"curl: Permission denied\n","exit_code":1,"status":"failed"}}"#;
+        let events = adapter.parse_line(line);
+        let detail = events.iter().find_map(|event| match event {
+            AgentEvent::ToolDenied { detail, .. } => Some(detail.as_str()),
+            _ => None,
+        }).expect("应当识别为权限拒绝");
+        assert!(!detail.contains("codex_pw_123"), "{detail}");
+        assert!(!detail.contains("bob:pass"), "{detail}");
+        assert!(!detail.contains("tok_777"), "{detail}");
+        assert!(detail.contains("***"), "{detail}");
     }
 
     #[test]

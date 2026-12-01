@@ -20,6 +20,17 @@ fn direct_node_shim(shim: &str) -> Option<(PathBuf, PathBuf)> {
     })
 }
 
+/// 核对脚本是否位于启动器同级的 `node_modules` 目录树内（规范化后校验前缀，防止 `..` 越界）。
+fn is_inside_node_modules(parent: &Path, script: &Path) -> bool {
+    let Ok(modules) = std::fs::canonicalize(parent.join("node_modules")) else {
+        return false;
+    };
+    let Ok(target) = std::fs::canonicalize(script) else {
+        return false;
+    };
+    target.starts_with(&modules)
+}
+
 /// 只接受可核对的 npm 标准入口。`.js` 入口把参数作为 argv 传给 node；
 /// 原生 `.exe` 入口直接启动。两种都不经过 cmd.exe。
 pub fn resolve_program(program: &Path, args: &[String], path_env: Option<&std::ffi::OsStr>) -> Result<(PathBuf, Vec<String>), String> {
@@ -27,37 +38,58 @@ pub fn resolve_program(program: &Path, args: &[String], path_env: Option<&std::f
         return Ok((program.to_path_buf(), args.to_vec()));
     }
     let parent = program.parent().ok_or("CLI 启动器没有父目录")?;
-    if program.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| stem.eq_ignore_ascii_case("dsh")) {
-        let shim = std::fs::read_to_string(program).map_err(|_| "无法读取 CLI 启动器")?;
+    let stem = program.file_stem().and_then(|s| s.to_str()).map(str::to_ascii_lowercase);
+    let shim = std::fs::read_to_string(program).map_err(|_| "无法读取 CLI 启动器")?;
+    if stem.as_deref() == Some("dsh") {
         let (node, script) = direct_node_shim(&shim)
             .ok_or("dsh 启动器不是已核对的格式（应为一行 \"node.exe\" \"入口.js\" %*），请检查安装方式")?;
         let mut node_args = vec![script.to_string_lossy().into_owned()];
         node_args.extend_from_slice(args);
         return Ok((node, node_args));
     }
-    let candidates: &[&str] = match program.file_stem().and_then(|s| s.to_str()) {
-        Some("claude") => &[
+    let candidates: Option<&[&str]> = match stem.as_deref() {
+        Some("claude") => Some(&[
             "node_modules/@anthropic-ai/claude-code/bin/claude.exe",
             "node_modules/@anthropic-ai/claude-code/cli.js",
-        ],
-        Some("codex") => &["node_modules/@openai/codex/bin/codex.js"],
-        _ => return Err("无法解析该 .cmd 启动器，请使用已接入 CLI 的标准 npm 安装".into()),
+        ]),
+        Some("codex") => Some(&["node_modules/@openai/codex/bin/codex.js"]),
+        Some("pi") => Some(&[
+            "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+            "node_modules/@mariozechner/pi-coding-agent/dist/cli.js",
+            "node_modules/@earendil-works/pi/dist/cli.js",
+        ]),
+        _ => None,
     };
-    let shim = std::fs::read_to_string(program).map_err(|_| "无法读取 CLI 启动器")?;
-    let normalized = shim.replace('\\', "/");
-    let entry = candidates.iter().copied().find(|entry| normalized.contains(entry) && parent.join(entry).is_file())
-        .ok_or("CLI 启动器不符合已验证的 npm 格式，请检查安装")?;
-    let target = parent.join(entry);
-    if entry.ends_with(".exe") {
-        return Ok((target, args.to_vec()));
+    if let Some(candidates) = candidates {
+        let normalized = shim.replace('\\', "/");
+        if let Some(entry) = candidates.iter().copied().find(|entry| normalized.contains(entry) && parent.join(entry).is_file()) {
+            let target = parent.join(entry);
+            if entry.ends_with(".exe") {
+                return Ok((target, args.to_vec()));
+            }
+            let local_node = parent.join("node.exe");
+            let node = if local_node.is_file() { local_node } else {
+                which::which_in("node", path_env, parent).map_err(|_| "未找到 CLI 所需的 node")?
+            };
+            let mut node_args = vec![target.to_string_lossy().into_owned()];
+            node_args.extend_from_slice(args);
+            return Ok((node, node_args));
+        }
+        if let Some((node, script)) = direct_node_shim(&shim) {
+            let mut node_args = vec![script.to_string_lossy().into_owned()];
+            node_args.extend_from_slice(args);
+            return Ok((node, node_args));
+        }
+        return Err("CLI 启动器不符合已验证的 npm 格式，请检查安装".into());
     }
-    let local_node = parent.join("node.exe");
-    let node = if local_node.is_file() { local_node } else {
-        which::which_in("node", path_env, parent).map_err(|_| "未找到 CLI 所需的 node")?
-    };
-    let mut node_args = vec![target.to_string_lossy().into_owned()];
-    node_args.extend_from_slice(args);
-    Ok((node, node_args))
+    if let Some((node, script)) = direct_node_shim(&shim) {
+        if is_inside_node_modules(parent, &script) {
+            let mut node_args = vec![script.to_string_lossy().into_owned()];
+            node_args.extend_from_slice(args);
+            return Ok((node, node_args));
+        }
+    }
+    Err("无法解析该 .cmd 启动器，请使用已接入 CLI 的标准 npm 安装".into())
 }
 
 /// 把已启动的进程放进可整树终止的组，并在独立线程里记住后代。
@@ -522,8 +554,11 @@ pub fn cleanup_diagnostic(_tree: &ProcessTree) -> Option<String> {
 
 #[cfg(windows)]
 fn taskkill_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let _ = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -609,7 +644,7 @@ fn descendants_from_snapshot(
 fn bind_job(pid: u32) -> isize {
     use std::ffi::c_void;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
-    const JOB_OBJECT_BASIC_LIMIT_INFORMATION: i32 = 2;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_TERMINATE: u32 = 0x0001;
     #[repr(C)]
@@ -617,15 +652,34 @@ fn bind_job(pid: u32) -> isize {
         per_process_user_time_limit: i64,
         per_job_user_time_limit: i64,
         limit_flags: u32,
-        _pad0: u32,
         minimum_working_set_size: usize,
         maximum_working_set_size: usize,
         active_process_limit: u32,
-        _pad1: u32,
         affinity: usize,
         priority_class: u32,
         scheduling_class: u32,
     }
+    #[repr(C)]
+    struct IoCounters([u64; 6]);
+    #[repr(C)]
+    struct ExtendedLimit {
+        basic: BasicLimit,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<BasicLimit>() == 64);
+        assert!(std::mem::size_of::<ExtendedLimit>() == 144);
+    };
+    #[cfg(target_pointer_width = "32")]
+    const _: () = {
+        assert!(std::mem::size_of::<BasicLimit>() == 48);
+        assert!(std::mem::size_of::<ExtendedLimit>() == 112);
+    };
     unsafe extern "system" {
         fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
         fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
@@ -636,9 +690,15 @@ fn bind_job(pid: u32) -> isize {
     unsafe {
         let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
         if job.is_null() { return 0; }
-        let mut info = std::mem::zeroed::<BasicLimit>();
-        info.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if SetInformationJobObject(job, JOB_OBJECT_BASIC_LIMIT_INFORMATION, &info as *const BasicLimit as *const c_void, std::mem::size_of::<BasicLimit>() as u32) == 0 {
+        let mut info = std::mem::zeroed::<ExtendedLimit>();
+        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            &info as *const ExtendedLimit as *const c_void,
+            std::mem::size_of::<ExtendedLimit>() as u32,
+        ) == 0
+        {
             CloseHandle(job);
             return 0;
         }
@@ -1071,6 +1131,96 @@ mod tests {
             std::fs::write(&shim, format!("@echo off\r\n{bad}\r\n")).unwrap();
             assert!(resolve_program(&shim, &args, None).is_err(), "应拒绝：{bad}");
         }
+    }
+
+    #[test]
+    fn pi_and_uppercase_cmd_shims_resolve_without_a_shell() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path();
+        let node = parent.join("node.exe");
+        std::fs::write(&node, "").unwrap();
+        let args = vec!["--print".into(), "a & echo secret".into()];
+
+        // 覆盖 pi.cmd 的全部三个 npm 候选入口
+        for entry in [
+            "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+            "node_modules/@mariozechner/pi-coding-agent/dist/cli.js",
+            "node_modules/@earendil-works/pi/dist/cli.js",
+        ] {
+            let script = parent.join(entry);
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            std::fs::write(&script, "").unwrap();
+            let shim = parent.join("pi.cmd");
+            let win_entry = entry.replace('/', "\\");
+            std::fs::write(&shim, format!("\"%_prog%\" \"%dp0%\\{win_entry}\" %*")).unwrap();
+            let (program, argv) = resolve_program(&shim, &args, None).unwrap();
+            assert_eq!(program, node);
+            assert_eq!(argv[0], script.to_string_lossy());
+            assert_eq!(&argv[1..], args);
+            std::fs::remove_file(&script).unwrap();
+        }
+
+        // 大写 CLAUDE.CMD 与 CODEX.CMD 必须大小写无关地识别
+        let claude_exe = parent.join("node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+        std::fs::create_dir_all(claude_exe.parent().unwrap()).unwrap();
+        std::fs::write(&claude_exe, "").unwrap();
+        let claude_shim = parent.join("CLAUDE.CMD");
+        std::fs::write(&claude_shim, "\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*").unwrap();
+        let (program, argv) = resolve_program(&claude_shim, &args, None).unwrap();
+        assert_eq!(program, claude_exe);
+        assert_eq!(argv, args);
+
+        let codex_js = parent.join("node_modules/@openai/codex/bin/codex.js");
+        std::fs::create_dir_all(codex_js.parent().unwrap()).unwrap();
+        std::fs::write(&codex_js, "").unwrap();
+        let codex_shim = parent.join("CODEX.CMD");
+        std::fs::write(&codex_shim, "\"%_prog%\" \"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js\" %*").unwrap();
+        let (program, argv) = resolve_program(&codex_shim, &args, None).unwrap();
+        assert_eq!(program, node);
+        assert_eq!(argv[0], codex_js.to_string_lossy());
+        assert_eq!(&argv[1..], args);
+
+        // direct_node_shim 对 pi.cmd 及 node_modules 树内的其他 .cmd 启动器同样生效，但拒绝越出 node_modules 的陌生启动器
+        let pi_direct = parent.join("node_modules/@earendil-works/pi/dist/custom.js");
+        std::fs::create_dir_all(pi_direct.parent().unwrap()).unwrap();
+        std::fs::write(&pi_direct, "").unwrap();
+        let pi_shim = parent.join("PI.CMD");
+        std::fs::write(&pi_shim, format!("@echo off\r\n\"{}\" \"{}\" %*\r\n", node.display(), pi_direct.display())).unwrap();
+        let (program, argv) = resolve_program(&pi_shim, &args, None).unwrap();
+        assert_eq!(program, node);
+        assert_eq!(argv[0], pi_direct.to_string_lossy());
+
+        let custom_shim = parent.join("custom-cli.cmd");
+        std::fs::write(&custom_shim, format!("@echo off\r\n\"{}\" \"{}\" %*\r\n", node.display(), pi_direct.display())).unwrap();
+        let (program, argv) = resolve_program(&custom_shim, &args, None).unwrap();
+        assert_eq!(program, node);
+        assert_eq!(argv[0], pi_direct.to_string_lossy());
+
+        let outside = parent.join("outside.js");
+        std::fs::write(&outside, "").unwrap();
+        std::fs::write(&custom_shim, format!("@echo off\r\n\"{}\" \"{}\" %*\r\n", node.display(), outside.display())).unwrap();
+        assert!(resolve_program(&custom_shim, &args, None).is_err(), "node_modules 之外的未知 .cmd 应被拒绝");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_bind_job_returns_non_zero_and_terminates_on_close() {
+        use std::os::windows::process::CommandExt;
+        unsafe extern "system" {
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "ping -n 10 127.0.0.1 >NUL"])
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = bind_job(child.id());
+        assert_ne!(job, 0, "ExtendedLimit (class 9) 绑定 Job Object 应成功返回非零句柄");
+        unsafe { CloseHandle(job as *mut std::ffi::c_void); }
+        let _ = child.wait();
     }
 
 }

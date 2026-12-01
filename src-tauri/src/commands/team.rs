@@ -206,8 +206,10 @@ pub(super) async fn run_with_rebuild(
     app: &tauri::AppHandle, project_id: &str, mut spec: crate::orchestrator::TurnSpec, hold: &str, mut cancellation: watch::Receiver<bool>,
 ) -> (crate::orchestrator::TurnSpec, StepResult) {
     let mut transient_attempt: u8 = 0;
+    let mut last_started_at: i64 = 0;
+    let mut last_seq: u64 = 0;
     loop {
-        let step = run_orchestrated(app, project_id, &spec, hold, cancellation.clone()).await;
+        let step = run_orchestrated(app, project_id, &spec, hold, cancellation.clone(), &mut last_started_at, &mut last_seq).await;
         let rebuilt = match &step {
             StepResult::Outcome(outcome) => app.state::<AppState>().db_lock().ok()
                 .and_then(|conn| crate::orchestrator::rebuild_turn(&conn, &spec.run_id, outcome).ok().flatten()),
@@ -218,6 +220,8 @@ pub(super) async fn run_with_rebuild(
             emit_run_finished(app, project_id, &spec, "failed", Some("旧会话不可用，已清空并重开一次".into()));
             spec = next;
             transient_attempt = 0;
+            last_started_at = 0;
+            last_seq = 0;
             continue;
         }
         if let StepResult::Outcome(outcome) = &step {
@@ -234,17 +238,21 @@ pub(super) async fn run_with_rebuild(
                         })));
                     }
                 }
+                let retry_at = crate::store::now_ms().max(last_started_at);
+                let retry_started_at = if last_started_at > 0 { last_started_at } else { retry_at };
+                last_seq = last_seq.saturating_add(1);
+                last_started_at = retry_started_at;
                 retry_events.push(("run:activity", json!({
                     "projectId": project_id,
                     "runId": spec.run_id,
                     "agentId": spec.agent_id,
                     "stage": spec.stage_label,
-                    "startedAt": crate::store::now_ms(),
+                    "startedAt": retry_started_at,
                     "entry": {
-                        "seq": u64::from(transient_attempt) + 1000,
+                        "seq": last_seq,
                         "kind": "retry",
                         "text": notice,
-                        "at": crate::store::now_ms(),
+                        "at": retry_at,
                     }
                 })));
                 emit_events(app, retry_events);
@@ -262,7 +270,13 @@ pub(super) async fn run_with_rebuild(
 }
 
 pub(super) async fn run_orchestrated(
-    app: &tauri::AppHandle, project_id: &str, spec: &crate::orchestrator::TurnSpec, hold: &str, cancellation: watch::Receiver<bool>,
+    app: &tauri::AppHandle,
+    project_id: &str,
+    spec: &crate::orchestrator::TurnSpec,
+    hold: &str,
+    cancellation: watch::Receiver<bool>,
+    last_started_at: &mut i64,
+    last_seq: &mut u64,
 ) -> StepResult {
     let state = app.state::<AppState>();
     // 回合没能启动：结束这次 run，指令等待用户，并让同批已经在跑的成员停下。
@@ -339,8 +353,13 @@ pub(super) async fn run_orchestrated(
             return refuse(&error.to_string());
         }
         let mut snap = RuntimeSnapshot::new(project_id, &run_id, &agent_id, None, &stage_label);
+        if snap.started_at <= *last_started_at {
+            snap.started_at = *last_started_at + 1;
+        }
         let initial_entry = snap.push_activity("stage", "正在启动并思考…");
         let started_at = snap.started_at;
+        *last_started_at = started_at;
+        *last_seq = initial_entry.seq;
         runtime.team_started(project_id, snap);
         (started_at, initial_entry)
     };
@@ -357,6 +376,7 @@ pub(super) async fn run_orchestrated(
     ]);
     let mut shown: &'static str = "thinking";
     let mut last_activity_kind: &'static str = "stage";
+    let seq_tracker = std::sync::atomic::AtomicU64::new(*last_seq);
     let outcome = crate::runner::run_turn_managed(adapter, request, cancellation, |event| {
         record_reported_model(&app.state::<AppState>(), &run_id, &event);
         let mut outgoing = Vec::new();
@@ -384,6 +404,7 @@ pub(super) async fn run_orchestrated(
         if let Some((kind, text)) = activity {
             if let Ok(mut runtime) = app.state::<AppState>().runtime_lock() {
                 if let Some((stage, started_at, entry)) = runtime.team_activity(project_id, &run_id, kind, text) {
+                    seq_tracker.store(entry.seq, std::sync::atomic::Ordering::Relaxed);
                     outgoing.push(("run:activity", json!({
                         "projectId": project_id,
                         "runId": run_id,
@@ -401,6 +422,7 @@ pub(super) async fn run_orchestrated(
     }, spec.limits.runner_config(),
         Some(state.data_dir.join("runs").join(format!("{run_id}.log"))),
         |pid| app.state::<AppState>().mark_started_under(project_id, hold, &run_id, pid)).await;
+    *last_seq = seq_tracker.load(std::sync::atomic::Ordering::Relaxed);
     if let Ok(mut runtime) = state.runtime_lock() {
         runtime.team_finished(project_id, &run_id);
         if outcome.cleanup_complete {
@@ -459,6 +481,9 @@ pub(super) fn wait_instruction(conn: &Connection, project_id: &str, reason: &str
     conn.execute("UPDATE runs SET status = 'cancelled', ended_at = ?1, error = ?2 WHERE instruction_id IN \
         (SELECT id FROM instructions WHERE project_id = ?3) AND status = 'running'",
         rusqlite::params![now, reason, project_id])?;
+    conn.execute("UPDATE tasks SET status = 'failed', finished_at = ?1 WHERE instruction_id IN \
+        (SELECT id FROM instructions WHERE project_id = ?2) AND status = 'running'",
+        rusqlite::params![now, project_id])?;
     conn.execute("UPDATE projects SET status = 'waiting_user', updated_at = ?1 WHERE id = ?2", rusqlite::params![now, project_id])?;
     Ok(())
 }
@@ -627,5 +652,84 @@ pub async fn stop_project(state: State<'_, AppState>, project_id: String) -> App
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{agents, instructions, messages, open_in_memory, projects, runs};
+
+    #[test]
+    fn wait_instruction_cancels_running_runs_and_fails_running_sibling_tasks() {
+        let conn = open_in_memory().unwrap();
+        let project = projects::create(&conn, "并行测试", "", "/tmp/parallel-wait").unwrap();
+        let make = |name: &str, leader: bool| {
+            agents::create(&conn, &project.id, &agents::NewAgent {
+                name: name.into(),
+                role: name.into(),
+                persona: "## 定位\n角色\n## 职责\n执行\n## 边界\n不越界\n## 工作风格\n简洁".into(),
+                cli: "codex".into(),
+                model: None,
+                is_leader: leader,
+                reasoning_effort: None,
+                execution_permission: None,
+            })
+            .unwrap()
+        };
+        let leader = make("组长", true);
+        let fe = make("前端", false);
+        let be = make("后端", false);
+        let src = messages::insert(&conn, &project.id, "user", None, "instruction", "双线开发").unwrap();
+        let inst = instructions::insert_instruction(&conn, &project.id, src.id, "team", None, "execute").unwrap();
+        let batch = instructions::insert_batch(
+            &conn,
+            &inst.id,
+            Some(&leader.id),
+            "并行派工",
+            &[
+                instructions::NewTask {
+                    assignee_agent_id: fe.id.clone(),
+                    title: "前端任务".into(),
+                    detail: "写 fe.md".into(),
+                    replaces_task_id: None,
+                    deliverables: None,
+                },
+                instructions::NewTask {
+                    assignee_agent_id: be.id.clone(),
+                    title: "后端任务".into(),
+                    detail: "写 be.md".into(),
+                    replaces_task_id: None,
+                    deliverables: None,
+                },
+            ],
+        )
+        .unwrap();
+        let now = crate::store::now_ms();
+        for (task, agent) in [(&batch.tasks[0], &fe), (&batch.tasks[1], &be)] {
+            conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?1", [&task.id]).unwrap();
+            conn.execute(
+                "INSERT INTO runs (id, agent_id, mode, command, status, instruction_id, task_id, started_at) VALUES (?1, ?2, 'execute', 'codex', 'running', ?3, ?4, ?5)",
+                rusqlite::params![crate::store::new_id(), agent.id, inst.id, task.id, now],
+            )
+            .unwrap();
+        }
+
+        wait_instruction(&conn, &project.id, "同波次启动失败").unwrap();
+
+        let after_inst = instructions::get(&conn, &inst.id).unwrap();
+        assert_eq!(after_inst.status, "waiting_user");
+        assert_eq!(after_inst.wait_reason.as_deref(), Some("同波次启动失败"));
+        let tasks = instructions::list_tasks(&conn, &inst.id).unwrap();
+        assert!(tasks.iter().all(|t| t.status == "failed" && t.finished_at.is_some()), "{tasks:?}");
+        let running_runs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM runs WHERE instruction_id = ?1 AND status = 'running'", [&inst.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(running_runs, 0);
+        let cancelled_runs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM runs WHERE instruction_id = ?1 AND status = 'cancelled'", [&inst.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cancelled_runs, 2);
+        assert_eq!(runs::resumable_session(&conn, &fe, "execute").unwrap(), None);
+    }
 }
 

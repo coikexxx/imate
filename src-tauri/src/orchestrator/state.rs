@@ -53,11 +53,23 @@ pub(super) struct StoredSnapshot {
     /// 运行中点名。不占用批次任务，做完后进入干预研判。
     #[serde(default)]
     pub(super) mention: Option<StoredMention>,
-    /// 下一次执行要提权重跑的任务，以及上次被拒的说明。只消费一次。
+    /// 下一次执行要提权重跑的任务，以及上次被拒的说明。只消费一次（兼容旧快照）。
     #[serde(default)]
     pub(super) elevated_task: Option<String>,
     #[serde(default)]
     pub(super) elevated_reason: Option<String>,
+    /// 按任务 ID 隔离的一次性提权待重跑表（任务 ID -> 被拒说明），支持并行波次多任务同时自动提权不互相覆盖。
+    #[serde(default)]
+    pub(super) elevated_tasks: std::collections::BTreeMap<String, String>,
+    /// 当前执行波次内是否出现真实失败（不含历史批次遗留失败），避免旧失败任务劫持后续串行返工或核验自修。
+    #[serde(default)]
+    pub(super) wave_failed: bool,
+    /// 当前执行波次内因客观核验未通过或自动提权而显式重新入队的任务 ID；同波次其他任务失败时不得将它们误取消。
+    #[serde(default)]
+    pub(super) requeued_in_wave: std::collections::BTreeSet<String>,
+    /// 并行执行波次中有任务受阻但同波次尚有其他运行中任务时，暂存等待原因，待波次全部落库后再转入 waiting_user。
+    #[serde(default)]
+    pub(super) pending_block_reason: Option<String>,
     /// 组长打回返工时附带的修改意见，只在下一次执行该任务时消费一次。
     #[serde(default)]
     pub(super) rework_task: Option<String>,
@@ -66,6 +78,12 @@ pub(super) struct StoredSnapshot {
     /// 按任务 ID 隔离的返工/核验缺口反馈，支持并行执行多任务同时打回而不互相覆盖。
     #[serde(default)]
     pub(super) rework_feedbacks: std::collections::BTreeMap<String, String>,
+    /// 当前正在执行中的任务所携带的返工/核验反馈，供死会话 rebuild_turn 完整重注，任务结束后清理。
+    #[serde(default)]
+    pub(super) active_rework_feedbacks: std::collections::BTreeMap<String, String>,
+    /// 干预阶段的用户补充或点名汇报内容，独立于 instructions.wait_reason 保存，防止失败/重试时丢失。
+    #[serde(default)]
+    pub(super) intervention_note: Option<String>,
     /// 组长最近一次待消费的协议纠错原因及所属阶段，防止跨阶段泄漏或与会话重建混淆。
     #[serde(default)]
     pub(super) protocol_remedy_phase: Option<String>,
@@ -74,6 +92,28 @@ pub(super) struct StoredSnapshot {
     /// 首次启动时冻结的运行设置护栏。旧快照没有这一项，按原默认值处理。
     #[serde(default)]
     pub(super) limits: Option<RuntimeLimits>,
+}
+
+impl StoredSnapshot {
+    pub(super) fn is_task_elevated(&self, task_id: &str) -> bool {
+        self.elevated_tasks.contains_key(task_id) || self.elevated_task.as_deref() == Some(task_id)
+    }
+
+    pub(super) fn take_task_elevation(&mut self, task_id: &str) -> (bool, Option<String>) {
+        if let Some(reason) = self.elevated_tasks.remove(task_id) {
+            if self.elevated_task.as_deref() == Some(task_id) {
+                self.elevated_task = None;
+                self.elevated_reason = None;
+            }
+            let normalized = if reason.trim().is_empty() { None } else { Some(reason) };
+            return (true, normalized);
+        }
+        if self.elevated_task.as_deref() == Some(task_id) {
+            self.elevated_task = None;
+            return (true, self.elevated_reason.take());
+        }
+        (false, None)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,9 +137,15 @@ impl Default for StoredSnapshot {
             mention: None,
             elevated_task: None,
             elevated_reason: None,
+            elevated_tasks: std::collections::BTreeMap::new(),
+            wave_failed: false,
+            requeued_in_wave: std::collections::BTreeSet::new(),
+            pending_block_reason: None,
             rework_task: None,
             rework_feedback: None,
             rework_feedbacks: std::collections::BTreeMap::new(),
+            active_rework_feedbacks: std::collections::BTreeMap::new(),
+            intervention_note: None,
             protocol_remedy_phase: None,
             protocol_remedy_reason: None,
             limits: None,
@@ -149,11 +195,13 @@ pub(super) fn instruction_limits(instruction: &Instruction) -> AppResult<Runtime
 }
 
 
-/// 任务最近一次运行留下的错误说明，用来给提权重跑提示词提供被拒原因。
+/// 任务最近一次非自动补救运行留下的错误说明，用来给提权重跑提示词提供被拒原因。
 pub(super) fn latest_task_error(conn: &Connection, task_id: &str) -> AppResult<Option<String>> {
     Ok(conn.query_row(
-        "SELECT error FROM runs WHERE task_id = ?1 AND error IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-        [task_id], |row| row.get(0),
+        "SELECT error FROM runs WHERE task_id = ?1 AND error IS NOT NULL \
+         AND error NOT LIKE ?2 ORDER BY rowid DESC LIMIT 1",
+        params![task_id, format!("{}%", super::remedy::REMEDY_PREFIX)],
+        |row| row.get(0),
     ).optional()?.flatten())
 }
 
@@ -256,6 +304,12 @@ pub(super) fn queue_reworks(conn: &Connection, instruction: &Instruction, items:
     } else if snap.rework_task.is_some() || snap.rework_feedback.is_some() {
         snap.rework_task = None;
         snap.rework_feedback = None;
+        snapshot_changed = true;
+    }
+    if snap.wave_failed || !snap.requeued_in_wave.is_empty() || snap.pending_block_reason.is_some() {
+        snap.wave_failed = false;
+        snap.requeued_in_wave.clear();
+        snap.pending_block_reason = None;
         snapshot_changed = true;
     }
     if snapshot_changed {
@@ -587,6 +641,7 @@ pub(super) fn clear_stash(conn: &Connection, instruction_id: &str) -> AppResult<
     snap.stashed_text = None;
     snap.stashed_phase = None;
     snap.stashed_run_id = None;
+    snap.intervention_note = None;
     save_snapshot(conn, instruction_id, &snap)
 }
 

@@ -30,4 +30,13 @@ describe("formatWorkspacePaths", () => {
     expect(formatWorkspacePaths(input, "")).toBe(input);
     expect(formatWorkspacePaths(input, undefined)).toBe(input);
   });
+
+  it("handles bare file:// inside backticks, Chinese brackets, quotes, and balanced-paren URLs", () => {
+    const folder = "/tmp/imates-demo/ecommerce";
+    const input =
+      '见 `file:///tmp/imates-demo/ecommerce/docs/a.md`、（file:///tmp/imates-demo/ecommerce/docs/b.md）、【file:///tmp/imates-demo/ecommerce/docs/c.md】、《file:///tmp/imates-demo/ecommerce/docs/d.md》、"file:///tmp/imates-demo/ecommerce/docs/e.md" 以及 [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) 和 [终稿](file:///tmp/imates-demo/ecommerce/docs/report_(v2).md)。';
+    expect(formatWorkspacePaths(input, folder)).toBe(
+      '见 `docs/a.md`、（`docs/b.md`）、【`docs/c.md`】、《`docs/d.md`》、"`docs/e.md`" 以及 [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) 和 终稿（`docs/report_(v2).md`）。',
+    );
+  });
 });

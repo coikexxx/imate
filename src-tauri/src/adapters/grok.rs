@@ -103,7 +103,7 @@ impl CliAdapter for GrokAdapter {
             Some("stream_event") => {
                 let inner = &v["event"];
                 match inner["type"].as_str() {
-                    Some("message_start") => {
+                    Some("message_start") | Some("message_stop") => {
                         self.saw_stream_text = false;
                         vec![]
                     }
@@ -122,30 +122,35 @@ impl CliAdapter for GrokAdapter {
             }
             Some("assistant" | "user") => {
                 let mut events = vec![];
-                let Some(content) = v["message"]["content"].as_array() else { return events; };
-                for block in content {
-                    match block["type"].as_str() {
-                        Some("text") if v["type"] == "assistant" && !self.saw_stream_text => {
-                            if let Some(text) = block["text"].as_str() { events.push(AgentEvent::TextDelta { text: text.into() }); }
-                        }
-                        Some("tool_use") => {
-                            if let Some(id) = block["id"].as_str() {
-                                if self.active_tools.insert(id.into()) {
-                                    let name = block["name"].as_str().unwrap_or("工具");
-                                    let summary = super::format_tool_activity(name, &block["input"]);
-                                    events.push(AgentEvent::ToolUse { name: name.into(), summary });
-                                    events.push(AgentEvent::ToolState { active: true });
+                let is_assistant = v["type"] == "assistant";
+                if let Some(content) = v["message"]["content"].as_array() {
+                    for block in content {
+                        match block["type"].as_str() {
+                            Some("text") if is_assistant && !self.saw_stream_text => {
+                                if let Some(text) = block["text"].as_str() { events.push(AgentEvent::TextDelta { text: text.into() }); }
+                            }
+                            Some("tool_use") => {
+                                if let Some(id) = block["id"].as_str() {
+                                    if self.active_tools.insert(id.into()) {
+                                        let name = block["name"].as_str().unwrap_or("工具");
+                                        let summary = super::format_tool_activity(name, &block["input"]);
+                                        events.push(AgentEvent::ToolUse { name: name.into(), summary });
+                                        events.push(AgentEvent::ToolState { active: true });
+                                    }
                                 }
                             }
-                        }
-                        Some("tool_result") => {
-                            if let Some(id) = block["tool_use_id"].as_str() {
-                                self.active_tools.remove(id);
-                                events.push(AgentEvent::ToolState { active: !self.active_tools.is_empty() });
+                            Some("tool_result") => {
+                                if let Some(id) = block["tool_use_id"].as_str() {
+                                    self.active_tools.remove(id);
+                                    events.push(AgentEvent::ToolState { active: !self.active_tools.is_empty() });
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
                     }
+                }
+                if is_assistant {
+                    self.saw_stream_text = false;
                 }
                 events
             }
@@ -384,5 +389,30 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(streamed, "你好世界", "增量文本与完整 assistant 消息不得重复拼接");
+    }
+
+    #[test]
+    fn saw_stream_text_resets_after_assistant_and_message_stop_across_turns() {
+        let stream = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s93\",\"permissionMode\":\"plan\",\"model\":\"grok-4.7\"}\n",
+            // 第 1 轮：走 stream_event 增量，再收到完整 assistant（应去重并在结尾复位 saw_stream_text）
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"第一轮\"}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"第一轮\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read_file\",\"input\":{\"file_path\":\"a.txt\"}}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}}\n",
+            // 第 2 轮：无 message_start，直接给完整 assistant（若未复位会被吞掉）
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"第二轮\"}]}}\n",
+            // 第 3 轮：仅给 stream_event + message_stop（无对应 assistant），随后给无 message_start 的第 4 轮 assistant
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"第三轮\"}}}\n",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_stop\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"第四轮\"}]}}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"完成\"}\n"
+        );
+        let events = feed(stream, RunMode::Discuss);
+        let deltas: Vec<&str> = events.iter().filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(deltas, vec!["第一轮", "第二轮", "第三轮", "第四轮"]);
     }
 }

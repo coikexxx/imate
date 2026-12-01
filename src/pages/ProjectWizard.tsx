@@ -1,5 +1,5 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { api } from "../api";
 import { AppShell } from "../components/layout/AppShell";
@@ -20,6 +20,9 @@ const STEPS = [
   { title: "组建团队", note: "配置组长与分工成员" },
 ];
 
+const SAMPLE_PROJECT_NAMES = new Set(INDUSTRY_PACKS.map((pack) => pack.sampleProjectName));
+const SAMPLE_DESCRIPTIONS = new Set(INDUSTRY_PACKS.map((pack) => pack.sampleDescription));
+
 /** 新建项目三步向导。全部内容只在内存里，点"完成创建"才一次性提交给后端。 */
 export default function ProjectWizard() {
   const navigate = useNavigate();
@@ -33,29 +36,48 @@ export default function ProjectWizard() {
   const [ruleTemplates, setRuleTemplates] = useState<RuleDoc[]>([]);
   const [personaTemplates, setPersonaTemplates] = useState<PersonaTemplate[]>([]);
   const [clis, setClis] = useState<CliInfo[]>([]);
+  const [templatesLoaded, setTemplatesLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [rulesDraftOpen, setRulesDraftOpen] = useState(false);
   const [selectedPackId, setSelectedPackId] = useState<string | null>(null);
   const [closedClis, setClosedClis] = useState<ReadonlySet<string>>(new Set());
+  const pendingPackRef = useRef<IndustryPack | null>(null);
   const assistantReady = assistantAvailable(clis, closedClis);
   const assistantReason = assistantReady ? undefined : "没有已安装且已接入的 CLI";
 
+  function fillPackResources(
+    pack: IndustryPack,
+    ruleTpls: RuleDoc[],
+    personaTpls: PersonaTemplate[],
+    cliList: CliInfo[],
+    closed: ReadonlySet<string>,
+  ) {
+    if (ruleTpls.length > 0) {
+      setRules(buildPackRules(pack, ruleTpls));
+    }
+    const defaultCli = cliList.find((c) => c.supported && c.installed && !closed.has(c.id))?.id ?? "";
+    if (personaTpls.length > 0 && defaultCli) {
+      setAgents(buildPackAgents(pack, personaTpls, defaultCli));
+    } else {
+      setAgents([]);
+    }
+  }
+
   function applyIndustryPack(pack: IndustryPack) {
     setSelectedPackId(pack.id);
-    if (!name.trim()) setName(pack.sampleProjectName);
-    if (!description.trim()) setDescription(pack.sampleDescription);
-    if (ruleTemplates.length > 0) {
-      setRules(buildPackRules(pack, ruleTemplates));
-    }
-    const defaultCli =
-      clis.find((c) => c.supported && c.installed && !closedClis.has(c.id))?.id ??
-      clis.find((c) => c.supported && !closedClis.has(c.id))?.id ??
-      "";
-    if (personaTemplates.length > 0 && defaultCli) {
-      setAgents(buildPackAgents(pack, personaTemplates, defaultCli));
-    }
+    setName((current) =>
+      !current.trim() || SAMPLE_PROJECT_NAMES.has(current.trim()) ? pack.sampleProjectName : current,
+    );
+    setDescription((current) =>
+      !current.trim() || SAMPLE_DESCRIPTIONS.has(current.trim()) ? pack.sampleDescription : current,
+    );
     setError(null);
+    if (!templatesLoaded) {
+      pendingPackRef.current = pack;
+      return;
+    }
+    fillPackResources(pack, ruleTemplates, personaTemplates, clis, closedClis);
   }
 
   const draftContext = (
@@ -70,17 +92,39 @@ export default function ProjectWizard() {
   });
 
   useEffect(() => {
-    api.listRuleTemplates().then((templates) => {
-      setRuleTemplates(templates);
-      // 协作规范每个项目都需要，默认带上；用户可以改，也可以换成别的
-      setRules((current) =>
-        current.length > 0 ? current : templates.filter((t) => t.filename === "协作规范.md"),
-      );
-    });
-    api.listPersonaTemplates().then(setPersonaTemplates);
-    api.listClis().then(setClis);
-    // 应用管理里关闭的 CLI 不能当助理；读不到时当作没有关闭的
-    api.listCliConfigs().then((configs) => setClosedClis(closedCliIds(configs))).catch(() => setClosedClis(new Set()));
+    let disposed = false;
+    Promise.all([
+      api.listRuleTemplates(),
+      api.listPersonaTemplates(),
+      api.listClis(),
+      // 应用管理里关闭的 CLI 不能当助理；读不到时当作没有关闭的
+      api.listCliConfigs().catch(() => []),
+    ])
+      .then(([ruleTpls, personaTpls, cliList, configs]) => {
+        if (disposed) return;
+        const closed = closedCliIds(configs);
+        setRuleTemplates(ruleTpls);
+        setPersonaTemplates(personaTpls);
+        setClis(cliList);
+        setClosedClis(closed);
+        setTemplatesLoaded(true);
+        if (pendingPackRef.current) {
+          const pack = pendingPackRef.current;
+          pendingPackRef.current = null;
+          fillPackResources(pack, ruleTpls, personaTpls, cliList, closed);
+        } else {
+          // 协作规范每个项目都需要，默认带上；用户可以改，也可以换成别的
+          setRules((current) =>
+            current.length > 0 ? current : ruleTpls.filter((t) => t.filename === "协作规范.md"),
+          );
+        }
+      })
+      .catch((e) => {
+        if (!disposed) setError(String(e));
+      });
+    return () => {
+      disposed = true;
+    };
   }, []);
 
   async function pickFolder() {
@@ -197,7 +241,13 @@ export default function ProjectWizard() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[13px] font-medium text-ink">行业场景模板（可选，一键预填规章与团队）</span>
                   {selectedPackId && (
-                    <span className="text-xs text-accent">已预填规章与 3 人默认团队，后续步骤可自由调整</span>
+                    <span className={`text-xs ${agents.length > 0 ? "text-accent" : "text-warn"}`}>
+                      {!templatesLoaded
+                        ? "正在载入模板与本地 CLI…"
+                        : agents.length > 0
+                          ? `已预填规章与 ${agents.length} 人默认团队，后续步骤可自由调整`
+                          : "已预填行业规章；未检测到已安装的 CLI，请在下一步手动配置成员"}
+                    </span>
                   )}
                 </div>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">

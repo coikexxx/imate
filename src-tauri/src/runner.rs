@@ -180,6 +180,7 @@ pub async fn run_turn_managed(
     let mut exited: Option<Instant> = None;
     let mut completed_at: Option<Instant> = None;
     let mut latched: Option<(&str, &str)> = None;
+    let mut stdin_error: Option<String> = None;
     let mut line = Vec::new(); let mut dropping_line = false;
     let mut stderr_tail = Vec::new();
     let total_timeout = match request.mode { RunMode::Discuss => config.discuss_timeout, RunMode::Execute => config.execute_timeout };
@@ -244,8 +245,9 @@ pub async fn run_turn_managed(
         let mut lines = Vec::new();
         match event {
             Some(StreamEvent::Bytes(is_stdout, bytes)) => {
-                last_output = Instant::now();
                 if is_stdout {
+                    // 仅 stdout 进展才刷新静默计时器，避免 stderr 重试/警告刷屏无限续命。
+                    last_output = Instant::now();
                     if !bytes.is_empty() { saw_stdout = true; }
                     for byte in bytes {
                         if byte == b'\n' {
@@ -269,8 +271,14 @@ pub async fn run_turn_managed(
                 out.error = Some(format!("读取 CLI {} 失败", if is_stdout { "stdout" } else { "stderr" }));
             }
             Some(StreamEvent::StdinDone(Err(e))) => {
-                latched = Some(("failed", "stdin_write_error"));
-                out.error = Some(format!("写入 CLI 提示词失败：{e}"));
+                let message = format!("写入 CLI 提示词失败：{e}");
+                if e.kind() == std::io::ErrorKind::BrokenPipe {
+                    // 子进程可能提前报错退出导致 stdin 断开，不立即锁死，待排空 stdout/stderr 保留真实错误。
+                    stdin_error = Some(message);
+                } else {
+                    latched = Some(("failed", "stdin_write_error"));
+                    out.error = Some(message);
+                }
             }
             _ => {}
         }
@@ -335,6 +343,8 @@ pub async fn run_turn_managed(
         // stderr 原文可能含隐私，不写入 error；只把“会话不存在”这类可识别的原因换成固定说明，供重建判断使用。
         out.error = Some(if crate::chat::mentions_missing_session(&String::from_utf8_lossy(&stderr_tail)) {
             format!("CLI 报告续接的会话不存在（退出码 {exit}，原文未写入日志）")
+        } else if let Some(message) = stdin_error {
+            message
         } else {
             format!("CLI 未正常完成（退出码 {exit}，stderr 尾部 {} 字节，诊断内容未写入日志）", stderr_tail.len())
         });
@@ -367,12 +377,29 @@ mod tests {
     #[test]
     #[ignore = "仅供 runner 在隔离子进程中调用"]
     fn subprocess_helper() {
-        use std::io::{Read, Write};
-        let mut input = String::new();
-        std::io::stdin().read_to_string(&mut input).unwrap();
+        use std::io::{BufRead, Read, Write};
+        let event = |kind: &str, text: &str| println!("{}", serde_json::json!({"type":kind,"text":text}));
+        let mut stdin = std::io::BufReader::new(std::io::stdin().lock());
+        let mut first_line = String::new();
+        let _ = stdin.read_line(&mut first_line);
+        match first_line.trim_end_matches(&['\r', '\n'][..]) {
+            "early_error_before_stdin" => {
+                event("error", "真实 CLI 认证失败");
+                let _ = std::io::stdout().flush();
+                std::process::exit(1);
+            }
+            "early_missing_session_before_stdin" => {
+                eprintln!("Error: thread/resume failed: no rollout found for thread id 0000-私密 (code -32600)");
+                let _ = std::io::stderr().flush();
+                std::process::exit(1);
+            }
+            _ => {}
+        }
+        let mut rest = String::new();
+        stdin.read_to_string(&mut rest).unwrap();
+        let mut input = format!("{first_line}{rest}");
         if input.is_empty() { input = std::fs::read_to_string("prompt-under-test.md").unwrap_or_default(); }
         let Some((scenario, text)) = input.split_once('\n') else { return; };
-        let event = |kind: &str, text: &str| println!("{}", serde_json::json!({"type":kind,"text":text}));
         match scenario {
             "codex_reconnect_success" | "codex_reconnect_exhausted" | "codex_network_recovered" => {
                 let fixture = match scenario {
@@ -409,6 +436,13 @@ mod tests {
             "silent" => std::thread::sleep(Duration::from_secs(30)),
             "partial" => { event("text", "部分回答"); std::io::stdout().flush().unwrap(); std::thread::sleep(Duration::from_secs(30)); }
             "flood" => { for _ in 0..10000 { eprintln!("诊断持续输出"); } event("complete", "已完成"); }
+            "stderr_only_spam" => {
+                for _ in 0..40 {
+                    eprintln!("stderr 重试噪音");
+                    let _ = std::io::stderr().flush();
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+            }
             "chatter" => {
                 for _ in 0..60 { event("text", "持续输出"); std::io::stdout().flush().unwrap(); std::thread::sleep(Duration::from_millis(50)); }
                 event("complete", "说完了");
@@ -652,6 +686,82 @@ mod tests {
         assert!(crate::chat::should_rebuild_session(&out, true, false), "会话不存在应当允许重建：{error}");
         let failed = run("flood_fail", None, config()).await.0;
         assert!(!crate::chat::should_rebuild_session(&failed, true, false));
+    }
+    #[tokio::test]
+    async fn broken_pipe_on_stdin_preserves_real_cli_and_stderr_errors() {
+        let huge = "x".repeat(2 * 1024 * 1024);
+        for (scenario, expected) in [
+            ("early_error_before_stdin", "真实 CLI 认证失败"),
+            ("early_missing_session_before_stdin", "续接的会话不存在"),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let request = TurnRequest {
+                prompt: format!("{scenario}\n{huge}"),
+                session_id: None,
+                cwd: folder.path().into(),
+                mode: RunMode::Execute,
+                model: None,
+            };
+            let adapter = FakeAdapter::new(
+                std::env::current_exe().unwrap(),
+                vec!["--ignored".into(), "--exact".into(), "runner::tests::subprocess_helper".into(), "--nocapture".into()],
+            );
+            let (_, cancellation) = tokio::sync::watch::channel(false);
+            let out = run_turn_with_config(Box::new(adapter), request, cancellation, |_| {}, config()).await;
+            assert_eq!(out.status, "failed");
+            let err = out.error.unwrap_or_default();
+            assert!(err.contains(expected), "期望保留真实错误 `{expected}`，实际得到：{err}");
+            assert!(!err.contains("写入 CLI 提示词失败"), "BrokenPipe 不得掩盖真实错误：{err}");
+        }
+    }
+    #[tokio::test]
+    async fn stderr_only_output_triggers_startup_idle_timeout() {
+        // 1. 真正零 stdout、持续写 stderr 的子进程必须触发 startup_idle（不能被 stderr 刷屏无限续命）
+        let folder = tempfile::tempdir().unwrap();
+        let diag = folder.path().join("startup-stderr-idle.log");
+        let request = TurnRequest {
+            prompt: String::new(),
+            session_id: None,
+            cwd: folder.path().into(),
+            mode: RunMode::Execute,
+            model: None,
+        };
+        #[cfg(unix)]
+        let adapter = FakeAdapter::new(
+            std::path::PathBuf::from("/bin/sh"),
+            vec!["-c".into(), "i=0; while [ $i -lt 40 ]; do echo stderr_noise >&2; i=$((i+1)); sleep 0.03; done".into()],
+        );
+        #[cfg(windows)]
+        let adapter = FakeAdapter::new(
+            std::path::PathBuf::from("cmd.exe"),
+            vec!["/D".into(), "/C".into(), "for /L %i in (1,1,40) do @(echo stderr_noise 1>&2 & ping -n 2 127.0.0.1 >NUL)".into()],
+        );
+        let (_, cancellation) = tokio::sync::watch::channel(false);
+        let out = run_turn_managed(Box::new(adapter), request, cancellation, |_| {}, config(), Some(diag.clone()), |_| Ok(())).await;
+        assert_eq!(out.status, "timeout", "err={:?}", out.error);
+        let err = out.error.unwrap_or_default();
+        assert!(err.contains("静默超时"), "零 stdout 仅 stderr 输出必须触发 startup_idle：{err}");
+        let log = std::fs::read_to_string(&diag).unwrap();
+        assert!(log.contains("\"reason\":\"startup_idle\""), "诊断日志应记录 startup_idle：{log}");
+
+        // 2. 已有 stdout 输出后若仅持续写 stderr，同样必须触发 model_idle
+        let diag2 = folder.path().join("model-stderr-idle.log");
+        let request2 = TurnRequest {
+            prompt: "stderr_only_spam\n只写 stderr".into(),
+            session_id: None,
+            cwd: folder.path().into(),
+            mode: RunMode::Execute,
+            model: None,
+        };
+        let adapter2 = FakeAdapter::new(
+            std::env::current_exe().unwrap(),
+            vec!["--ignored".into(), "--exact".into(), "runner::tests::subprocess_helper".into(), "--nocapture".into()],
+        );
+        let (_, cancellation2) = tokio::sync::watch::channel(false);
+        let out2 = run_turn_managed(Box::new(adapter2), request2, cancellation2, |_| {}, config(), Some(diag2.clone()), |_| Ok(())).await;
+        assert_eq!(out2.status, "timeout", "err={:?}", out2.error);
+        let log2 = std::fs::read_to_string(&diag2).unwrap();
+        assert!(log2.contains("\"reason\":\"model_idle\""), "诊断日志应记录 model_idle：{log2}");
     }
     #[tokio::test]
     async fn tools_have_separate_timeout_and_switch_back_to_model_idle() {

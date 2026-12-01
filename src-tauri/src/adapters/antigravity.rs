@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{json, Value};
 
@@ -16,9 +17,9 @@ pub struct AntigravityAdapter {
     elevated: bool,
     execution_permission: Option<&'static str>,
     reasoning_effort: Option<String>,
-    resumed: bool,
+    resumed: AtomicBool,
     active_tools: HashMap<String, String>,
-    step_usages: Vec<Value>,
+    step_usages: BTreeMap<u64, Value>,
     streamed_text: String,
     session_reported: bool,
     model_reported: bool,
@@ -35,9 +36,9 @@ impl AntigravityAdapter {
             elevated: false,
             execution_permission: None,
             reasoning_effort: None,
-            resumed: false,
+            resumed: AtomicBool::new(false),
             active_tools: HashMap::new(),
-            step_usages: Vec::new(),
+            step_usages: BTreeMap::new(),
             streamed_text: String::new(),
             session_reported: false,
             model_reported: false,
@@ -47,6 +48,7 @@ impl AntigravityAdapter {
     }
 
     pub fn with_environment(mut self, resolved: &ResolvedCli) -> Self {
+        self.program = resolved.program.clone();
         self.path_env = Some(resolved.path_env.clone());
         self
     }
@@ -64,22 +66,23 @@ impl AntigravityAdapter {
         if !self.step_usages.is_empty() {
             let sum_u64 = |key: &str| {
                 self.step_usages
-                    .iter()
+                    .values()
                     .map(|u| u[key].as_u64())
                     .collect::<Option<Vec<_>>>()
                     .map(|vals| vals.into_iter().sum())
             };
+            let steps: Vec<&Value> = self.step_usages.values().collect();
             return Some(Usage {
                 input_tokens: sum_u64("input_tokens"),
                 output_tokens: sum_u64("output_tokens"),
                 cache_read_input_tokens: sum_u64("cache_read_tokens"),
                 cache_creation_input_tokens: None,
                 cost_usd: None,
-                raw_usage: Some(json!({ "steps": self.step_usages })),
+                raw_usage: Some(json!({ "steps": steps })),
             });
         }
         // 续接会话时 `result.usage` 是跨回合累计值，没有单步明细时宁可留空也不误记全量。
-        if self.resumed {
+        if self.resumed.load(Ordering::Relaxed) {
             return None;
         }
         let raw = result_usage.filter(|u| u.is_object())?;
@@ -130,6 +133,7 @@ impl CliAdapter for AntigravityAdapter {
             _ => args.extend(["--mode".into(), "accept-edits".into()]),
         }
         if let Some(id) = &req.session_id {
+            self.resumed.store(true, Ordering::Relaxed);
             args.extend(["--conversation".into(), id.clone()]);
         }
         if let Some(model) = req.model.as_ref().filter(|m| !m.trim().is_empty()) {
@@ -189,7 +193,8 @@ impl CliAdapter for AntigravityAdapter {
                     }
                 }
                 if state == "DONE" && u["usage"].is_object() {
-                    self.step_usages.push(u["usage"].clone());
+                    let step_index = u["step_index"].as_u64().unwrap_or(0);
+                    self.step_usages.insert(step_index, u["usage"].clone());
                 }
                 match step_type {
                     "tool" => {
@@ -238,7 +243,7 @@ impl CliAdapter for AntigravityAdapter {
                     }
                 }
                 if r["num_turns"].as_u64().is_some_and(|n| n > 1) {
-                    self.resumed = true;
+                    self.resumed.store(true, Ordering::Relaxed);
                 }
                 let status = r["status"].as_str().unwrap_or("ERROR");
                 if status != "SUCCESS" {
@@ -341,5 +346,48 @@ mod tests {
             })
             .collect();
         assert_eq!(models, vec!["Gemini 4 Neon (High)"]);
+    }
+
+    #[test]
+    fn with_environment_uses_resolved_program_and_dedupes_step_usages_and_resumed_flag() {
+        let resolved = ResolvedCli {
+            info: CliInfo {
+                id: "antigravity".into(), label: "Antigravity".into(), installed: true, supported: true,
+                path: Some("/custom/bin/agy".into()), version: Some("1.0.0".into()),
+            },
+            program: PathBuf::from("/custom/bin/agy"),
+            path_env: OsString::from("/custom/bin"),
+            environment_source: cli_registry::EnvironmentSource::Process,
+        };
+        let mut adapter = AntigravityAdapter::new("agy".into(), RunMode::Discuss).with_environment(&resolved);
+        let req = TurnRequest {
+            prompt: "继续".into(),
+            session_id: Some("conv-99".into()),
+            cwd: ".".into(),
+            mode: RunMode::Discuss,
+            model: None,
+        };
+        let spec = adapter.build_command(&req);
+        assert_eq!(spec.program, PathBuf::from("/custom/bin/agy"), "with_environment 必须同步 resolved.program");
+
+        // 续接会话时即使 num_turns 缺失/为 1 且无 step_update，也不能误把累计 result.usage 当单回合用量
+        let resumed_events = adapter.parse_line(
+            r#"{"event":"result","result":{"conversation_id":"conv-99","status":"SUCCESS","num_turns":1,"response":"ok","usage":{"input_tokens":99999,"output_tokens":500,"cache_read_tokens":0}}}"#,
+        );
+        assert!(resumed_events.iter().any(|e| matches!(e, AgentEvent::TurnCompleted { usage: None, .. })));
+
+        // 相同 step_index 的重复 DONE step_update 必须按 step_index 去重，不能双倍累计
+        let dup_stream = concat!(
+            "{\"event\":\"step_update\",\"step_update\":{\"step_index\":2,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_tokens\":5}}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"step_index\":2,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_tokens\":5}}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"step_index\":4,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10,\"cache_read_tokens\":15}}}\n",
+            "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c2\",\"status\":\"SUCCESS\",\"response\":\"done\"}}\n"
+        );
+        let events = feed(dup_stream, RunMode::Discuss);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AgentEvent::TurnCompleted { usage: Some(u), .. }
+            if u.input_tokens == Some(150) && u.output_tokens == Some(30) && u.cache_read_input_tokens == Some(20)
+        )));
     }
 }

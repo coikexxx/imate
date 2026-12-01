@@ -258,4 +258,27 @@ describe("运行输出归并", () => {
     expect(store.getState().agentStatuses[""]).toBeUndefined();
     expect(store.getState().lastRun).toEqual({ runId: "", agentId: "", status: "failed", error: "调度出错" });
   });
+  it("mergeHistory 用最新数据库行覆盖旧占位消息，insertPlaceholderIfMissing 绝不覆盖已到达的 message:new", () => {
+    const store = createProjectStore();
+    const state = store.getState();
+    state.beginHydrate("甲");
+    state.hydrate("甲", [], { active: null, cleanupRequired: [] });
+
+    // 空占位消息首次插入成功
+    state.insertPlaceholderIfMissing("甲", message(20, ""));
+    expect(store.getState().messages).toEqual([message(20, "")]);
+
+    // 数据库拉回最新正文后，mergeHistory 覆盖旧空占位
+    state.mergeHistory("甲", [message(20, "数据库最新完整正文")]);
+    expect(store.getState().messages).toEqual([message(20, "数据库最新完整正文")]);
+
+    // message:new 先于发送接口响应到达时，迟到的 insertPlaceholderIfMissing 不得将其覆写为空
+    state.applyEvent("message:new", { projectId: "甲", runId: "r-fast", message: message(21, "已抢先落库的完整回复") });
+    state.insertPlaceholderIfMissing("甲", message(21, ""));
+    expect(store.getState().messages.find((m) => m.id === 21)?.content).toBe("已抢先落库的完整回复");
+
+    // 其他项目的占位消息被隔离忽略
+    state.insertPlaceholderIfMissing("乙", message(22, ""));
+    expect(store.getState().messages.find((m) => m.id === 22)).toBeUndefined();
+  });
 });

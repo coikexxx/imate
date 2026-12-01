@@ -447,6 +447,7 @@ export default function Project() {
 
         {previewFile && (
           <FilePreviewModal
+            key={previewFile}
             projectId={id}
             folderPath={project.folderPath}
             path={previewFile}

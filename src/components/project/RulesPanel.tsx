@@ -36,12 +36,39 @@ export function RulesPanel({
   const [lessonReport, setLessonReport] = useState<RuleLessonReport | null>(null);
   const [lessonNotice, setLessonNotice] = useState<string | null>(null);
   const [loadingLessons, setLoadingLessons] = useState(false);
+  const [stale, setStale] = useState(false);
+
+  const ownChange = useRef(false);
+  const reloadSeq = useRef(0);
+  const selectedRef = useRef<string | null>(selected);
+  const dirtyRef = useRef(false);
+  const savedContentRef = useRef<string | undefined>(undefined);
+
+  const saved = rules.find((rule) => rule.filename === selected);
+  const dirty = saved !== undefined && saved.content !== draft;
+  selectedRef.current = selected;
+  dirtyRef.current = dirty;
+  savedContentRef.current = saved?.content;
 
   const reload = useCallback(
-    async (prefer: string | null) => {
+    async (prefer: string | null, options?: { force?: boolean }) => {
+      const seq = ++reloadSeq.current;
       const list = await api.listRules(projectId);
-      const target = list.find((rule) => rule.filename === prefer) ?? list[0] ?? null;
+      if (seq !== reloadSeq.current) return;
       setRules(list);
+      // 非强制外部刷新期间，若用户已开始编辑，保留当前草稿并仅在活动文件确实变化时提示外部变更
+      if (!options?.force && dirtyRef.current) {
+        const activeName = selectedRef.current;
+        const disk = list.find((rule) => rule.filename === activeName);
+        if (!disk || disk.content !== savedContentRef.current) setStale(true);
+        return;
+      }
+      const wanted = !options?.force && selectedRef.current !== null && selectedRef.current !== prefer
+        ? selectedRef.current
+        : prefer;
+      const target = list.find((rule) => rule.filename === wanted) ?? list[0] ?? null;
+      selectedRef.current = target?.filename ?? null;
+      dirtyRef.current = false;
       setSelected(target?.filename ?? null);
       setDraft(target?.content ?? "");
       setStale(false);
@@ -50,7 +77,9 @@ export function RulesPanel({
   );
 
   useEffect(() => {
-    reload(null).catch((e) => setError(String(e)));
+    setLessonNotice(null);
+    setLessonReport(null);
+    reload(null, { force: true }).catch((e) => setError(String(e)));
     api.listRuleTemplates().then(setTemplates);
   }, [reload]);
 
@@ -74,42 +103,52 @@ export function RulesPanel({
   }
 
   function appendLessonsToDraft() {
-    if (!lessonReport?.suggestedMarkdown.trim()) return;
+    const snippet = lessonReport?.suggestedMarkdown.trim();
+    if (!snippet) return;
+    if (draft.includes(snippet)) {
+      setLessonReport(null);
+      setLessonNotice("当前草稿已包含这批协作经验条款，无需重复追加。");
+      return;
+    }
     const base = draft.trimEnd();
-    setDraft(base ? `${base}\n\n${lessonReport.suggestedMarkdown}\n` : `${lessonReport.suggestedMarkdown}\n`);
+    const nextDraft = base ? `${base}\n\n${snippet}\n` : `${snippet}\n`;
+    dirtyRef.current = saved !== undefined && saved.content !== nextDraft;
+    setDraft(nextDraft);
     setLessonReport(null);
     setLessonNotice("已追加到当前编辑草稿，审阅修改后点击「保存」即可正式写入规章。");
   }
 
-  const saved = rules.find((rule) => rule.filename === selected);
-  const dirty = saved !== undefined && saved.content !== draft;
-  const [stale, setStale] = useState(false);
-
   useEffect(() => {
     if (refreshTick === 0 || ownChange.current) return;
     let disposed = false;
-    if (dirty) {
-      // 自身保存触发的异步 rules:changed 与磁盘内容一致，先核对磁盘是否真的发生变化再决定是否提示外部变更。
-      api.listRules(projectId)
+    if (dirtyRef.current) {
+      const seq = ++reloadSeq.current;
+      const activeName = selectedRef.current;
+      const prevSavedContent = savedContentRef.current;
+      // 自身保存触发的异步 rules:changed 与磁盘内容一致，先核对磁盘是否真的发生变化再决定是否提示外部变更；
+      // 同时同步其他兄弟规章文件的外部更新，保留当前未保存草稿。
+      api
+        .listRules(projectId)
         .then((list) => {
-          if (disposed) return;
-          const disk = list.find((rule) => rule.filename === selected);
-          if (!disk || disk.content !== saved?.content) setStale(true);
+          if (disposed || seq !== reloadSeq.current) return;
+          setRules(list);
+          const disk = list.find((rule) => rule.filename === activeName);
+          if (!disk || disk.content !== prevSavedContent) setStale(true);
         })
         .catch(() => {
-          if (!disposed) setStale(true);
+          if (!disposed && seq === reloadSeq.current) setStale(true);
         });
       return () => {
         disposed = true;
       };
     }
-    reload(selected).catch((e) => {
+    reload(selectedRef.current, { force: false }).catch((e) => {
       if (!disposed) setError(String(e));
     });
     return () => {
       disposed = true;
     };
-  }, [refreshTick]);
+  }, [refreshTick, projectId, reload]);
 
   const assistantReady = assistantAvailable(clis, closedCliIds);
   const context = (
@@ -124,8 +163,6 @@ export function RulesPanel({
   });
   const unusedTemplates = templates.filter((t) => !rules.some((r) => r.filename === t.filename));
 
-  const ownChange = useRef(false);
-
   async function run(action: () => Promise<void>) {
     setError(null);
     ownChange.current = true;
@@ -139,10 +176,14 @@ export function RulesPanel({
   }
 
   function choose(rule: RuleDoc) {
+    selectedRef.current = rule.filename;
+    dirtyRef.current = false;
     setSelected(rule.filename);
     setDraft(rule.content);
     setStale(false);
     setAssistantDraftPending(false);
+    setLessonNotice(null);
+    setLessonReport(null);
   }
 
   function save() {
@@ -150,7 +191,9 @@ export function RulesPanel({
     const filename = selected;
     run(async () => {
       await api.saveRule(projectId, filename, draft);
-      await reload(filename);
+      setLessonNotice(null);
+      setLessonReport(null);
+      await reload(filename, { force: true });
       setAssistantDraftPending(false);
     });
   }
@@ -165,7 +208,9 @@ export function RulesPanel({
     if (!confirmed) return;
     run(async () => {
       await api.deleteRule(projectId, filename);
-      await reload(null);
+      setLessonNotice(null);
+      setLessonReport(null);
+      await reload(null, { force: true });
     });
   }
 
@@ -181,7 +226,9 @@ export function RulesPanel({
     run(async () => {
       await api.saveRule(projectId, filename, content);
       setNewName("");
-      await reload(filename);
+      setLessonNotice(null);
+      setLessonReport(null);
+      await reload(filename, { force: true });
     });
   }
 
@@ -329,7 +376,11 @@ export function RulesPanel({
                 className={`${inputClass} min-h-0 flex-1 resize-none font-mono text-[13px] leading-relaxed`}
                 aria-label="规章正文"
                 value={draft}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  dirtyRef.current = saved !== undefined && saved.content !== next;
+                  setDraft(next);
+                }}
               />
               {error && <p className="text-xs text-danger">{error}</p>}
               {stale && (
@@ -339,7 +390,9 @@ export function RulesPanel({
                     className={compactButton}
                     onClick={() => {
                       setStale(false);
-                      reload(selected).catch((e) => setError(String(e)));
+                      setLessonNotice(null);
+                      setLessonReport(null);
+                      reload(selected, { force: true }).catch((e) => setError(String(e)));
                     }}
                   >
                     放弃编辑并重新载入
@@ -372,6 +425,8 @@ export function RulesPanel({
             if (!Array.isArray(value) || value.length !== 1 || value[0].filename !== saved.filename) {
               throw new Error("只允许应用当前选中的同名规章，请保留一份文件并使用原文件名");
             }
+            selectedRef.current = saved.filename;
+            dirtyRef.current = saved.content !== value[0].content;
             setSelected(saved.filename);
             setDraft(value[0].content);
             setAssistantDraftPending(true);

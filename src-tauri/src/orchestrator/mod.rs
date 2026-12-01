@@ -1940,5 +1940,342 @@ mod tests {
         assert_eq!(completed.status, "completed");
         assert_eq!(completed.wait_reason, None);
     }
+
+    #[test]
+    fn parallel_wave_blocked_task_waits_for_running_sibling_before_waiting_user() {
+        let (conn, project_id, _) = setup(&["前端", "后端"]);
+        start_team(&conn, &project_id);
+        let inst = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
+        let triage = advance(&conn, &project_id).unwrap();
+        let assign = fence(
+            "并行派工。",
+            r#"{"action":"assign","decision":"双线并行","tasks":[
+                {"to":"前端","title":"写前端","detail":"写 docs/fe.md","deliverables":{"files":["docs/fe.md"]}},
+                {"to":"后端","title":"写后端","detail":"写 docs/be.md","deliverables":{"files":["docs/be.md"]}}
+            ]}"#,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+        let wave = advance(&conn, &project_id).unwrap();
+        assert_eq!(wave.len(), 2);
+
+        // 第一个任务在无预授权下受阻：第二个仍在运行，指令不能提前切 waiting_user
+        apply_outcome(&conn, &wave[0].run_id, &denied_text("写前端被拒", "Permission denied on fe")).unwrap();
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().status, "running");
+        assert_eq!(instructions::get_task(&conn, wave[0].task_id.as_deref().unwrap()).unwrap().status, "blocked");
+
+        // 第二个并行任务正常完成落库不应报「指令已暂停或结束」；波次归零后统一转 waiting_user
+        apply_outcome(&conn, &wave[1].run_id, &ok_text("后端完成")).unwrap();
+        assert_eq!(instructions::get_task(&conn, wave[1].task_id.as_deref().unwrap()).unwrap().status, "done");
+        let waiting = instructions::get(&conn, &inst.id).unwrap();
+        assert_eq!(waiting.status, "waiting_user");
+        assert!(waiting.wait_reason.as_deref().unwrap_or("").contains("Permission denied on fe"));
+    }
+
+    #[test]
+    fn pause_for_cleanup_marks_sibling_running_tasks_failed() {
+        let (conn, project_id, _) = setup(&["前端", "后端"]);
+        start_team(&conn, &project_id);
+        let inst = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
+        let triage = advance(&conn, &project_id).unwrap();
+        let assign = fence(
+            "并行派工。",
+            r#"{"action":"assign","decision":"双线并行","tasks":[
+                {"to":"前端","title":"写前端","detail":"写 docs/fe.md","deliverables":{"files":["docs/fe.md"]}},
+                {"to":"后端","title":"写后端","detail":"写 docs/be.md","deliverables":{"files":["docs/be.md"]}}
+            ]}"#,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+        let wave = advance(&conn, &project_id).unwrap();
+        assert_eq!(wave.len(), 2);
+
+        let mut dirty = failed_text("异常中止");
+        dirty.cleanup_complete = false;
+        apply_outcome(&conn, &wave[0].run_id, &dirty).unwrap();
+
+        let tasks = instructions::list_tasks(&conn, &inst.id).unwrap();
+        assert!(tasks.iter().all(|t| t.status == "failed" && t.finished_at.is_some()), "同波次并行任务不应滞留 running：{tasks:?}");
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().status, "waiting_user");
+        assert_eq!(crate::store::runs::get(&conn, &wave[1].run_id).unwrap().status, "cancelled");
+    }
+
+    #[test]
+    fn parallel_wave_simultaneous_auto_elevations_and_requeued_protection_work_cleanly() {
+        let (conn, project_id, _) = setup(&["前端", "后端", "文档"]);
+        projects::set_elevation_allowed(&conn, &project_id, true).unwrap();
+        start_team(&conn, &project_id);
+        let inst = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
+        let triage = advance(&conn, &project_id).unwrap();
+        let assign = fence(
+            "三任务派工。",
+            r#"{"action":"assign","decision":"并行两路加一路串行","tasks":[
+                {"to":"前端","title":"前端任务","detail":"写 docs/fe.md","deliverables":{"files":["docs/fe.md"]}},
+                {"to":"后端","title":"后端任务","detail":"写 docs/be.md","deliverables":{"files":["docs/be.md"]}},
+                {"to":"前端","title":"后续任务","detail":"写 docs/next.md","deliverables":{"files":["docs/next.md"]}}
+            ]}"#,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+        let wave1 = advance(&conn, &project_id).unwrap();
+        assert_eq!(wave1.len(), 2);
+
+        // 两个并行任务同时命中适配器权限拒绝 -> 两条提权记录互不覆盖
+        apply_outcome(&conn, &wave1[0].run_id, &denied_text("前端被拒", "denied-fe")).unwrap();
+        apply_outcome(&conn, &wave1[1].run_id, &denied_text("后端被拒", "denied-be")).unwrap();
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().phase, "execute");
+
+        // 提权任务串行重跑，第一条带 denied-fe，第二条带 denied-be
+        let retry1 = advance(&conn, &project_id).unwrap();
+        assert_eq!(retry1.len(), 1);
+        assert!(retry1[0].elevated && retry1[0].prompt.contains("denied-fe"));
+        apply_outcome(&conn, &retry1[0].run_id, &ok_text("前端提权完成")).unwrap();
+
+        let retry2 = advance(&conn, &project_id).unwrap();
+        assert_eq!(retry2.len(), 1);
+        assert!(retry2[0].elevated && retry2[0].prompt.contains("denied-be"));
+        apply_outcome(&conn, &retry2[0].run_id, &ok_text("后端提权完成")).unwrap();
+
+        // 场景二：核验打回与同波次失败并存：被核验重新入队的任务不应被同波次失败任务误标 cancelled，未开始的后续任务应被 cancelled
+        let (conn2, project2, _) = setup(&["前端", "后端"]);
+        start_team(&conn2, &project2);
+        let inst2 = instructions::active_instruction(&conn2, &project2).unwrap().unwrap();
+        let triage2 = advance(&conn2, &project2).unwrap();
+        let assign2 = fence(
+            "派工。",
+            r#"{"action":"assign","decision":"并行两路加未开始第三路","tasks":[
+                {"to":"前端","title":"任务一","detail":"写 docs/a.md","deliverables":{"files":["docs/a.md"]}},
+                {"to":"后端","title":"任务二","detail":"写 docs/b.md","deliverables":{"files":["docs/b.md"]}},
+                {"to":"前端","title":"任务三","detail":"写 docs/c.md","deliverables":{"files":["docs/c.md"]}}
+            ]}"#,
+        );
+        apply_outcome(&conn2, &triage2[0].run_id, &ok_text(&assign2)).unwrap();
+        let w = advance(&conn2, &project2).unwrap();
+        assert_eq!(w.len(), 2);
+        let fail_v = crate::store::instructions::TaskVerification {
+            passed: false,
+            checked_at: 1,
+            checks: vec![crate::store::instructions::VerificationCheck {
+                kind: "file".into(),
+                target: "docs/a.md".into(),
+                passed: false,
+                detail: "文件缺失".into(),
+            }],
+            summary: "缺少 docs/a.md".into(),
+        };
+        // 任务一先核验打回（重新入队 pending），随后任务二执行失败
+        apply_outcome_with_verification(&conn2, &w[0].run_id, &ok_text("提交一"), Some(fail_v)).unwrap();
+        apply_outcome(&conn2, &w[1].run_id, &failed_text("执行二崩溃")).unwrap();
+        let all = instructions::list_tasks(&conn2, &inst2.id).unwrap();
+        assert_eq!(all[0].status, "pending", "波次内被核验打回的任务一不应被误标为 cancelled");
+        assert_eq!(all[1].status, "failed");
+        assert_eq!(all[2].status, "cancelled", "尚未开始的后续任务三应被取消");
+        assert_eq!(instructions::get(&conn2, &inst2.id).unwrap().phase, "review");
+
+        // 场景三：波次内任务二先失败，随后任务一触发自动提权 -> 波次归零时仍应识别 wave_failed 切入 review
+        let (conn3, project3, _) = setup(&["前端", "后端"]);
+        projects::set_elevation_allowed(&conn3, &project3, true).unwrap();
+        start_team(&conn3, &project3);
+        let inst3 = instructions::active_instruction(&conn3, &project3).unwrap().unwrap();
+        let triage3 = advance(&conn3, &project3).unwrap();
+        let assign3 = fence(
+            "派工。",
+            r#"{"action":"assign","decision":"并行两路","tasks":[
+                {"to":"前端","title":"任务一","detail":"写 docs/a.md","deliverables":{"files":["docs/a.md"]}},
+                {"to":"后端","title":"任务二","detail":"写 docs/b.md","deliverables":{"files":["docs/b.md"]}}
+            ]}"#,
+        );
+        apply_outcome(&conn3, &triage3[0].run_id, &ok_text(&assign3)).unwrap();
+        let w3 = advance(&conn3, &project3).unwrap();
+        assert_eq!(w3.len(), 2);
+        apply_outcome(&conn3, &w3[1].run_id, &failed_text("后端失败")).unwrap();
+        apply_outcome(&conn3, &w3[0].run_id, &denied_text("前端被拒", "denied-a")).unwrap();
+        assert_eq!(instructions::get(&conn3, &inst3.id).unwrap().phase, "review");
+    }
+
+    #[test]
+    fn historical_failed_task_does_not_hijack_serial_rework_or_verifier_bounce() {
+        let (conn, project_id, _) = setup(&["前端", "后端"]);
+        start_team(&conn, &project_id);
+        let inst = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
+        let triage = advance(&conn, &project_id).unwrap();
+        // 三个任务串行（共享同一交付文件），前两个成功、第三个失败
+        let assign = fence(
+            "派工。",
+            r#"{"action":"assign","decision":"三步串行","tasks":[
+                {"to":"前端","title":"任务一","detail":"改 docs/shared.md","deliverables":{"files":["docs/shared.md"]}},
+                {"to":"后端","title":"任务二","detail":"改 docs/shared.md","deliverables":{"files":["docs/shared.md"]}},
+                {"to":"前端","title":"任务三","detail":"改 docs/shared.md","deliverables":{"files":["docs/shared.md"]}}
+            ]}"#,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+        let t1 = advance(&conn, &project_id).unwrap();
+        apply_outcome(&conn, &t1[0].run_id, &ok_text("一完成")).unwrap();
+        let t2 = advance(&conn, &project_id).unwrap();
+        apply_outcome(&conn, &t2[0].run_id, &ok_text("二完成")).unwrap();
+        let t3 = advance(&conn, &project_id).unwrap();
+        apply_outcome(&conn, &t3[0].run_id, &failed_text("三失败")).unwrap();
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().phase, "review");
+
+        let tasks = instructions::list_tasks(&conn, &inst.id).unwrap();
+        assert_eq!(tasks[2].status, "failed");
+        // 组长选择只返工任务一与任务二（任务三保持历史 failed）
+        let review = advance(&conn, &project_id).unwrap();
+        let rework = fence(
+            "返工前两步。",
+            &format!(
+                r#"{{"action":"rework","tasks":[{{"task_id":"{}","feedback":"修任务一"}},{{"task_id":"{}","feedback":"修任务二"}}]}}"#,
+                tasks[0].id, tasks[1].id
+            ),
+        );
+        apply_outcome(&conn, &review[0].run_id, &ok_text(&rework)).unwrap();
+
+        // 任务一执行并被核验打回 -> 必须留在 execute（不被历史失败任务三劫持到 review）
+        let r1 = advance(&conn, &project_id).unwrap();
+        assert_eq!(r1.len(), 1);
+        let gap = crate::store::instructions::TaskVerification {
+            passed: false,
+            checked_at: 2,
+            checks: vec![crate::store::instructions::VerificationCheck {
+                kind: "heading".into(),
+                target: "## 摘要".into(),
+                passed: false,
+                detail: "缺摘要".into(),
+            }],
+            summary: "缺摘要".into(),
+        };
+        apply_outcome_with_verification(&conn, &r1[0].run_id, &ok_text("第一次返工"), Some(gap)).unwrap();
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().phase, "execute");
+
+        // 任务一补齐通过 -> 必须留在 execute 继续串行执行任务二
+        let r1_retry = advance(&conn, &project_id).unwrap();
+        let pass = crate::store::instructions::TaskVerification { passed: true, checked_at: 3, checks: vec![], summary: "通过".into() };
+        apply_outcome_with_verification(&conn, &r1_retry[0].run_id, &ok_text("补齐通过"), Some(pass.clone())).unwrap();
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().phase, "execute");
+
+        // 任务二完成 -> 全部 pending 清零后进入 review
+        let r2 = advance(&conn, &project_id).unwrap();
+        assert_eq!(r2[0].task_id.as_deref(), Some(tasks[1].id.as_str()));
+        apply_outcome_with_verification(&conn, &r2[0].run_id, &ok_text("二返工通过"), Some(pass)).unwrap();
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().phase, "review");
+    }
+
+    #[test]
+    fn rebuild_turn_at_turn_limit_does_not_mutate_instruction_status() {
+        let (conn, project_id, agents) = setup(&["前端", "后端"]);
+        start_team(&conn, &project_id);
+        let inst = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
+        let triage = advance(&conn, &project_id).unwrap();
+        let assign = fence(
+            "并行派工。",
+            r#"{"action":"assign","decision":"双线并行","tasks":[
+                {"to":"前端","title":"写前端","detail":"写 docs/fe.md","deliverables":{"files":["docs/fe.md"]}},
+                {"to":"后端","title":"写后端","detail":"写 docs/be.md","deliverables":{"files":["docs/be.md"]}}
+            ]}"#,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+        agents::set_session(&conn, &agents[1].id, Some("fe-sess")).unwrap();
+        let wave = advance(&conn, &project_id).unwrap();
+        assert_eq!(wave.len(), 2);
+
+        // 把 turn_count 顶到上限
+        let limit = i64::from(state::instruction_limits(&instructions::get(&conn, &inst.id).unwrap()).unwrap().turns_per_instruction);
+        conn.execute("UPDATE instructions SET turn_count = ?1 WHERE id = ?2", rusqlite::params![limit, inst.id]).unwrap();
+
+        // 回合上限处 rebuild_turn 返回 None 且绝不能把指令改成 waiting_user
+        assert!(rebuild_turn(&conn, &wave[0].run_id, &dead_session("fe-sess")).unwrap().is_none());
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().status, "running");
+
+        // 原失败与并行兄弟的成功结果都能正常落库
+        apply_outcome(&conn, &wave[0].run_id, &dead_session("fe-sess")).unwrap();
+        apply_outcome(&conn, &wave[1].run_id, &ok_text("后端完成")).unwrap();
+        assert_eq!(instructions::get_task(&conn, wave[1].task_id.as_deref().unwrap()).unwrap().status, "done");
+    }
+
+    #[test]
+    fn rebuild_turn_preserves_deliverables_rework_feedback_and_real_denial_reason() {
+        let (conn, project_id, agents) = setup(&["前端"]);
+        conn.execute("UPDATE agents SET cli = 'codex', session_id = 'codex-s1' WHERE id = ?1", [&agents[1].id]).unwrap();
+        projects::set_elevation_allowed(&conn, &project_id, true).unwrap();
+        start_team(&conn, &project_id);
+        let triage = advance(&conn, &project_id).unwrap();
+        let assign = fence(
+            "派工。",
+            r###"{"action":"assign","decision":"写文档","tasks":[{"to":"前端","title":"写文档","detail":"写 docs/spec.md","deliverables":{"files":["docs/spec.md"],"requiredHeadings":["## 结论"]}}]}"###,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+
+        // 首次执行命中核验打回（写入 VERIFY_GAP_MARKER 反馈）
+        let turn1 = advance(&conn, &project_id).unwrap();
+        let gap = crate::store::instructions::TaskVerification {
+            passed: false,
+            checked_at: 1,
+            checks: vec![crate::store::instructions::VerificationCheck {
+                kind: "heading".into(),
+                target: "## 结论".into(),
+                passed: false,
+                detail: "缺少结论章节".into(),
+            }],
+            summary: "缺结论".into(),
+        };
+        apply_outcome_with_verification(&conn, &turn1[0].run_id, &ok_text("初稿"), Some(gap)).unwrap();
+
+        // 核验自修回合启动后遇死会话重建 -> 必须保留交付契约与产物核验缺口
+        agents::set_session(&conn, &agents[1].id, Some("codex-s1")).unwrap();
+        let turn2 = advance(&conn, &project_id).unwrap();
+        let rebuilt_rework = rebuild_turn(&conn, &turn2[0].run_id, &dead_session("codex-s1")).unwrap().expect("应重建返工回合");
+        assert!(rebuilt_rework.prompt.contains("# 交付契约"), "重建后应保留交付契约");
+        assert!(rebuilt_rework.prompt.contains("缺少结论章节"), "重建后应保留产物核验缺口反馈");
+
+        // 接着模拟权限拒绝触发自动提权，然后提权回合遇死会话重建 -> 提权原因必须是真实被拒原因而非 SESSION_REMEDY
+        apply_outcome(&conn, &rebuilt_rework.run_id, &denied_text("写入被拒", "EACCES /etc/lock")).unwrap();
+        agents::set_session(&conn, &agents[1].id, Some("codex-s2")).unwrap();
+        let elev_turn = advance(&conn, &project_id).unwrap();
+        assert!(elev_turn[0].elevated);
+        let rebuilt_elev = rebuild_turn(&conn, &elev_turn[0].run_id, &dead_session("codex-s2")).unwrap().expect("应重建提权回合");
+        assert!(rebuilt_elev.prompt.contains("# 交付契约"));
+        assert!(rebuilt_elev.prompt.contains("EACCES /etc/lock"), "应保留真实被拒原因，实际：{}", rebuilt_elev.prompt);
+        assert!(!rebuilt_elev.prompt.contains("自动补救：会话不可用"), "不得把 SESSION_REMEDY 当成权限被拒原因");
+    }
+
+    #[test]
+    fn intervention_note_survives_failed_turn_and_retry_and_direct_clears_wait_reason() {
+        let (conn, project_id, agents) = setup(&["前端"]);
+        start_team(&conn, &project_id);
+        let inst = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
+        let triage = advance(&conn, &project_id).unwrap();
+        let assign = fence(
+            "派工。",
+            r#"{"action":"assign","decision":"写文档","tasks":[{"to":"前端","title":"写文档","detail":"写 docs/a.md"}]}"#,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+        let exec = advance(&conn, &project_id).unwrap();
+
+        // 排队一条补充，再排队一条点名
+        queue_user_text(&conn, &project_id, "必须保留脱敏附录").unwrap();
+        let mention_msg = messages::insert(&conn, &project_id, "user", None, "instruction", "@前端 检查附录").unwrap();
+        instructions::enqueue_input(&conn, &inst.id, mention_msg.id, "direct", Some(&agents[1].id)).unwrap();
+        apply_outcome(&conn, &exec[0].run_id, &ok_text("完成初稿")).unwrap();
+
+        // 第一次进入 intervention，组长回合失败 -> wait_reason 被失败原因覆盖
+        let interv1 = advance(&conn, &project_id).unwrap();
+        assert!(interv1[0].prompt.contains("必须保留脱敏附录"));
+        let mut failed_interv = failed_text("");
+        failed_interv.error = Some("临时上游失败".into());
+        apply_outcome(&conn, &interv1[0].run_id, &failed_interv).unwrap();
+        let waiting = instructions::get(&conn, &inst.id).unwrap();
+        assert_eq!(waiting.status, "waiting_user");
+        assert_eq!(waiting.wait_reason.as_deref(), Some("临时上游失败"));
+
+        // 用户点击重试（wait_reason 清为 None），再次调度 intervention 仍须完整带入原补充正文
+        resume_instruction(&conn, &inst.id, "retry", None).unwrap();
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().wait_reason, None);
+        let interv2 = advance(&conn, &project_id).unwrap();
+        assert!(interv2[0].prompt.contains("必须保留脱敏附录"), "重试 intervention 后不应丢失原补充内容");
+
+        // 组长回复 continue -> 消费下一条排队的 direct 点名时必须清零 wait_reason
+        let cont = fence("收到，继续。", r#"{"action":"reply","disposition":"continue","message":"继续"}"#);
+        apply_outcome(&conn, &interv2[0].run_id, &ok_text(&cont)).unwrap();
+        let direct_inst = instructions::get(&conn, &inst.id).unwrap();
+        assert_eq!(direct_inst.phase, "direct");
+        assert_eq!(direct_inst.wait_reason, None);
+    }
 }
 

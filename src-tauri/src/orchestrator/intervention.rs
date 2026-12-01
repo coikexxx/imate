@@ -174,10 +174,14 @@ pub fn authorize_blocked_task(conn: &Connection, task_id: &str) -> AppResult<Ins
     }
     let tx = conn.unchecked_transaction()?;
     let reason = latest_task_error(&tx, &task.id)?.unwrap_or_else(|| "权限不足".into());
-    let reason = reason.strip_prefix("权限受阻：").unwrap_or(&reason).to_string();
+    let reason = reason
+        .strip_prefix("权限受阻，已自动提权重跑：")
+        .or_else(|| reason.strip_prefix("权限受阻："))
+        .unwrap_or(&reason)
+        .to_string();
     let mut snapshot = load_snapshot(&instruction.context_snapshot_json)?;
-    snapshot.elevated_task = Some(task.id.clone());
-    snapshot.elevated_reason = Some(reason);
+    snapshot.elevated_tasks.insert(task.id.clone(), reason);
+    snapshot.pending_block_reason = None;
     save_snapshot(&tx, &instruction.id, &snapshot)?;
     tx.execute(
         "UPDATE instructions SET status = 'running', phase = 'execute', wait_reason = NULL, finished_at = NULL, \
@@ -207,7 +211,8 @@ pub(super) fn arm_next_input(conn: &Connection, instruction: &Instruction) -> Ap
     let message = messages::get(conn, input.message_id)?;
     let fresh = instructions::get(conn, &instruction.id)?;
     let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
-    let cleared_remedy = snap.protocol_remedy_phase.take().is_some() | snap.protocol_remedy_reason.take().is_some();
+    let _ = snap.protocol_remedy_phase.take();
+    let _ = snap.protocol_remedy_reason.take();
     // 点名与普通补充都要记住当前阶段；暂存的组长动作仍由自身阶段负责恢复。
     if snap.stashed_text.is_none() && fresh.resume_phase.is_none() && !matches!(fresh.phase.as_str(), "intervention" | "direct") {
         conn.execute(
@@ -218,13 +223,16 @@ pub(super) fn arm_next_input(conn: &Connection, instruction: &Instruction) -> Ap
     if input.kind == "direct" {
         let agent_id = input.target_agent_id.clone().ok_or_else(|| invalid("点名必须指定成员"))?;
         snap.mention = Some(StoredMention { agent_id, content: message.content, launched: false });
+        snap.intervention_note = None;
         save_snapshot(conn, &instruction.id, &snap)?;
-        set_phase(conn, &instruction.id, "direct")?;
+        conn.execute(
+            "UPDATE instructions SET phase = 'direct', wait_reason = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, instruction.id],
+        )?;
         return Ok(());
     }
-    if cleared_remedy {
-        save_snapshot(conn, &instruction.id, &snap)?;
-    }
+    snap.intervention_note = Some(message.content.clone());
+    save_snapshot(conn, &instruction.id, &snap)?;
     conn.execute(
         "UPDATE instructions SET wait_reason = ?1, updated_at = ?2 WHERE id = ?3",
         params![message.content, now, instruction.id],
@@ -442,6 +450,10 @@ pub(super) fn replay_action(
 
 pub(super) fn restore_phase(conn: &Connection, instruction: &Instruction) -> AppResult<()> {
     let fresh = instructions::get(conn, &instruction.id)?;
+    let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
+    if snap.intervention_note.take().is_some() {
+        save_snapshot(conn, &instruction.id, &snap)?;
+    }
     let resumed = fresh.resume_phase.clone().filter(|phase| phase != "intervention" && phase != "direct");
     if fresh.kind == "direct" && resumed.is_none() {
         let now = now_ms();

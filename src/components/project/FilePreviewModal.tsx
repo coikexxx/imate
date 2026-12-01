@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../../api";
 import type { FilePreview } from "../../types";
 import { Icon } from "../ui/Icon";
@@ -24,17 +24,23 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
   const [preview, setPreview] = useState<FilePreview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [externalError, setExternalError] = useState<string | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let disposed = false;
+    setPreview(null);
     setLoading(true);
     setError(null);
+    setExternalError(null);
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
     api
       .readProjectFile(projectId, path)
       .then((data) => {
         if (!disposed) {
           setPreview(data);
           setLoading(false);
+          if (bodyRef.current) bodyRef.current.scrollTop = 0;
         }
       })
       .catch((failure) => {
@@ -58,7 +64,8 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
   }, [onClose]);
 
   function openExternal() {
-    api.openFile(projectId, path).catch((failure) => setError(String(failure)));
+    setExternalError(null);
+    api.openFile(projectId, path).catch((failure) => setExternalError(String(failure)));
   }
 
   return (
@@ -99,7 +106,22 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
           </div>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[13.5px] leading-relaxed text-ink">
+        <div ref={bodyRef} className="min-h-0 flex-1 overflow-y-auto px-5 py-4 text-[13.5px] leading-relaxed text-ink">
+          {externalError && (
+            <div
+              role="alert"
+              className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2 text-xs text-danger"
+            >
+              <span>用默认程序打开失败：{externalError}</span>
+              <button
+                type="button"
+                className="shrink-0 underline underline-offset-2 hover:opacity-80"
+                onClick={() => setExternalError(null)}
+              >
+                关闭
+              </button>
+            </div>
+          )}
           {loading && <p className="text-sm text-ink-muted">正在读取文件内容…</p>}
           {error && (
             <div role="alert" className="rounded-lg border border-danger-border bg-danger-soft px-3.5 py-2.5 text-sm text-danger">
@@ -108,7 +130,12 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
           )}
           {!loading && !error && preview && (
             preview.isMarkdown ? (
-              <MessageContent text={preview.content} folderPath={folderPath} onOpenFile={onSelectPath} />
+              <MessageContent
+                text={preview.content}
+                folderPath={folderPath}
+                basePath={path}
+                onOpenFile={onSelectPath}
+              />
             ) : (
               <pre className="studio-md-pre m-0 max-h-none text-xs leading-6">
                 <code>{preview.content}</code>

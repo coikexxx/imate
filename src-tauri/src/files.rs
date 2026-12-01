@@ -38,7 +38,7 @@ pub struct FilePreview {
 }
 
 pub fn is_ignored(name: &str) -> bool {
-    IGNORED_DIRS.contains(&name)
+    IGNORED_DIRS.iter().any(|dir| dir.eq_ignore_ascii_case(name))
 }
 
 /// 相对项目文件夹的路径，统一用 `/` 分隔。不在文件夹内或就是文件夹本身时返回 None。
@@ -105,18 +105,58 @@ fn walk(root: &Path, dir: &Path, entries: &mut Vec<FileEntry>, truncated: &mut b
 /// 把前端传来的相对路径解析成项目文件夹内的真实路径。
 pub fn resolve_inside(folder: &Path, relative: &str) -> AppResult<PathBuf> {
     let rel = Path::new(relative);
-    let plain = !relative.trim().is_empty() && rel.components().all(|component| matches!(component, Component::Normal(_)));
-    if !plain {
+    let components: Vec<String> = rel
+        .components()
+        .map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
+    if relative.trim().is_empty() || components.is_empty() {
         return Err(AppError::Invalid("文件路径不合法".into()));
     }
-    let hidden = rel.components().any(|component| matches!(component, Component::Normal(part) if is_ignored(&part.to_string_lossy())));
-    if hidden {
+    // 任何中间目录命中忽略名单（忽略大小写）立即拒绝；末段若为普通文件则由下方按真实类型放行，与 walk() 一致。
+    if components[..components.len().saturating_sub(1)].iter().any(|part| is_ignored(part)) {
         return Err(AppError::Invalid("该路径不在文件列表中".into()));
     }
     let root = folder.canonicalize().map_err(|_| AppError::Invalid("项目文件夹不存在".into()))?;
-    let target = root.join(rel).canonicalize().map_err(|_| AppError::NotFound(format!("文件 {relative}")))?;
-    if !target.starts_with(&root) {
-        return Err(AppError::Invalid("文件不在项目文件夹内".into()));
+    // 逐段检查 symlink_metadata，禁止沿途或末段通过符号链接跳进忽略目录或项目外。
+    let mut cursor = root.clone();
+    for (idx, part) in components.iter().enumerate() {
+        cursor.push(part);
+        let meta = std::fs::symlink_metadata(&cursor).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                AppError::NotFound(format!("文件 {relative}"))
+            } else {
+                AppError::Invalid("文件路径不可访问".into())
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(AppError::Invalid("该路径不在文件列表中".into()));
+        }
+        let is_last = idx + 1 == components.len();
+        if is_ignored(part) && (!is_last || meta.is_dir()) {
+            return Err(AppError::Invalid("该路径不在文件列表中".into()));
+        }
+    }
+    let target = cursor.canonicalize().map_err(|_| AppError::NotFound(format!("文件 {relative}")))?;
+    let stripped = target
+        .strip_prefix(&root)
+        .map_err(|_| AppError::Invalid("文件不在项目文件夹内".into()))?;
+    let target_is_dir = target.is_dir();
+    let stripped_parts: Vec<String> = stripped
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    for (idx, part) in stripped_parts.iter().enumerate() {
+        let is_last = idx + 1 == stripped_parts.len();
+        if is_ignored(part) && (!is_last || target_is_dir) {
+            return Err(AppError::Invalid("该路径不在文件列表中".into()));
+        }
     }
     Ok(target)
 }
@@ -221,9 +261,26 @@ mod tests {
         let target = resolve_inside(dir.path(), "src/main.rs").unwrap();
         assert!(target.ends_with("main.rs"));
         let absolute = dir.path().join("b.txt").to_string_lossy().into_owned();
-        for bad in ["", "  ", "../外面.txt", "src/../../外面.txt", "node_modules/x.js", ".imates/rules/协作规范.md", "不存在.txt", absolute.as_str()] {
+        for bad in [
+            "", "  ", "../外面.txt", "src/../../外面.txt",
+            "node_modules/x.js", ".imates/rules/协作规范.md", ".GIT/config", ".Imates/rules/协作规范.md",
+            "Node_Modules/x.js", ".git", "不存在.txt", absolute.as_str(),
+        ] {
             assert!(resolve_inside(dir.path(), bad).is_err(), "应拒绝：{bad}");
         }
+        // 与 walk() 一致：项目根下恰好名为 target 的普通文件可预览，但目录 target 仍被拒绝
+        std::fs::write(dir.path().join("target"), "plain file").unwrap();
+        assert!(resolve_inside(dir.path(), "target").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_inside_rejects_symlinks_into_ignored_dirs() {
+        let dir = project();
+        std::os::unix::fs::symlink(dir.path().join(".git/config"), dir.path().join("note.md")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join(".git"), dir.path().join("linkdir")).unwrap();
+        assert!(resolve_inside(dir.path(), "note.md").is_err(), "指向忽略目录内文件的符号链接应被拒绝");
+        assert!(resolve_inside(dir.path(), "linkdir/config").is_err(), "经过符号链接目录访问忽略目录应被拒绝");
     }
 
     #[test]

@@ -536,6 +536,17 @@ pub fn finish_task(
     status: &str,
     report_message_id: Option<i64>,
 ) -> AppResult<TaskRecord> {
+    finish_task_excluding(conn, task_id, status, report_message_id, &std::collections::BTreeSet::new())
+}
+
+/// 与 `finish_task` 相同，但允许跳过 `preserve_pending_ids`（例如同一并行波次中已被核验打回或自动提权重新入队的任务）。
+pub fn finish_task_excluding(
+    conn: &Connection,
+    task_id: &str,
+    status: &str,
+    report_message_id: Option<i64>,
+    preserve_pending_ids: &std::collections::BTreeSet<String>,
+) -> AppResult<TaskRecord> {
     if !matches!(status, "done" | "failed" | "cancelled" | "blocked") {
         return Err(invalid("任务终态无效"));
     }
@@ -551,11 +562,29 @@ pub fn finish_task(
     )?;
     if status == "failed" {
         if let Some(batch_id) = task.batch_id.as_deref() {
-            tx.execute(
-                "UPDATE tasks SET status = 'cancelled', finished_at = ?1 \
-                 WHERE instruction_id = ?2 AND batch_id = ?3 AND status = 'pending' AND id <> ?4",
-                params![now, task.instruction_id, batch_id, task_id],
-            )?;
+            if preserve_pending_ids.is_empty() {
+                tx.execute(
+                    "UPDATE tasks SET status = 'cancelled', finished_at = ?1 \
+                     WHERE instruction_id = ?2 AND batch_id = ?3 AND status = 'pending' AND id <> ?4",
+                    params![now, task.instruction_id, batch_id, task_id],
+                )?;
+            } else {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM tasks WHERE instruction_id = ?1 AND batch_id = ?2 AND status = 'pending' AND id <> ?3",
+                )?;
+                let pending_ids: Vec<String> = stmt
+                    .query_map(params![task.instruction_id, batch_id, task_id], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                for pending_id in pending_ids {
+                    if !preserve_pending_ids.contains(&pending_id) {
+                        tx.execute(
+                            "UPDATE tasks SET status = 'cancelled', finished_at = ?1 WHERE id = ?2 AND status = 'pending'",
+                            params![now, pending_id],
+                        )?;
+                    }
+                }
+            }
         }
     }
     tx.commit()?;

@@ -70,6 +70,10 @@ pub(super) fn pause_for_cleanup(conn: &Connection, run: &RunRow, instruction: &I
         "UPDATE runs SET status = 'cancelled', ended_at = ?1, error = ?2 WHERE instruction_id = ?3 AND status = 'running'",
         params![now_ms(), "同一指令有待确认的进程清理，已停止本轮", instruction.id],
     )?;
+    tx.execute(
+        "UPDATE tasks SET status = 'failed', finished_at = ?1 WHERE instruction_id = ?2 AND status = 'running'",
+        params![now_ms(), instruction.id],
+    )?;
     if instruction.status == "running" {
         mark_waiting(&tx, instruction, reason)?;
     }
@@ -240,8 +244,9 @@ pub(super) fn apply_execute(
     if let Some(denial) = denial {
         return handle_denial(conn, run, instruction, agent, outcome, &task, report.id, denial);
     }
-    let mut bounced_by_verifier = false;
-    let mut verification_exhausted = false;
+    let mut failed_this_task = false;
+    let mut snap = load_snapshot(&instructions::get(conn, &instruction.id)?.context_snapshot_json)?;
+    let mut snap_dirty = snap.active_rework_feedbacks.remove(&task_id).is_some();
     if outcome.status == "ok" {
         if let Some(check_report) = verification {
             instructions::set_task_verification(conn, &task_id, &check_report)?;
@@ -256,13 +261,12 @@ pub(super) fn apply_execute(
                          report_message_id = ?1, finished_at = NULL WHERE id = ?2",
                         params![report.id, task_id],
                     )?;
-                    let fresh_inst = instructions::get(conn, &instruction.id)?;
-                    let mut snap = load_snapshot(&fresh_inst.context_snapshot_json)?;
                     let feedback = format!("{VERIFY_GAP_MARKER}{}", format_gap_feedback(&check_report));
                     snap.rework_task = Some(task_id.clone());
                     snap.rework_feedback = Some(feedback.clone());
                     snap.rework_feedbacks.insert(task_id.clone(), feedback);
-                    save_snapshot(conn, &instruction.id, &snap)?;
+                    snap.requeued_in_wave.insert(task_id.clone());
+                    snap_dirty = true;
                     messages::insert(
                         conn,
                         &instruction.project_id,
@@ -271,9 +275,8 @@ pub(super) fn apply_execute(
                         "system",
                         &format!("任务「{}」客观产物核验未通过（{}），已自动退回成员补齐。", task.title, check_report.summary),
                     )?;
-                    bounced_by_verifier = true;
                 } else {
-                    instructions::finish_task(conn, &task_id, "failed", Some(report.id))?;
+                    instructions::finish_task_excluding(conn, &task_id, "failed", Some(report.id), &snap.requeued_in_wave)?;
                     messages::insert(
                         conn,
                         &instruction.project_id,
@@ -282,49 +285,69 @@ pub(super) fn apply_execute(
                         "system",
                         &format!("任务「{}」客观产物核验仍未通过且已达返工上限（{}），移交组长裁决。", task.title, check_report.summary),
                     )?;
-                    verification_exhausted = true;
+                    failed_this_task = true;
                 }
             }
         } else {
             instructions::finish_task(conn, &task_id, "done", Some(report.id))?;
         }
     } else {
-        instructions::finish_task(conn, &task_id, "failed", Some(report.id))?;
+        instructions::finish_task_excluding(conn, &task_id, "failed", Some(report.id), &snap.requeued_in_wave)?;
+        failed_this_task = true;
+    }
+    if failed_this_task && !snap.wave_failed {
+        snap.wave_failed = true;
+        snap_dirty = true;
+    }
+    if snap_dirty {
+        save_snapshot(conn, &instruction.id, &snap)?;
     }
     finish_run(conn, &run.id, outcome, &outcome.status)?;
     remember_agent(conn, run, agent, outcome)?;
-    // 并行执行波次里只要还有其他任务在跑，先等待同波次全部落库，再统一决定是否切入 review 或消费排队干预。
+    finish_execute_wave(conn, instruction)
+}
+
+/// 并行/串行执行波次的统一收口：只要同波次还有其他任务在跑，先等待全部落库，
+/// 再统一处理暂存受阻等待、波次内失败切 review、排队干预或继续下一波 execute。
+fn finish_execute_wave(conn: &Connection, instruction: &Instruction) -> AppResult<()> {
     if running_count(conn, &instruction.id)? > 0 {
         return Ok(());
     }
+    let fresh = instructions::get(conn, &instruction.id)?;
+    let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
+    if let Some(block_reason) = snap.pending_block_reason.take() {
+        snap.wave_failed = false;
+        save_snapshot(conn, &fresh.id, &snap)?;
+        return mark_waiting(conn, &fresh, &block_reason);
+    }
+    let wave_failed = snap.wave_failed;
     let pending: i64 = conn.query_row(
         "SELECT COUNT(*) FROM tasks WHERE instruction_id = ?1 AND batch_id = ?2 \
          AND superseded_by_task_id IS NULL AND status IN ('pending', 'running')",
-        params![instruction.id, instruction.current_batch],
+        params![fresh.id, fresh.current_batch],
         |row| row.get(0),
     )?;
-    let failed_in_batch: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM tasks WHERE instruction_id = ?1 AND batch_id = ?2 \
-         AND superseded_by_task_id IS NULL AND status = 'failed'",
-        params![instruction.id, instruction.current_batch],
-        |row| row.get(0),
-    )?;
-    let next_phase = if bounced_by_verifier && failed_in_batch == 0 {
-        "execute"
-    } else if pending == 0 || outcome.status != "ok" || verification_exhausted || failed_in_batch > 0 {
+    let next_phase = if wave_failed || pending == 0 {
         "review"
     } else {
         "execute"
     };
-    if has_queued(conn, &instruction.id)? {
-        ensure_resume_phase(conn, &instruction.id, next_phase)?;
-        let fresh = instructions::get(conn, &instruction.id)?;
+    if next_phase == "review" && (snap.wave_failed || !snap.requeued_in_wave.is_empty()) {
+        snap.wave_failed = false;
+        snap.requeued_in_wave.clear();
+        save_snapshot(conn, &fresh.id, &snap)?;
+    }
+    if has_queued(conn, &fresh.id)? {
+        ensure_resume_phase(conn, &fresh.id, next_phase)?;
+        let fresh = instructions::get(conn, &fresh.id)?;
         arm_next_input(conn, &fresh)?;
         return Ok(());
     }
     if next_phase == "review" {
-        set_phase(conn, &instruction.id, "review")?;
-        set_project_status(conn, &instruction.project_id, "discussing")?;
+        set_phase(conn, &fresh.id, "review")?;
+        set_project_status(conn, &fresh.project_id, "discussing")?;
+    } else {
+        set_project_status(conn, &fresh.project_id, "executing")?;
     }
     Ok(())
 }
@@ -345,17 +368,18 @@ pub(super) fn handle_denial(
         finish_run_with(conn, &run.id, outcome, "failed", &format!("权限受阻，已自动提权重跑：{}", denial.detail))?;
         // 任务回到待执行，由下一轮调度用高权限档重跑；同批其余任务保持待执行。
         conn.execute("UPDATE tasks SET status = 'pending' WHERE id = ?1", [&task.id])?;
-        let mut snapshot = load_snapshot(&instruction.context_snapshot_json)?;
-        snapshot.elevated_task = Some(task.id.clone());
-        snapshot.elevated_reason = Some(denial.detail.clone());
+        let fresh = instructions::get(conn, &instruction.id)?;
+        let mut snapshot = load_snapshot(&fresh.context_snapshot_json)?;
+        snapshot.active_rework_feedbacks.remove(&task.id);
+        snapshot.elevated_tasks.insert(task.id.clone(), denial.detail.clone());
+        snapshot.requeued_in_wave.insert(task.id.clone());
         save_snapshot(conn, &instruction.id, &snapshot)?;
         remember_agent(conn, run, agent, &ended)?;
         messages::insert(conn, &instruction.project_id, "system", None, "system", &format!(
             "任务「{}」因权限受阻，未完成：{}。已按项目的高权限设置，用最高权限自动重跑一次。",
             task.title, denial.detail
         ))?;
-        set_project_status(conn, &instruction.project_id, "executing")?;
-        return Ok(());
+        return finish_execute_wave(conn, instruction);
     }
     instructions::finish_task(conn, &task.id, "blocked", Some(report_id))?;
     finish_run_with(conn, &run.id, outcome, "failed", &format!("权限受阻：{}", denial.detail))?;
@@ -365,7 +389,19 @@ pub(super) fn handle_denial(
         "{reason}\n授权只对这一次重试有效：以最高权限重跑这个任务，完成后继续剩余任务。\
          也可以补充说明或放弃；已经改过的文件不会被自动撤销。"
     ))?;
-    mark_waiting(conn, instruction, &reason)
+    let fresh = instructions::get(conn, &instruction.id)?;
+    let mut snapshot = load_snapshot(&fresh.context_snapshot_json)?;
+    snapshot.active_rework_feedbacks.remove(&task.id);
+    if running_count(conn, &instruction.id)? > 0 {
+        // 同波次还有其他并行任务在跑：先暂存受阻原因，待最后一个并行任务落库后再转 waiting_user。
+        snapshot.pending_block_reason.get_or_insert(reason);
+        save_snapshot(conn, &instruction.id, &snapshot)?;
+        return Ok(());
+    }
+    let final_reason = snapshot.pending_block_reason.take().unwrap_or(reason);
+    snapshot.wave_failed = false;
+    save_snapshot(conn, &instruction.id, &snapshot)?;
+    mark_waiting(conn, &fresh, &final_reason)
 }
 
 /// 这条任务是否已经用过自动提权。用过再被拒就转人工，不无限重试。
@@ -430,11 +466,13 @@ pub(super) fn apply_mention(conn: &Connection, run: &RunRow, instruction: &Instr
     remember_agent(conn, run, agent, outcome)?;
     let fresh = instructions::get(conn, &instruction.id)?;
     let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
+    let note = format!("点名结果：{content}");
     snap.mention = None;
+    snap.intervention_note = Some(note.clone());
     save_snapshot(conn, &instruction.id, &snap)?;
     conn.execute(
         "UPDATE instructions SET phase = 'intervention', wait_reason = ?1, updated_at = ?2 WHERE id = ?3",
-        params![format!("点名结果：{content}"), now_ms(), instruction.id],
+        params![note, now_ms(), instruction.id],
     )?;
     set_project_status(conn, &instruction.project_id, "discussing")
 }

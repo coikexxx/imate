@@ -21,15 +21,32 @@ export function formatElapsed(startedAt: number, now: number): string {
   return `${mins}m ${String(rem).padStart(2, "0")}s`;
 }
 
-/** 合并一条实时活动事件，按 seq 去重排序并保留最近 6 条。 */
+/** 合并一条实时活动事件；若同 runId 的重试开启了更新的 startedAt 纪元则重置轨迹，否则按 seq 去重并按 (at, seq) 排序保留最近 6 条。 */
 export function mergeRunActivity(
   current: LiveRunActivity | undefined,
   event: RunActivityEvent,
 ): LiveRunActivity {
+  if (current && event.startedAt && current.startedAt) {
+    // 迟到的旧尝试事件不污染已重启的新尝试
+    if (event.startedAt < current.startedAt) return current;
+    // 退避重试重启了新的执行尝试（startedAt 更新），清空旧重试轨迹并从新起点累积
+    if (event.startedAt > current.startedAt) {
+      return {
+        projectId: event.projectId,
+        runId: event.runId,
+        agentId: event.agentId,
+        stage: event.stage || current.stage || "执行中",
+        startedAt: event.startedAt,
+        entries: [event.entry],
+      };
+    }
+  }
   const existing = current?.entries ?? [];
   const nextEntries = existing.some((item) => item.seq === event.entry.seq)
     ? existing
-    : [...existing, event.entry].sort((a, b) => a.seq - b.seq).slice(-MAX_LIVE_ENTRIES);
+    : [...existing, event.entry]
+        .sort((a, b) => a.at - b.at || a.seq - b.seq)
+        .slice(-MAX_LIVE_ENTRIES);
   return {
     projectId: event.projectId,
     runId: event.runId,

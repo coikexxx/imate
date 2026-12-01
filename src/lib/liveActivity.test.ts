@@ -49,4 +49,59 @@ describe("实时执行活动纯函数", () => {
     expect(view.headline).toBe("正在启动并思考…");
     expect(view.trail).toEqual([]);
   });
+
+  it("重试开启更新的 startedAt 时重置旧重试轨迹并正常接收第 2 次尝试事件", () => {
+    let state: LiveRunActivity | undefined;
+    state = mergeRunActivity(state, {
+      projectId: "p1",
+      runId: "r1",
+      agentId: "a1",
+      stage: "执行：写简报",
+      startedAt: 1_000,
+      entry: { seq: 1, kind: "tool", text: "读取文件：data.csv", at: 1_500 },
+    });
+    state = mergeRunActivity(state, {
+      projectId: "p1",
+      runId: "r1",
+      agentId: "a1",
+      stage: "执行：写简报",
+      startedAt: 1_000,
+      entry: { seq: 1001, kind: "retry", text: "网络波动，2s 后进行第 2 次尝试…", at: 3_000 },
+    });
+    expect(describeLiveRun(state).headline).toBe("网络波动，2s 后进行第 2 次尝试…");
+
+    // 第 2 次尝试携带更新的 startedAt，seq 重新从 1 开始
+    state = mergeRunActivity(state, {
+      projectId: "p1",
+      runId: "r1",
+      agentId: "a1",
+      stage: "执行：写简报（重试）",
+      startedAt: 5_500,
+      entry: { seq: 1, kind: "stage", text: "正在启动并思考…", at: 5_500 },
+    });
+    state = mergeRunActivity(state, {
+      projectId: "p1",
+      runId: "r1",
+      agentId: "a1",
+      stage: "执行：写简报（重试）",
+      startedAt: 5_500,
+      entry: { seq: 2, kind: "tool", text: "写入文件：docs/brief.md", at: 6_200 },
+    });
+    // 迟到的第 1 次尝试旧事件被忽略
+    state = mergeRunActivity(state, {
+      projectId: "p1",
+      runId: "r1",
+      agentId: "a1",
+      stage: "执行：写简报",
+      startedAt: 1_000,
+      entry: { seq: 1002, kind: "retry", text: "迟到旧重试", at: 9_000 },
+    });
+
+    expect(state.startedAt).toBe(5_500);
+    expect(state.stage).toBe("执行：写简报（重试）");
+    expect(state.entries.map((e) => e.seq)).toEqual([1, 2]);
+    const view = describeLiveRun(state);
+    expect(view.headline).toBe("写入文件：docs/brief.md");
+    expect(view.trail.map((e) => e.text)).toEqual(["正在启动并思考…"]);
+  });
 });

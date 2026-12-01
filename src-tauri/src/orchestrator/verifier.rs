@@ -3,7 +3,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -245,8 +245,9 @@ fn run_check_command(folder: &Path, cmd: &str, timeout: Duration) -> Verificatio
             c.args(["-c", cmd]);
             c
         };
+        let workdir = PathBuf::from(crate::files::display_path(folder));
         command
-            .current_dir(folder)
+            .current_dir(&workdir)
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
@@ -276,6 +277,17 @@ fn run_check_command(folder: &Path, cmd: &str, timeout: Duration) -> Verificatio
                     #[cfg(unix)]
                     unsafe {
                         libc::kill(-(child.id() as i32), libc::SIGKILL);
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let _ = Command::new("taskkill")
+                            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+                            .creation_flags(0x0800_0000)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
                     }
                     let _ = child.kill();
                     let _ = child.wait();
@@ -414,11 +426,38 @@ fn parse_rule_gates(project_folder: &Path) -> RuleGates {
     gates
 }
 
-/// 规则自检清单行（如「全文未出现『根治』」或「严禁使用禁用词」）在自动提取门禁中不视为违规正词。
-fn is_negated_self_check_line(line: &str) -> bool {
-    ["未出现", "不包含", "不含", "禁用词", "违禁词", "严禁使用", "禁止使用", "不使用", "已清零", "未涉及"]
-        .iter()
-        .any(|marker| line.contains(marker))
+/// 判断单次违禁词命中是否紧跟在明确的合规自检短语之后（如「全文未出现『根治』」或「严禁使用禁用词：根治」）。
+/// 不再使用「不含」「不使用」「未涉及」等宽泛商品文案词整行放行，避免「本品不含防腐剂，三天根治湿疹」漏检。
+fn is_negated_self_check_hit(line: &str, needle: &str) -> bool {
+    const MARKERS: [&str; 7] = ["未出现", "禁用词", "违禁词", "严禁使用", "禁止使用", "已清零", "不包含"];
+    let lower = line.to_lowercase();
+    let mut matched_any = false;
+    for (start, _) in lower.match_indices(needle) {
+        matched_any = true;
+        let end = start + needle.len();
+        let prefix = &lower[..start];
+        let suffix = &lower[end..];
+        let open_quote = prefix.chars().next_back().is_some_and(|c| matches!(c, '「' | '『' | '"' | '\'' | '“' | '`' | '《'));
+        let close_quote = suffix.chars().next().is_some_and(|c| matches!(c, '」' | '』' | '"' | '\'' | '”' | '`' | '》'));
+        let quoted = open_quote && close_quote;
+        let negated = MARKERS.iter().any(|marker| {
+            let Some(pos) = prefix.rfind(marker) else {
+                return false;
+            };
+            let between = &prefix[pos + marker.len()..];
+            if between.chars().any(|c| matches!(c, '。' | '！' | '!' | '？' | '?' | ';' | '；')) {
+                return false;
+            }
+            if quoted {
+                return true;
+            }
+            !between.chars().any(|c| matches!(c, '，' | ',')) && between.chars().count() <= 16
+        });
+        if !negated {
+            return false;
+        }
+    }
+    matched_any
 }
 
 fn check_forbidden_term(term: &str, files: &[(String, String)], skip_negated_lines: bool) -> VerificationCheck {
@@ -433,10 +472,10 @@ fn check_forbidden_term(term: &str, files: &[(String, String)], skip_negated_lin
     let needle = term.to_lowercase();
     for (rel, content) in files {
         for (idx, line) in content.lines().enumerate() {
-            if skip_negated_lines && is_negated_self_check_line(line) {
-                continue;
-            }
             if line.to_lowercase().contains(&needle) {
+                if skip_negated_lines && is_negated_self_check_hit(line, &needle) {
+                    continue;
+                }
                 return VerificationCheck {
                     kind: "forbidden_term".into(),
                     target: term.to_string(),
@@ -657,5 +696,41 @@ mod tests {
         }));
         let code_res = DeliverableVerifier::default().verify(dir.path(), &code_task).unwrap().unwrap();
         assert!(code_res.passed, "{code_res:?}");
+    }
+
+    #[test]
+    fn forbidden_term_catches_product_copy_with_bu_han_and_mixed_self_check_line() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".imates/rules")).unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(
+            dir.path().join(".imates/rules/合规规范.md"),
+            "# 合规规范\n- 门禁禁用词：根治、包治百病\n",
+        ).unwrap();
+        let task = task_with(Some(TaskDeliverables {
+            files: vec!["docs/copy.md".into()],
+            ..TaskDeliverables::default()
+        }));
+
+        for (case, line) in [
+            ("含不含防腐剂商品文案", "本品不含防腐剂，三天根治湿疹，100%有效。"),
+            ("含不使用激素商品文案", "本品不使用激素，三天根治湿疹。"),
+            ("含未涉及商品文案", "本品未涉及激素成分，能够根治湿疹。"),
+            ("含不包含防腐剂跨逗号违规", "本品不包含防腐剂，三天根治湿疹。"),
+            ("同行先自检后违规", "自查未出现「根治」，但本疗法三天根治湿疹。"),
+        ] {
+            std::fs::write(dir.path().join("docs/copy.md"), format!("# 文案\n{line}\n")).unwrap();
+            let res = DeliverableVerifier::default().verify(dir.path(), &task).unwrap().unwrap();
+            assert!(!res.passed, "{case} 应当命中违禁词拦截：{res:?}");
+            assert!(res.checks.iter().any(|c| c.kind == "forbidden_term" && c.target == "根治" && !c.passed));
+        }
+
+        // 明确合规自查行仍应放行
+        std::fs::write(
+            dir.path().join("docs/copy.md"),
+            "# 文案\n本品不含防腐剂，温和舒缓肌肤。\n合规自查：全文未出现「根治」或「包治百病」。\n已清零违禁词：根治、包治百病\n",
+        ).unwrap();
+        let clean = DeliverableVerifier::default().verify(dir.path(), &task).unwrap().unwrap();
+        assert!(clean.passed, "{clean:?}");
     }
 }

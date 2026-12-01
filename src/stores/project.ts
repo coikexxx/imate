@@ -41,6 +41,7 @@ interface ProjectState {
   registerRun: (projectId: string, runId: string, agentId: string, messageId: number) => void;
   applyEvent: <K extends keyof ProjectEventMap>(name: K, payload: ProjectEventMap[K]) => void;
   mergeHistory: (projectId: string, messages: Message[]) => void;
+  insertPlaceholderIfMissing: (projectId: string, message: Message) => void;
   setError: (error: string | null) => void;
   setSending: (sending: boolean) => void;
 }
@@ -68,7 +69,14 @@ export function createProjectStore() {
       changedFiles: [], filesTick: 0, rulesTick: 0, tasks: [] }),
     mergeHistory: (projectId, messages) => {
       if (projectId !== get().projectId) return;
-      set((state) => ({ messages: upsert(messages, state.messages) }));
+      set((state) => ({ messages: upsert(state.messages, messages) }));
+    },
+    insertPlaceholderIfMissing: (projectId, message) => {
+      if (projectId !== get().projectId) return;
+      set((state) => {
+        if (state.messages.some((m) => m.id === message.id)) return {};
+        return { messages: upsert(state.messages, [message]) };
+      });
     },
     hydrate: (projectId, history, runtime) => {
       if (projectId !== get().projectId) return;

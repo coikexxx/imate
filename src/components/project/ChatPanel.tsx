@@ -193,10 +193,13 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
   const visibleCleanup = projectMatches ? state.cleanupRequired : [];
   const lastRun = projectMatches ? state.lastRun : null;
   const runNotice = lastRun ? describeRunFinished(lastRun.status, lastRun.error) : null;
+  const hasStreamingText = visibleStreams.some(
+    (item) => !item.finished && !item.final && !item.superseded && item.text.trim().length > 0,
+  );
   const retryNotice = extractActiveRetryNotice(
     instruction,
     visibleMessages[visibleMessages.length - 1],
-    visibleStreams.some((item) => item.text.trim().length > 0),
+    hasStreamingText,
   );
   const hint = errorHint(lastRun?.error) ?? errorHint(state.error);
   const busy = projectMatches && (Boolean(state.activeRunId) || state.sending);
@@ -238,19 +241,17 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
       if (projectStore.getState().projectId !== projectId) return;
       projectStore.getState().applyEvent("message:new", { projectId, runId: result.runId, message: result.userMessage });
       if (result.agentMessageId > 0) {
-        projectStore.getState().mergeHistory(projectId, [
-          {
-            id: result.agentMessageId,
-            projectId,
-            senderType: "assistant",
-            senderAgentId: recipient.agent.id,
-            kind: "chat",
-            content: "",
-            round: null,
-            createdAt: Date.now(),
-            modelInfo: null,
-          },
-        ]);
+        projectStore.getState().insertPlaceholderIfMissing(projectId, {
+          id: result.agentMessageId,
+          projectId,
+          senderType: "assistant",
+          senderAgentId: recipient.agent.id,
+          kind: "chat",
+          content: "",
+          round: null,
+          createdAt: Date.now(),
+          modelInfo: null,
+        });
         projectStore.getState().registerRun(projectId, result.runId, recipient.agent.id, result.agentMessageId);
       }
       setInput("");
@@ -471,7 +472,7 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
         })}
 
         {visibleStreams
-          .filter((stream) => stream.messageId === null && !stream.final && Boolean(stream.text))
+          .filter((stream) => !stream.finished && !stream.superseded && stream.messageId === null && !stream.final && Boolean(stream.text))
           .map((stream) => (
             <article key={stream.runId} className="studio-message">
               <span

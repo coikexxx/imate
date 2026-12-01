@@ -150,11 +150,11 @@ fn paths_overlap(a: &str, b: &str) -> bool {
 
 /// 仅当任务指定了不同执行人、显式声明了非空交付文件、未携带可能竞争工作区的核验命令、
 /// 且不是单次提权任务时，才允许进入并行执行波次。
-fn parallel_file_set(task: &TaskRecord, elevated_task: Option<&str>) -> Option<Vec<String>> {
+fn parallel_file_set(task: &TaskRecord, snap: &StoredSnapshot) -> Option<Vec<String>> {
     if task.assignee_agent_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
         return None;
     }
-    if elevated_task == Some(task.id.as_str()) {
+    if snap.is_task_elevated(&task.id) {
         return None;
     }
     let deliverables = task.deliverables.as_ref()?;
@@ -170,11 +170,11 @@ fn parallel_file_set(task: &TaskRecord, elevated_task: Option<&str>) -> Option<V
     if files.is_empty() { None } else { Some(files) }
 }
 
-fn select_execute_wave(pending: Vec<TaskRecord>, elevated_task: Option<&str>, max_count: usize) -> Vec<TaskRecord> {
+fn select_execute_wave(pending: Vec<TaskRecord>, snap: &StoredSnapshot, max_count: usize) -> Vec<TaskRecord> {
     let mut iter = pending.into_iter();
     let Some(first) = iter.next() else { return Vec::new(); };
     let cap = max_count.clamp(1, MAX_PARALLEL_EXECUTE);
-    let Some(first_files) = parallel_file_set(&first, elevated_task) else {
+    let Some(first_files) = parallel_file_set(&first, snap) else {
         return vec![first];
     };
     let mut used_agents = std::collections::BTreeSet::new();
@@ -187,7 +187,7 @@ fn select_execute_wave(pending: Vec<TaskRecord>, elevated_task: Option<&str>, ma
         if selected.len() >= cap {
             break;
         }
-        let Some(cand_files) = parallel_file_set(&candidate, elevated_task) else {
+        let Some(cand_files) = parallel_file_set(&candidate, snap) else {
             continue;
         };
         let Some(assignee) = candidate.assignee_agent_id.clone() else {
@@ -209,6 +209,52 @@ fn select_execute_wave(pending: Vec<TaskRecord>, elevated_task: Option<&str>, ma
     selected
 }
 
+/// 为执行回合提示词追加交付契约、返工/核验缺口反馈与一次性提权说明；
+/// 正常调度与死会话 `rebuild_turn` 共用，避免重建后丢失约束或反馈。
+pub(super) fn append_execute_suffix(
+    prompt: &mut String,
+    task: &TaskRecord,
+    rework_feedback: Option<&str>,
+    elevated_reason: Option<&str>,
+) {
+    if let Some(deliverables) = task.deliverables.as_ref().filter(|d| !d.is_empty()) {
+        let mut lines = vec!["\n\n# 交付契约（提交后将自动核验）".to_string()];
+        if !deliverables.files.is_empty() {
+            lines.push(format!("- 必出非空文件：{}", deliverables.files.join("、")));
+        }
+        if !deliverables.required_headings.is_empty() {
+            lines.push(format!("- 必含章节/要点：{}", deliverables.required_headings.join("、")));
+        }
+        if !deliverables.criteria.is_empty() {
+            lines.push(format!("- 验收标准：{}", deliverables.criteria.join("；")));
+        }
+        if let Some(cmd) = deliverables.check_command.as_deref() {
+            lines.push(format!("- 核验命令：{cmd}"));
+        }
+        prompt.push_str(&lines.join("\n"));
+    }
+    if let Some(feedback) = rework_feedback.filter(|text| !text.trim().is_empty()) {
+        if let Some(gaps) = feedback.strip_prefix(super::outcome::VERIFY_GAP_MARKER) {
+            prompt.push_str(&format!(
+                "\n\n# 产物核验未通过\n上一回合提交未通过系统客观核验，请直接补齐以下缺口后再汇报：\n{}",
+                gaps.trim()
+            ));
+        } else {
+            prompt.push_str(&format!(
+                "\n\n# 返工意见\n组长验收打回了该任务，请按以下意见修改后再汇报：\n{}",
+                feedback.trim()
+            ));
+        }
+    }
+    if let Some(reason) = elevated_reason {
+        let reason = if reason.trim().is_empty() { "权限不足" } else { reason.trim() };
+        prompt.push_str(&format!(
+            "\n\n# 权限提权\n上一个回合因权限被拒：{reason}。本回合已按用户授权使用最高权限，请继续完成原任务；\
+             不要重复已经完成的部分，也不要把被拒的步骤当成已完成。"
+        ));
+    }
+}
+
 pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> AppResult<Vec<TurnSpec>> {
     let Some(batch_id) = instruction.current_batch.clone() else {
         set_phase(conn, &instruction.id, "review")?;
@@ -224,18 +270,24 @@ pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> 
     let mut stored = load_snapshot(&instruction.context_snapshot_json)?;
     let turn_limit = i64::from(instruction_limits(instruction)?.turns_per_instruction);
     let remaining_turns = (turn_limit - instruction.turn_count).max(1) as usize;
-    let selected = select_execute_wave(pending, stored.elevated_task.as_deref(), remaining_turns);
+    let selected = select_execute_wave(pending, &stored, remaining_turns);
     if !reserve(conn, instruction, selected.len() as i64)? {
         return Ok(Vec::new());
     }
 
     let mut snapshot_changed = false;
+    if stored.wave_failed || !stored.requeued_in_wave.is_empty() || stored.pending_block_reason.is_some() {
+        stored.wave_failed = false;
+        stored.requeued_in_wave.clear();
+        stored.pending_block_reason = None;
+        snapshot_changed = true;
+    }
     let mut specs = Vec::with_capacity(selected.len());
     for task in selected {
         conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?1", [&task.id])?;
         let assignee = agents::get(conn, task.assignee_agent_id.as_deref().unwrap_or(""))?;
-        let elevated = stored.elevated_task.as_deref() == Some(task.id.as_str());
-        let elevated_reason = if elevated { stored.elevated_reason.clone() } else { None };
+        // 只消费一次：这一回合无论成败，下次都不再自动提权。
+        let (elevated, elevated_reason) = stored.take_task_elevation(&task.id);
         let rework_feedback = stored.rework_feedbacks.remove(&task.id).or_else(|| {
             if stored.rework_task.as_deref() == Some(task.id.as_str()) {
                 stored.rework_feedback.clone()
@@ -244,16 +296,20 @@ pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> 
             }
         });
         if elevated {
-            // 只消费一次：这一回合无论成败，下次都不再自动提权。
-            stored.elevated_task = None;
-            stored.elevated_reason = None;
             snapshot_changed = true;
         }
-        if rework_feedback.is_some() {
+        if let Some(ref feedback) = rework_feedback {
             if stored.rework_task.as_deref() == Some(task.id.as_str()) {
                 stored.rework_task = None;
                 stored.rework_feedback = None;
             }
+            if !feedback.trim().is_empty() {
+                stored.active_rework_feedbacks.insert(task.id.clone(), feedback.clone());
+            } else {
+                stored.active_rework_feedbacks.remove(&task.id);
+            }
+            snapshot_changed = true;
+        } else if stored.active_rework_feedbacks.remove(&task.id).is_some() {
             snapshot_changed = true;
         }
         let mut prompt_agent = assignee.clone();
@@ -261,36 +317,12 @@ pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> 
             prompt_agent.session_id = None;
         }
         let (mut prompt, bound) = compose_prompt(conn, instruction, &prompt_agent, Stage::Execute, Some(&task), "", None)?;
-        if let Some(deliverables) = task.deliverables.as_ref().filter(|d| !d.is_empty()) {
-            let mut lines = vec!["\n\n# 交付契约（提交后将自动核验）".to_string()];
-            if !deliverables.files.is_empty() {
-                lines.push(format!("- 必出非空文件：{}", deliverables.files.join("、")));
-            }
-            if !deliverables.required_headings.is_empty() {
-                lines.push(format!("- 必含章节/要点：{}", deliverables.required_headings.join("、")));
-            }
-            if !deliverables.criteria.is_empty() {
-                lines.push(format!("- 验收标准：{}", deliverables.criteria.join("；")));
-            }
-            if let Some(cmd) = deliverables.check_command.as_deref() {
-                lines.push(format!("- 核验命令：{cmd}"));
-            }
-            prompt.push_str(&lines.join("\n"));
-        }
-        if let Some(feedback) = rework_feedback.as_deref().filter(|text| !text.trim().is_empty()) {
-            if let Some(gaps) = feedback.strip_prefix(super::outcome::VERIFY_GAP_MARKER) {
-                prompt.push_str(&format!("\n\n# 产物核验未通过\n上一回合提交未通过系统客观核验，请直接补齐以下缺口后再汇报：\n{}", gaps.trim()));
-            } else {
-                prompt.push_str(&format!("\n\n# 返工意见\n组长验收打回了该任务，请按以下意见修改后再汇报：\n{}", feedback.trim()));
-            }
-        }
-        if elevated {
-            prompt.push_str(&format!(
-                "\n\n# 权限提权\n上一个回合因权限被拒：{}。本回合已按用户授权使用最高权限，请继续完成原任务；\
-                 不要重复已经完成的部分，也不要把被拒的步骤当成已完成。",
-                elevated_reason.as_deref().unwrap_or("权限不足")
-            ));
-        }
+        append_execute_suffix(
+            &mut prompt,
+            &task,
+            rework_feedback.as_deref(),
+            if elevated { Some(elevated_reason.as_deref().unwrap_or("权限不足")) } else { None },
+        );
         let run_id = insert_run(conn, &assignee, "execute", &instruction.id, Some(&task.id), bound, elevated)?;
         let mut turn = spec(run_id, assignee.id, &instruction.id, Some(task.id), "execute", prompt, bound, elevated);
         turn.stage_label = stage_label_for(Stage::Execute, false, Some(&task.title));
@@ -402,11 +434,17 @@ pub(super) fn compose_prompt(
     let fresh = crate::store::runs::resumable_session(conn, agent, mode)?.is_none();
     let rounds = instruction.discuss_rounds.max(0) as u32;
     let guard = instruction_limits(instruction)?;
+    let stored_snap = load_snapshot(&instruction.context_snapshot_json)?;
     let peer_review = stage == Stage::Discuss
         && matches!(
-            load_snapshot(&instruction.context_snapshot_json)?.pending,
+            stored_snap.pending,
             Some(StoredPending::Discuss { ref return_phase, .. }) if return_phase == "review"
         );
+    let intervention_note = stored_snap
+        .intervention_note
+        .as_deref()
+        .or(instruction.wait_reason.as_deref())
+        .unwrap_or("");
     let snapshot = TeamSnapshot {
         message_bound: bound,
         rules_version: &rules_version,
@@ -426,7 +464,7 @@ pub(super) fn compose_prompt(
         decision: decision.as_deref(),
         tasks: &briefs,
         current_task: current_brief,
-        intervention_note: instruction.wait_reason.as_deref().unwrap_or(""),
+        intervention_note,
         recovery: fresh,
         fresh_session: fresh,
         peer_review,

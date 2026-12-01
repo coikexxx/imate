@@ -44,6 +44,7 @@ impl PiAdapter {
     }
 
     pub fn with_environment(mut self, resolved: &ResolvedCli) -> Self {
+        self.program = resolved.program.clone();
         self.path_env = Some(resolved.path_env.clone());
         self
     }
@@ -308,5 +309,25 @@ mod tests {
         let resume = feed(include_str!("../../tests/fixtures/pi/resume.jsonl"), RunMode::Discuss);
         assert!(resume.iter().any(|e| matches!(e, AgentEvent::TurnCompleted { final_text, usage: Some(u) }
             if final_text == "hello.txt" && u.input_tokens == Some(76) && u.cache_read_input_tokens == Some(1152))));
+    }
+
+    #[test]
+    fn with_environment_uses_resolved_program() {
+        let resolved = ResolvedCli {
+            info: CliInfo {
+                id: "pi".into(), label: "Pi".into(), installed: true, supported: true,
+                path: Some("/custom/bin/pi".into()), version: Some("1.5.1".into()),
+            },
+            program: PathBuf::from("/custom/bin/pi"),
+            path_env: OsString::from("/custom/bin"),
+            environment_source: cli_registry::EnvironmentSource::Process,
+        };
+        let adapter = PiAdapter::new("pi".into(), RunMode::Discuss).with_environment(&resolved);
+        let req = TurnRequest {
+            prompt: "hi".into(), session_id: None, cwd: ".".into(), mode: RunMode::Discuss, model: None,
+        };
+        let spec = adapter.build_command(&req);
+        assert_eq!(spec.program, PathBuf::from("/custom/bin/pi"), "with_environment 必须同步 resolved.program");
+        assert_eq!(spec.path_env, Some(OsString::from("/custom/bin")));
     }
 }

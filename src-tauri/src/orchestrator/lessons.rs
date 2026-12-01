@@ -95,12 +95,12 @@ pub fn extract_project_lessons(conn: &Connection, project_id: &str) -> AppResult
     // 2. 提取客观门禁自动打回系统消息（零 Token 捕获漏章节 / 违禁词 / 命令失败）
     let mut gate_stmt = conn.prepare(
         "SELECT content FROM messages \
-         WHERE project_id = ?1 AND sender_type = 'system' AND created_at >= ?2 \
-         AND content LIKE '%客观产物核验未通过%' \
-         ORDER BY created_at ASC",
+         WHERE project_id = ?1 AND sender_type = 'system' AND id > ?2 \
+         AND (content LIKE '%客观产物核验未通过%' OR content LIKE '%客观产物核验仍未通过%') \
+         ORDER BY id ASC",
     )?;
     let gate_msgs: Vec<String> = gate_stmt
-        .query_map(rusqlite::params![project_id, inst.created_at], |row| row.get(0))?
+        .query_map(rusqlite::params![project_id, inst.source_message_id], |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
     for msg in gate_msgs {
         let short = compact_text(&msg, 180);
@@ -216,5 +216,44 @@ mod tests {
         assert!(report.instruction_id.is_none());
         assert!(report.lessons.is_empty());
         assert!(report.suggested_markdown.is_empty());
+    }
+
+    #[test]
+    fn scopes_gate_messages_by_source_message_id_and_captures_still_failed() {
+        let conn = open_in_memory().unwrap();
+        let project = projects::create(&conn, "合规项目", "", "/tmp/comp").unwrap();
+        // 旧指令与同毫秒内产生的旧门禁消息
+        let old_src = messages::insert(&conn, &project.id, "user", None, "instruction", "旧指令").unwrap();
+        let _old_inst = instructions::insert_instruction(&conn, &project.id, old_src.id, "team", None, "review").unwrap();
+        messages::insert(
+            &conn,
+            &project.id,
+            "system",
+            None,
+            "system",
+            "任务「旧任务」客观产物核验未通过（旧缺口），已自动退回成员补齐。",
+        )
+        .unwrap();
+        conn.execute("UPDATE instructions SET status = 'completed'", []).unwrap();
+
+        // 新指令（可能与旧消息同毫秒 created_at，但 source_message_id 严格更大）
+        let new_src = messages::insert(&conn, &project.id, "user", None, "instruction", "新指令").unwrap();
+        let new_inst = instructions::insert_instruction(&conn, &project.id, new_src.id, "team", None, "review").unwrap();
+        messages::insert(
+            &conn,
+            &project.id,
+            "system",
+            None,
+            "system",
+            "任务「新任务」客观产物核验仍未通过且已达返工上限（缺少免责声明），移交组长裁决。",
+        )
+        .unwrap();
+
+        let report = extract_project_lessons(&conn, &project.id).unwrap();
+        assert_eq!(report.instruction_id.as_deref(), Some(new_inst.id.as_str()));
+        assert_eq!(report.lessons.len(), 1);
+        assert_eq!(report.lessons[0].source, "门禁打回");
+        assert!(report.lessons[0].clause.contains("新任务"));
+        assert!(!report.lessons[0].clause.contains("旧任务"));
     }
 }

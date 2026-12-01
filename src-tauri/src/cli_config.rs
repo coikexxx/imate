@@ -168,16 +168,35 @@ fn local_default_model_with(cli_id: &str, env: &dyn Fn(&str) -> Option<String>) 
             let text = std::fs::read_to_string(dir.join("config.toml")).ok()?;
             let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
             let value: toml::Value = toml::from_str(clean).ok()?;
-            value.get("model")
+            let profile_model = value
+                .get("profile")
                 .and_then(toml::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .and_then(|profile| {
+                    value
+                        .get("profiles")
+                        .and_then(|profiles| profiles.get(profile))
+                        .and_then(|entry| entry.get("model"))
+                        .and_then(toml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            profile_model
+                .or_else(|| {
+                    value
+                        .get("model")
+                        .and_then(toml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
                 .map(str::to_string)
         }
         "antigravity" => {
             let path = home?.join(".gemini").join("antigravity-cli").join("settings.json");
             let text = std::fs::read_to_string(path).ok()?;
-            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let value: serde_json::Value = serde_json::from_str(clean).ok()?;
             value.get("model")
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
@@ -966,5 +985,42 @@ mod tests {
         };
         assert_eq!(local_default_model_with("codex", &env_override).as_deref(), Some("custom-codex"));
         assert_eq!(audit_requested_model("codex", Some(" explicit-model ")).as_deref(), Some("explicit-model"));
+
+        // Codex 激活 profile 优先读取 profiles.<name>.model，缺失时回退顶层 model
+        let profiled = tempfile::tempdir().unwrap();
+        std::fs::write(
+            profiled.path().join("config.toml"),
+            "model = \"gpt-base\"\nprofile = \"work\"\n[profiles.work]\nmodel = \"gpt-work\"\n",
+        )
+        .unwrap();
+        let profiled_str = profiled.path().to_string_lossy().to_string();
+        let env_profile = move |key: &str| match key {
+            "CODEX_HOME" => Some(profiled_str.clone()),
+            _ => None,
+        };
+        assert_eq!(local_default_model_with("codex", &env_profile).as_deref(), Some("gpt-work"));
+
+        std::fs::write(
+            profiled.path().join("config.toml"),
+            "model = \"gpt-base\"\nprofile = \"empty_profile\"\n[profiles.empty_profile]\nreasoning_effort = \"low\"\n",
+        )
+        .unwrap();
+        assert_eq!(local_default_model_with("codex", &env_profile).as_deref(), Some("gpt-base"));
+
+        // Antigravity settings.json 带 UTF-8 BOM 也能正确读取
+        let bom_home = tempfile::tempdir().unwrap();
+        let bom_agy = bom_home.path().join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&bom_agy).unwrap();
+        std::fs::write(
+            bom_agy.join("settings.json"),
+            "\u{feff}{\"model\":\"Gemini 4 Bom\"}",
+        )
+        .unwrap();
+        let bom_str = bom_home.path().to_string_lossy().to_string();
+        let env_bom = move |key: &str| match key {
+            "HOME" => Some(bom_str.clone()),
+            _ => None,
+        };
+        assert_eq!(local_default_model_with("antigravity", &env_bom).as_deref(), Some("Gemini 4 Bom"));
     }
 }

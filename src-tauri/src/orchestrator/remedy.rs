@@ -6,7 +6,7 @@ use crate::store::agents::{self, Agent};
 use crate::store::instructions::{self, Instruction};
 use crate::store::messages;
 use super::prompts::Stage;
-use super::scheduler::{compose_mention, compose_prompt};
+use super::scheduler::{append_execute_suffix, compose_mention, compose_prompt};
 use super::state::*;
 
 /// 自动补救过的 run 用这个前缀标在 error 里。会话重建和协议纠错按各自前缀区分。
@@ -58,11 +58,31 @@ pub fn rebuild_turn(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Ap
         return Ok(None);
     }
     let tx = conn.unchecked_transaction()?;
-    // 到了回合上限时 reserve 会把指令置为等待用户；这时不重建，让调用方按普通失败记录。
+    let instruction = instructions::get(&tx, &run.instruction_id)?;
+    let limit = i64::from(instruction_limits(&instruction)?.turns_per_instruction);
+    // 已到回合上限时直接放弃重建且不修改 instructions.status，交由调用方按原失败正常落库，避免污染同波次并行任务。
+    if instruction.turn_count + 1 > limit {
+        return Ok(None);
+    }
     if !reserve(&tx, &instruction, 1)? {
         tx.commit()?;
         return Ok(None);
     }
+    // 必须在写入 SESSION_REMEDY 之前读取真实被拒原因，避免把自动补救文案误当成权限受阻原因。
+    let pre_remedy_denial = if run.mode == "execute" && run.elevated {
+        if let Some(task_id) = run.task_id.as_deref() {
+            latest_task_error(&tx, task_id)?.map(|text| {
+                text.strip_prefix("权限受阻，已自动提权重跑：")
+                    .or_else(|| text.strip_prefix("权限受阻："))
+                    .unwrap_or(&text)
+                    .to_string()
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     finish_run_with(&tx, run_id, outcome, "failed", SESSION_REMEDY)?;
     agents::set_session(&tx, &agent.id, None)?;
     let agent = agents::get(&tx, &agent.id)?;
@@ -70,16 +90,15 @@ pub fn rebuild_turn(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Ap
         match run.task_id.as_deref() {
             Some(task_id) => {
                 let task = instructions::get_task(&tx, task_id)?;
+                let snap = load_snapshot(&instruction.context_snapshot_json)?;
+                let rework_feedback = snap.active_rework_feedbacks.get(&task.id).map(String::as_str);
                 let (mut prompt, bound) = compose_prompt(&tx, &instruction, &agent, Stage::Execute, Some(&task), "", None)?;
-                if run.elevated {
-                    let reason = latest_task_error(&tx, &task.id)?
-                        .map(|text| text.strip_prefix("权限受阻：").unwrap_or(&text).to_string());
-                    prompt.push_str(&format!(
-                        "\n\n# 权限提权\n上一个回合因权限被拒：{}。本回合已按用户授权使用最高权限，请继续完成原任务；\
-                         不要重复已经完成的部分，也不要把被拒的步骤当成已完成。",
-                        reason.as_deref().unwrap_or("权限不足")
-                    ));
-                }
+                append_execute_suffix(
+                    &mut prompt,
+                    &task,
+                    rework_feedback,
+                    if run.elevated { Some(pre_remedy_denial.as_deref().unwrap_or("权限不足")) } else { None },
+                );
                 (prompt, bound)
             }
             None => {

@@ -79,18 +79,26 @@ export function formatWorkspacePaths(content: string, folderPath?: string | null
   const roots = workspaceRoots(folderPath);
   if (roots.length === 0) return content;
 
-  // 1. 折叠 Markdown 链接：[label](file:///.../rel) 或 [label](/abs/.../rel)
-  let next = content.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, label: string, target: string) => {
-    const rel = extractRelativePath(target, roots);
-    if (!rel) return full;
-    return formatLinkReplacement(label, rel);
-  });
+  // 1. 折叠 Markdown 链接：[label](file:///.../rel) 或 [label](/abs/.../rel)，支持 URL 中单层平衡括号
+  let next = content.replace(
+    /\[([^\]]+)\]\((?!\))([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)/g,
+    (full, label: string, target: string) => {
+      const rel = extractRelativePath(target, roots);
+      if (!rel) return full;
+      return formatLinkReplacement(label, rel);
+    },
+  );
 
-  // 2. 折叠裸露的 file:// 工作区路径（排除紧跟在 Markdown 括号中已处理过的）
-  next = next.replace(/file:\/\/[^\s)\]>，。；、]+/gi, (rawUrl) => {
-    const rel = extractRelativePath(rawUrl, roots);
-    return rel ? `\`${rel}\`` : rawUrl;
-  });
+  // 2. 折叠裸露或反引号包裹的 file:// 工作区路径（不吞掉反引号、中文右括号、书名号与引号，也不产生双重反引号）
+  next = next.replace(
+    /(`)?(file:\/\/[^\s)\]>，。；、`）】》"']+)(`)?/gi,
+    (full, openTick: string | undefined, rawUrl: string, closeTick: string | undefined) => {
+      const rel = extractRelativePath(rawUrl, roots);
+      if (!rel) return full;
+      if (openTick && closeTick) return `\`${rel}\``;
+      return `${openTick ?? ""}\`${rel}\`${closeTick ?? ""}`;
+    },
+  );
 
   return next;
 }

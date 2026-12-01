@@ -45,7 +45,9 @@ fn tool_summary(name: &str, block: &Value) -> String {
 fn describe_tool(name: &str, input: &Value) -> String {
     let command = input["command"].as_str().map(str::trim).filter(|text| !text.is_empty());
     let path = input["file_path"].as_str().or_else(|| input["notebook_path"].as_str());
-    let target = command.map(|text| format!("命令 {text}")).or_else(|| path.map(|text| format!("文件 {text}")));
+    let target = command
+        .map(super::sanitize_command_summary)
+        .or_else(|| path.map(|text| format!("文件 {text}")));
     match target {
         Some(target) => {
             let flat = target.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -228,6 +230,21 @@ mod tests {
         }).expect("result 里的拒绝也要兜底");
         assert!(denial.contains("npm --version") && denial.contains("命令需要批准"), "{denial}");
         assert!(events.iter().any(|event| matches!(event, AgentEvent::TurnCompleted { .. })));
+    }
+
+    #[test]
+    fn denial_detail_redacts_secrets_in_denied_command() {
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","permission_denials":[{"tool_name":"Bash","tool_input":{"command":"curl -H \"X-Api-Key: claude_secret_999\" https://u:p@api.test/v1?api_key=leak888"}}]}"#;
+        let mut adapter = ClaudeAdapter::new("claude".into(), RunMode::Execute);
+        let events = adapter.parse_line(line);
+        let denial = events.iter().find_map(|event| match event {
+            AgentEvent::ToolDenied { detail, .. } => Some(detail.as_str()),
+            _ => None,
+        }).expect("应回报脱敏后的拒绝明细");
+        assert!(!denial.contains("claude_secret_999"), "{denial}");
+        assert!(!denial.contains("u:p@"), "{denial}");
+        assert!(!denial.contains("leak888"), "{denial}");
+        assert!(denial.contains("***"), "{denial}");
     }
 
     #[test]

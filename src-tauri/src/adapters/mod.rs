@@ -133,7 +133,8 @@ fn unwrap_shell_command(raw: &str) -> String {
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect::<String>();
     let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = flat.to_lowercase();
+    // 必须使用 ASCII 大小写转换，避免 'İ'(U+0130)/'K'(U+212A) 等字符改变字节长度导致切片越界 panic。
+    let lower = flat.to_ascii_lowercase();
 
     for flag in [" -command ", " -lc ", " -c ", " /c "] {
         if let Some(pos) = lower.find(flag) {
@@ -170,6 +171,92 @@ fn looks_secret_value(token: &str) -> bool {
         .any(|prefix| lower.starts_with(prefix))
 }
 
+fn is_valid_url_scheme(scheme: &str) -> bool {
+    !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn redact_query_params(segment: &str) -> String {
+    segment
+        .split('&')
+        .map(|part| {
+            if let Some((k, v)) = part.split_once('=') {
+                if looks_secret_key(k) || looks_secret_value(v) {
+                    return format!("{k}=***");
+                }
+            }
+            part.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// 脱敏 URL 中的 userinfo（`user:pass@` -> `***@`）及查询串/锚点里的敏感键值参数。
+fn sanitize_url_token(token: &str) -> Option<String> {
+    let (quote_l, inner, quote_r) = if token.len() >= 2
+        && ((token.starts_with('\'') && token.ends_with('\''))
+            || (token.starts_with('"') && token.ends_with('"')))
+    {
+        (&token[..1], &token[1..token.len() - 1], &token[token.len() - 1..])
+    } else {
+        ("", token, "")
+    };
+    let (scheme, rest) = inner.split_once("://")?;
+    if !is_valid_url_scheme(scheme) {
+        return None;
+    }
+    let (before_frag, frag_opt) = match rest.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (rest, None),
+    };
+    let (before_query, query_opt) = match before_frag.split_once('?') {
+        Some((before, query)) => (before, Some(query)),
+        None => (before_frag, None),
+    };
+    let (authority, path) = match before_query.find('/') {
+        Some(idx) => (&before_query[..idx], &before_query[idx..]),
+        None => (before_query, ""),
+    };
+    let new_authority = match authority.rfind('@') {
+        Some(at) => format!("***@{}", &authority[at + 1..]),
+        None => authority.to_string(),
+    };
+    let mut result = format!("{quote_l}{scheme}://{new_authority}{path}");
+    if let Some(query) = query_opt {
+        result.push('?');
+        result.push_str(&redact_query_params(query));
+    }
+    if let Some(frag) = frag_opt {
+        result.push('#');
+        if frag.contains('=') {
+            result.push_str(&redact_query_params(frag));
+        } else {
+            result.push_str(frag);
+        }
+    }
+    result.push_str(quote_r);
+    Some(result)
+}
+
+/// 剥离 URL 的 `?query` 与 `userinfo@`，避免联网检索摘要泄漏凭据。
+fn strip_url_userinfo_and_query(raw: &str) -> String {
+    let clean = raw.split('?').next().unwrap_or(raw);
+    if let Some((scheme, rest)) = clean.split_once("://") {
+        if is_valid_url_scheme(scheme) {
+            let (authority, path) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, ""),
+            };
+            if let Some(at) = authority.rfind('@') {
+                return format!("{scheme}://{}{path}", &authority[at + 1..]);
+            }
+        }
+    }
+    clean.to_string()
+}
+
 /// 生成面向界面的脱敏短命令摘要：剥壳、截断 heredoc 正文、屏蔽密钥/令牌参数、限长 72 字。
 pub(crate) fn sanitize_command_summary(raw: &str) -> String {
     let inner = unwrap_shell_command(raw);
@@ -186,27 +273,52 @@ pub(crate) fn sanitize_command_summary(raw: &str) -> String {
     let mut redact_next = false;
     for token in tokens {
         if redact_next {
+            let stripped = strip_wrapping_quotes(token).to_ascii_lowercase();
+            if matches!(stripped.as_str(), "bearer" | "basic") {
+                out.push(token.to_string());
+                continue;
+            }
             out.push("***".to_string());
             redact_next = false;
             continue;
         }
-        let lower = token.to_ascii_lowercase();
+        let lower = strip_wrapping_quotes(token).to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "--token" | "--api-key" | "--apikey" | "--secret" | "--password" | "--auth" | "bearer"
+            "--token" | "--api-key" | "--apikey" | "--secret" | "--password" | "--auth"
+                | "-u" | "--user" | "bearer" | "basic"
         ) {
             out.push(token.to_string());
             redact_next = true;
             continue;
         }
+        if let Some(redacted_url) = sanitize_url_token(token) {
+            out.push(redacted_url);
+            continue;
+        }
         if let Some((left, right)) = token.split_once('=') {
-            if looks_secret_key(left) || looks_secret_value(right) {
+            let left_lower = strip_wrapping_quotes(left).to_ascii_lowercase();
+            if looks_secret_key(left)
+                || matches!(left_lower.as_str(), "-u" | "--user")
+                || looks_secret_value(right)
+            {
                 out.push(format!("{left}=***"));
+                continue;
+            }
+            if let Some(redacted_url) = sanitize_url_token(right) {
+                out.push(format!("{left}={redacted_url}"));
                 continue;
             }
         }
         if let Some((left, right)) = token.split_once(':') {
-            if looks_secret_key(left) && !right.is_empty() {
+            if looks_secret_key(left) {
+                if right.is_empty()
+                    || matches!(strip_wrapping_quotes(right).to_ascii_lowercase().as_str(), "bearer" | "basic")
+                {
+                    out.push(token.to_string());
+                    redact_next = true;
+                    continue;
+                }
                 out.push(format!("{left}:***"));
                 continue;
             }
@@ -297,8 +409,8 @@ pub(crate) fn format_tool_activity(tool_name: &str, input: &serde_json::Value) -
     }
     if matches!(lower.as_str(), "websearch" | "web_search" | "webfetch" | "web_fetch" | "fetch") {
         if let Some(q) = query {
-            let clean = q.split('?').next().unwrap_or(q);
-            return format!("联网检索：{}", truncate_chars(clean, 56));
+            let clean = strip_url_userinfo_and_query(q);
+            return format!("联网检索：{}", truncate_chars(&clean, 56));
         }
         return "联网检索".into();
     }
@@ -448,5 +560,52 @@ mod tests {
             format_tool_activity("web_search", &serde_json::json!({"query": "https://example.com/docs?token=secret"})),
             "联网检索：https://example.com/docs"
         );
+        assert_eq!(
+            format_tool_activity("web_fetch", &serde_json::json!({"url": "https://alice:s3cr3t@example.com/private?key=abc"})),
+            "联网检索：https://example.com/private"
+        );
+    }
+
+    #[test]
+    fn unwrap_shell_command_handles_unicode_case_length_changes_without_panic() {
+        // U+0130 ('İ') 转小写后字节数变长，U+212A ('K') 转小写后字节数变短，均不得 panic
+        assert_eq!(unwrap_shell_command("\u{0130}bash -c 'echo hi'"), "echo hi");
+        assert_eq!(unwrap_shell_command("\u{212A}sh -c 'echo ok'"), "echo ok");
+        assert_eq!(unwrap_shell_command("bash \u{0130}\u{212A} -c 'ls -la'"), "ls -la");
+        assert!(sanitize_command_summary("\u{0130}\u{212A}bash -c 'echo ok'").contains("echo ok"));
+    }
+
+    #[test]
+    fn sanitize_command_blocks_header_basic_user_and_url_redaction_bypasses() {
+        // 1. 冒号后空值（如 "X-Api-Key:" / "Cookie:" 后跟空格与值）必须脱敏下一个 token
+        let header_cmd = r#"curl -H "X-Api-Key: topsecretkey" -H "Cookie: sid_987654" https://api.example.com"#;
+        let out = sanitize_command_summary(header_cmd);
+        assert!(!out.contains("topsecretkey"), "{out}");
+        assert!(!out.contains("sid_987654"), "{out}");
+
+        // Authorization: Basic / Bearer 后跟凭据
+        let basic_cmd = r#"curl -H "Authorization: Basic dXNlcjpwYXNz" https://api.example.com"#;
+        let out = sanitize_command_summary(basic_cmd);
+        assert!(out.contains("Basic ***"), "{out}");
+        assert!(!out.contains("dXNlcjpwYXNz"), "{out}");
+
+        // 2. -u / --user / --user=u:p / -u=u:p
+        for cmd in [
+            "curl -u alice:pw1234 https://api.example.com",
+            "curl --user alice:pw1234 https://api.example.com",
+            "curl --user=alice:pw1234 https://api.example.com",
+            "curl -u=alice:pw1234 https://api.example.com",
+        ] {
+            let out = sanitize_command_summary(cmd);
+            assert!(!out.contains("pw1234"), "{cmd} => {out}");
+            assert!(!out.contains("alice:pw1234"), "{cmd} => {out}");
+            assert!(out.contains("***"), "{cmd} => {out}");
+        }
+
+        // 3. URL userinfo 与 & 分隔的敏感查询参数
+        let url_cmd = "curl https://user:pass123@host.io/v1?foo=1&api_key=sec999&bar=2";
+        let out = sanitize_command_summary(url_cmd);
+        assert_eq!(out, "运行命令：curl https://***@host.io/v1?foo=1&api_key=***&bar=2");
+        assert!(!out.contains("pass123") && !out.contains("sec999"), "{out}");
     }
 }
