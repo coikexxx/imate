@@ -67,11 +67,36 @@ pub static SANDBOX: PermissionProfile = PermissionProfile {
     ],
 };
 
+pub static PI: PermissionProfile = PermissionProfile {
+    default_execute: "read,edit,write,bash",
+    discuss: "read",
+    elevated: "read,edit,write,bash",
+    options: &[
+        option("read", "仅只读"),
+        option("read,edit,write", "仅文件读写（无命令）"),
+        option("read,edit,write,bash", "完整读写与命令"),
+    ],
+};
+
+pub static ANTIGRAVITY: PermissionProfile = PermissionProfile {
+    default_execute: "accept-edits",
+    discuss: "plan",
+    elevated: "bypass",
+    options: &[
+        option("plan", "仅规划"),
+        option("accept-edits", "自动接受文件编辑"),
+        option("sandbox", "沙箱终端与编辑"),
+        option("bypass", "跳过全部审批"),
+    ],
+};
+
 pub fn profile(cli: &str) -> Option<&'static PermissionProfile> {
     match cli {
         "claude" => Some(&CLAUDE),
         "grok" => Some(&GROK),
         "codex" | "dsh" => Some(&SANDBOX),
+        "pi" => Some(&PI),
+        "antigravity" => Some(&ANTIGRAVITY),
         _ => None,
     }
 }
@@ -114,7 +139,7 @@ mod tests {
 
     #[test]
     fn execution_permission_choices_match_each_cli_and_reject_other_values() {
-        for cli in ["claude", "grok", "codex", "dsh"] {
+        for cli in ["claude", "grok", "codex", "dsh", "pi", "antigravity"] {
             let profile = profile(cli).unwrap();
             assert!(profile.options.iter().any(|option| option.id == profile.default_execute));
             for option in profile.options {
@@ -127,5 +152,7 @@ mod tests {
         assert!(normalize("grok", Some("auto")).is_err());
         assert!(normalize("claude", Some("workspace-write")).is_err());
         assert!(normalize("pi", Some("read-only")).is_err());
+        assert!(normalize("antigravity", Some("workspace-write")).is_err());
+        assert!(normalize("unknown-cli", Some("read-only")).is_err());
     }
 }

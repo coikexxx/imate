@@ -3,6 +3,8 @@ const LEVELS: Record<string, string[]> = {
   claude: ["low", "medium", "high", "xhigh", "max"],
   codex: ["low", "medium", "high", "xhigh", "max", "ultra"],
   grok: ["low", "medium", "high", "xhigh"],
+  pi: ["low", "medium", "high", "xhigh", "max"],
+  antigravity: ["low", "medium", "high", "xhigh", "max"],
 };
 
 export function supportsReasoningEffort(cli: string): boolean { return cli in LEVELS; }

@@ -7,7 +7,7 @@ use crate::error::{AppError, AppResult};
 /// claude `--effort`、grok `--reasoning-effort`、codex 的 `model_reasoning_effort` 配置项。
 pub fn levels(cli: &str) -> &'static [&'static str] {
     match cli {
-        "claude" => &["low", "medium", "high", "xhigh", "max"],
+        "claude" | "pi" | "antigravity" => &["low", "medium", "high", "xhigh", "max"],
         // codex 的档位随模型而异：模型目录里 max、ultra 几乎所有模型都有，none 只有个别模型有，这里不列。
         "codex" => &["low", "medium", "high", "xhigh", "max", "ultra"],
         "grok" => &["low", "medium", "high", "xhigh"],

@@ -5,6 +5,8 @@ describe("推理强度档位", () => {
   it("每个 CLI 只给自己支持的档位，Dsh 不在这里处理", () => {
     expect(reasoningLevels("claude")).toEqual(["low", "medium", "high", "xhigh", "max"]);
     expect(reasoningLevels("codex")).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(reasoningLevels("pi")).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(reasoningLevels("antigravity")).toEqual(["low", "medium", "high", "xhigh", "max"]);
     expect(reasoningLevels("grok")).not.toContain("max");
     expect(reasoningLevels("grok")).not.toContain("ultra");
     expect(supportsReasoningEffort("dsh")).toBe(false);

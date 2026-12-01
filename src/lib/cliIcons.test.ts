@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { cliIconInfo } from "./cliIcons";
 
-const ALL_IDS = ["claude", "codex", "grok", "dsh", "gemini", "opencode", "openclaw", "hermes", "cursor", "qwen", "copilot", "kimi"];
+const ALL_IDS = ["antigravity", "claude", "codex", "grok", "dsh", "gemini", "opencode", "openclaw", "hermes", "cursor", "qwen", "copilot", "kimi"];
 // 单色图标（SVG 里只有 currentColor），深色界面需要反相成白色
-const MONO_IDS = ["copilot", "cursor", "grok", "hermes", "opencode"];
+const MONO_IDS = ["antigravity", "copilot", "cursor", "grok", "hermes", "opencode"];
 
 describe("CLI 图标映射", () => {
   it("12 个有图标的 CLI 都能取到非空的图片地址", () => {

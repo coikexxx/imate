@@ -101,7 +101,7 @@ export function isDirty(saved: RuntimeSettings, form: SettingsForm): boolean {
 }
 
 /** 后端自动选择的顺序。 */
-const AUTO_ORDER = ["claude", "codex", "grok", "dsh"];
+const AUTO_ORDER = ["claude", "codex", "grok", "dsh", "pi", "antigravity"];
 
 function status(cli: CliInfo, configs: CliConfig[] | null): { installed: boolean; enabled: boolean | null; text: string } {
   const config = configs?.find((item) => item.id === cli.id);

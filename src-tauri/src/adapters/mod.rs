@@ -1,7 +1,9 @@
+pub mod antigravity;
 pub mod dsh;
 pub mod grok;
 pub mod codex;
 pub mod claude;
+pub mod pi;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
@@ -248,11 +250,11 @@ fn first_str<'a>(value: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str>
 /// 将各 CLI 适配器的工具调用归一为面向界面的中文可读短摘要。
 pub(crate) fn format_tool_activity(tool_name: &str, input: &serde_json::Value) -> String {
     let lower = tool_name.trim().to_ascii_lowercase();
-    let path = first_str(input, &["file_path", "path", "notebook_path", "target_file", "filename"])
+    let path = first_str(input, &["file_path", "path", "Path", "notebook_path", "target_file", "TargetFile", "filename", "AbsolutePath"])
         .map(sanitize_path_summary)
         .filter(|s| !s.is_empty());
-    let cmd = first_str(input, &["command", "cmd", "script"]);
-    let query = first_str(input, &["query", "pattern", "q", "url"]);
+    let cmd = first_str(input, &["command", "CommandLine", "cmd", "script"]);
+    let query = first_str(input, &["query", "Query", "pattern", "Pattern", "q", "url", "Url"]);
 
     if matches!(
         lower.as_str(),

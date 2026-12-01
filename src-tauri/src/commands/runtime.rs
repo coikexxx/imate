@@ -472,6 +472,8 @@ pub fn make_adapter(cli: &crate::cli_registry::ResolvedCli, mode: RunMode, basel
         "codex" => Ok(Box::new(crate::adapters::codex::CodexAdapter::new(cli.program.clone(), mode, baseline).with_environment(cli))),
         "grok" => Ok(Box::new(crate::adapters::grok::GrokAdapter::new(cli.program.clone(), mode).with_environment(cli))),
         "dsh" => Ok(Box::new(crate::adapters::dsh::DshAdapter::new(cli.program.clone(), mode).with_environment(cli))),
+        "pi" => Ok(Box::new(crate::adapters::pi::PiAdapter::new(cli.program.clone(), mode).with_environment(cli))),
+        "antigravity" => Ok(Box::new(crate::adapters::antigravity::AntigravityAdapter::new(cli.program.clone(), mode).with_environment(cli))),
         id => Err(AppError::Invalid(format!("CLI {id} 尚未接入，请选择已接入的 CLI"))),
     }
 }

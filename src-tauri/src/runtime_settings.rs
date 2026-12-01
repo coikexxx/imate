@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn unknown_or_unsupported_assistant_cli_is_rejected() {
         let conn = open_in_memory().unwrap();
-        for id in ["gemini", "pi", "  claude-code  "] {
+        for id in ["gemini", "unknown-cli", "  claude-code  "] {
             let error = save(&conn, &RuntimeSettings { assistant_cli: Some(id.into()), limits: RuntimeLimits::default() }).unwrap_err();
             assert!(matches!(error, AppError::Invalid(_)), "{id}：{error}");
             assert_eq!(stored(&conn, ASSISTANT_CLI_KEY), None, "{id} 不应写入");
@@ -254,6 +254,11 @@ mod tests {
         assert_eq!(saved.assistant_cli.as_deref(), Some("dsh"));
         assert_eq!(stored(&conn, ASSISTANT_CLI_KEY).as_deref(), Some("dsh"));
         assert_eq!(assistant_cli(&conn).unwrap().as_deref(), Some("dsh"));
+        for valid in ["pi", "antigravity"] {
+            let saved = save(&conn, &RuntimeSettings { assistant_cli: Some(valid.into()), limits: RuntimeLimits::default() }).unwrap();
+            assert_eq!(saved.assistant_cli.as_deref(), Some(valid));
+            assert_eq!(assistant_cli(&conn).unwrap().as_deref(), Some(valid));
+        }
     }
 
     #[test]

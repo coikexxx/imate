@@ -769,12 +769,12 @@ mod integration_tests {
             program: "/bin/test".into(), path_env: "/bin".into(),
             environment_source: crate::cli_registry::EnvironmentSource::Process,
         };
-        for id in ["claude", "codex", "grok", "dsh"] {
+        for id in ["claude", "codex", "grok", "dsh", "pi", "antigravity"] {
             let adapter = super::make_adapter(&resolved(id), RunMode::Discuss, None).unwrap();
             assert_eq!(adapter.id(), id);
         }
-        let rejected = super::make_adapter(&resolved("pi"), RunMode::Discuss, None).err().unwrap();
-        assert!(matches!(rejected, AppError::Invalid(message) if message == "CLI pi 尚未接入，请选择已接入的 CLI"));
+        let rejected = super::make_adapter(&resolved("gemini"), RunMode::Discuss, None).err().unwrap();
+        assert!(matches!(rejected, AppError::Invalid(message) if message == "CLI gemini 尚未接入，请选择已接入的 CLI"));
     }
 
     #[test]

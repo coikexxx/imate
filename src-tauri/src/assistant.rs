@@ -211,7 +211,7 @@ pub fn choose_cli_id(explicit: Option<&str>, clis: &[crate::cli_registry::CliInf
     }
     crate::cli_registry::KNOWN_CLIS.iter()
         .find_map(|spec| clis.iter().find(|cli| cli.id == spec.id && cli.installed && cli.supported && enabled(&cli.id)).map(|cli| cli.id.clone()))
-        .ok_or_else(|| invalid("没有已启用、已安装且已接入的助理 CLI，请先安装并登录 Claude Code、Codex、Grok 或 DeepSeek Harness 之一，并在应用管理中启用"))
+        .ok_or_else(|| invalid("没有已启用、已安装且已接入的助理 CLI，请先安装并登录任意受支持的 CLI，并在应用管理中启用"))
 }
 
 impl AppState {
@@ -461,12 +461,18 @@ mod tests {
     fn explicit_unsupported_cli_does_not_fall_back() {
         let mut clis = vec![cli().info]; let mut claude = clis[0].clone(); claude.id = "claude".into(); clis.push(claude);
         assert_eq!(choose_cli_id(None, &clis, &|_| true).unwrap(), "claude");
-        assert!(choose_cli_id(Some("pi"), &clis, &|_| true).unwrap_err().to_string().contains("尚未接入"));
+        assert!(choose_cli_id(Some("gemini"), &clis, &|_| true).unwrap_err().to_string().contains("未知的助理 CLI"));
+        assert!(choose_cli_id(Some("pi"), &clis, &|_| true).unwrap_err().to_string().contains("未找到已安装"));
+        assert!(choose_cli_id(Some("antigravity"), &clis, &|_| true).unwrap_err().to_string().contains("未找到已安装"));
         assert!(choose_cli_id(Some("grok"), &clis, &|_| true).unwrap_err().to_string().contains("未找到已安装"));
         let mut grok = clis[0].clone(); grok.id = "grok".into();
         let mut dsh = clis[0].clone(); dsh.id = "dsh".into();
+        let mut pi = clis[0].clone(); pi.id = "pi".into();
+        let mut agy = clis[0].clone(); agy.id = "antigravity".into();
         assert_eq!(choose_cli_id(Some("grok"), &[grok.clone()], &|_| true).unwrap(), "grok");
-        assert_eq!(choose_cli_id(None, &[dsh.clone(), grok], &|_| true).unwrap(), "grok", "默认按 claude、codex、grok、dsh 的顺序取");
+        assert_eq!(choose_cli_id(None, &[dsh.clone(), grok], &|_| true).unwrap(), "grok", "默认按 KNOWN_CLIS 顺序取");
+        assert_eq!(choose_cli_id(None, &[agy.clone(), pi.clone()], &|_| true).unwrap(), "pi");
+        assert_eq!(choose_cli_id(None, &[agy], &|_| true).unwrap(), "antigravity");
         assert_eq!(choose_cli_id(None, &[dsh], &|_| true).unwrap(), "dsh");
         assert!(choose_cli_id(None, &[], &|_| true).is_err());
     }

@@ -476,12 +476,18 @@ mod tests {
             Err(AppError::Invalid(_))
         ));
 
-        let mut unsupported = input("测试", false);
-        unsupported.cli = "pi".into();
+        let mut unknown = input("测试", false);
+        unknown.cli = "gemini".into();
         assert!(matches!(
-            normalize(&unsupported),
-            Err(AppError::Invalid(message)) if message == "CLI pi 尚未接入"
+            normalize(&unknown),
+            Err(AppError::Invalid(message)) if message.contains("不支持的 CLI")
         ));
+
+        for ok_cli in ["pi", "antigravity"] {
+            let mut valid = input("新成员", false);
+            valid.cli = ok_cli.into();
+            assert!(normalize(&valid).is_ok(), "{ok_cli}");
+        }
     }
 
     #[test]

@@ -207,6 +207,8 @@ mod tests {
         assert!(wrap(Box::new(crate::adapters::claude::ClaudeAdapter::new("claude".into(), RunMode::Execute))).windows(2).any(|pair| pair == ["--effort", "high"]));
         assert!(wrap(Box::new(crate::adapters::grok::GrokAdapter::new("grok".into(), RunMode::Execute))).windows(2).any(|pair| pair == ["--reasoning-effort", "high"]));
         assert!(wrap(Box::new(crate::adapters::codex::CodexAdapter::new("codex".into(), RunMode::Execute, None))).iter().any(|arg| arg == "model_reasoning_effort=\"high\""));
+        assert!(wrap(Box::new(crate::adapters::pi::PiAdapter::new("pi".into(), RunMode::Execute))).windows(2).any(|pair| pair == ["--thinking", "high"]));
+        assert!(wrap(Box::new(crate::adapters::antigravity::AntigravityAdapter::new("agy".into(), RunMode::Execute))).windows(2).any(|pair| pair == ["--effort", "high"]));
     }
 
     #[test]

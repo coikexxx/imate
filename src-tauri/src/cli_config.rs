@@ -196,6 +196,74 @@ fn fetch_grok_models(environment: &[(String, Option<String>)]) -> Result<Vec<Cli
     Ok(models)
 }
 
+/// 解析 `pi --list-models` 表格输出（`provider  model  context ...`），拼成 `provider/model`。
+pub fn parse_pi_models(output: &str) -> Vec<CliModel> {
+    let mut models = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("provider") || trimmed.starts_with('-') {
+            continue;
+        }
+        let mut cols = trimmed.split_whitespace();
+        let (Some(provider), Some(model)) = (cols.next(), cols.next()) else { continue; };
+        let id = format!("{provider}/{model}");
+        if models.iter().any(|item: &CliModel| item.id == id) { continue; }
+        models.push(CliModel { id: id.clone(), label: id, custom: false });
+    }
+    models
+}
+
+fn fetch_pi_models(environment: &[(String, Option<String>)]) -> Result<Vec<CliModel>, String> {
+    let cli = cli_registry::resolve_cli("pi").map_err(|error| error.to_string())?;
+    let (program, args) = crate::runner::platform::resolve_program(&cli.program, &["--list-models".to_string()], Some(cli.path_env.as_os_str()))?;
+    let mut command = std::process::Command::new(program);
+    command.args(args).env("PATH", &cli.path_env).current_dir(std::env::temp_dir());
+    for (name, value) in environment {
+        match value { Some(value) => { command.env(name, value); } None => { command.env_remove(name); } }
+    }
+    let output = cli_registry::probe_output(command, std::time::Duration::from_secs(20))
+        .ok_or_else(|| "读取 Pi 模型失败或超时，请检查 Pi 配置".to_string())?;
+    let models = parse_pi_models(&output);
+    if models.is_empty() { return Err("Pi 没有返回可用模型，请先在 Pi 中配置供应商".into()); }
+    Ok(models)
+}
+
+/// 解析 `agy models` 输出（`slug\tDisplay Name`）。
+pub fn parse_antigravity_models(output: &str) -> Vec<CliModel> {
+    let mut models = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Fetching") {
+            continue;
+        }
+        let (id, label) = match trimmed.split_once('\t') {
+            Some((id, name)) if !name.trim().is_empty() => (id.trim(), format!("{}（{}）", name.trim(), id.trim())),
+            _ => {
+                let Some(id) = trimmed.split_whitespace().next() else { continue; };
+                (id, id.to_string())
+            }
+        };
+        if id.is_empty() || models.iter().any(|item: &CliModel| item.id == id) { continue; }
+        models.push(CliModel { id: id.to_string(), label, custom: false });
+    }
+    models
+}
+
+fn fetch_antigravity_models(environment: &[(String, Option<String>)]) -> Result<Vec<CliModel>, String> {
+    let cli = cli_registry::resolve_cli("antigravity").map_err(|error| error.to_string())?;
+    let (program, args) = crate::runner::platform::resolve_program(&cli.program, &["models".to_string()], Some(cli.path_env.as_os_str()))?;
+    let mut command = std::process::Command::new(program);
+    command.args(args).env("PATH", &cli.path_env).current_dir(std::env::temp_dir());
+    for (name, value) in environment {
+        match value { Some(value) => { command.env(name, value); } None => { command.env_remove(name); } }
+    }
+    let output = cli_registry::probe_output(command, std::time::Duration::from_secs(20))
+        .ok_or_else(|| "读取 Antigravity 模型失败或超时，请检查 agy 登录状态与网络".to_string())?;
+    let models = parse_antigravity_models(&output);
+    if models.is_empty() { return Err("Antigravity 没有返回可用模型，请先在终端登录 agy".into()); }
+    Ok(models)
+}
+
 // ---- Tauri 命令 ----
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,7 +285,7 @@ pub struct CliConfigView {
 
 fn view(info: cli_registry::CliInfo, config: CliConfig) -> CliConfigView {
     let models_source = match info.id.as_str() {
-        "grok" | "dsh" => "auto",
+        "grok" | "dsh" | "pi" | "antigravity" => "auto",
         "claude" | "codex" => "builtin",
         _ => "none",
     };
@@ -382,6 +450,16 @@ pub async fn list_cli_models(state: tauri::State<'_, crate::commands::AppState>,
             tauri::async_runtime::spawn_blocking(move || grok_catalog(proxy, fetch_grok_models)).await
                 .map_err(|error| invalid(format!("读取模型失败：{error}")))
         }
+        "pi" => {
+            let proxy = { let conn = state.db_lock()?; crate::proxy::load(&conn) };
+            tauri::async_runtime::spawn_blocking(move || grok_catalog(proxy, fetch_pi_models)).await
+                .map_err(|error| invalid(format!("读取模型失败：{error}")))
+        }
+        "antigravity" => {
+            let proxy = { let conn = state.db_lock()?; crate::proxy::load(&conn) };
+            tauri::async_runtime::spawn_blocking(move || grok_catalog(proxy, fetch_antigravity_models)).await
+                .map_err(|error| invalid(format!("读取模型失败：{error}")))
+        }
         _ => Err(invalid("该 CLI 的模型候选不由本命令提供")),
     }
 }
@@ -399,8 +477,7 @@ mod tests {
     #[test]
     fn defaults_follow_support_not_installation() {
         let conn = open_in_memory().unwrap();
-        for id in ["claude", "codex", "grok", "dsh"] { assert!(load(&conn, id).unwrap().enabled, "{id}"); }
-        assert!(!load(&conn, "pi").unwrap().enabled);
+        for id in ["claude", "codex", "grok", "dsh", "pi", "antigravity"] { assert!(load(&conn, id).unwrap().enabled, "{id}"); }
         assert!(load(&conn, "claude").unwrap().models.is_empty());
         assert!(load(&conn, "gemini").is_err(), "未知 CLI 不允许读取");
     }
@@ -422,7 +499,6 @@ mod tests {
         let mut relative = config(&[], None); relative.custom_path = Some("claude".into());
         let mut missing = config(&[], None);
         missing.custom_path = Some(std::env::temp_dir().join("imates-no-such-cli-binary").to_string_lossy().into_owned());
-        let mut pi = config(&[], None); pi.enabled = true;
         let cases = [
             ("claude", config(&["opus"], Some("sonnet"))),
             ("claude", config(&["opus", " opus"], None)),
@@ -430,7 +506,6 @@ mod tests {
             ("claude", config(&["a\nb"], None)),
             ("claude", relative),
             ("claude", missing),
-            ("pi", pi),
             ("dsh", config(&["不是 JSON"], None)),
             ("gemini", config(&[], None)),
         ];
@@ -498,7 +573,7 @@ mod tests {
         save(&conn, "codex", &closed).unwrap();
         assert!(!is_enabled(&conn, "codex").unwrap());
         assert!(ensure_selectable(&conn, "codex").unwrap_err().to_string().contains("已在应用管理中关闭"));
-        assert_eq!(disabled_ids(&conn).unwrap(), HashSet::from(["codex".to_string(), "pi".to_string()]));
+        assert_eq!(disabled_ids(&conn).unwrap(), HashSet::from(["codex".to_string()]));
     }
 
     #[test]
@@ -537,13 +612,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_pi_and_antigravity_models_outputs() {
+        let pi_out = "provider model context max-out thinking images\ndeepseek-offical deepseek-flash 1M 384K yes yes\ndeepseek-offical deepseek-flash 1M 384K yes yes\nliberation-gpt gpt-6.1-sol 400K 128K yes yes\n";
+        let pi_models = parse_pi_models(pi_out);
+        assert_eq!(pi_models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["deepseek-offical/deepseek-flash", "liberation-gpt/gpt-6.1-sol"]);
+
+        let agy_out = "Fetching available models...\ngemini-4-neon-low\tGemini 4 Neon (Low)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+        let agy_models = parse_antigravity_models(agy_out);
+        assert_eq!(agy_models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gemini-4-neon-low", "claude-opus-5-5-high"]);
+        assert!(agy_models[0].label.contains("Gemini 4 Neon (Low)"));
+    }
+
+    #[test]
     fn view_marks_models_source_per_cli() {
-        let info = |id: &str| cli_registry::CliInfo { id: id.into(), label: id.into(), installed: true, supported: id != "pi", path: None, version: None };
+        let info = |id: &str| cli_registry::CliInfo { id: id.into(), label: id.into(), installed: true, supported: true, path: None, version: None };
         assert_eq!(view(info("grok"), default_config("grok")).models_source, "auto");
         assert_eq!(view(info("dsh"), default_config("dsh")).models_source, "auto");
+        assert_eq!(view(info("pi"), default_config("pi")).models_source, "auto");
+        assert_eq!(view(info("antigravity"), default_config("antigravity")).models_source, "auto");
         assert_eq!(view(info("claude"), default_config("claude")).models_source, "builtin");
         assert_eq!(view(info("codex"), default_config("codex")).models_source, "builtin");
-        assert_eq!(view(info("pi"), default_config("pi")).models_source, "none");
     }
 
     #[test]

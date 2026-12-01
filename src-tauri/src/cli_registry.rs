@@ -19,12 +19,13 @@ pub struct CliSpec {
 }
 
 /// 顺序即界面上的排列顺序，也是内置助理选默认 CLI 的优先顺序。
-pub const KNOWN_CLIS: [CliSpec; 5] = [
+pub const KNOWN_CLIS: [CliSpec; 6] = [
     CliSpec { id: "claude", label: "Claude Code", binary: "claude" },
     CliSpec { id: "codex", label: "Codex", binary: "codex" },
     CliSpec { id: "grok", label: "Grok", binary: "grok" },
     CliSpec { id: "dsh", label: "DeepSeek Harness", binary: "dsh" },
     CliSpec { id: "pi", label: "Pi", binary: "pi" },
+    CliSpec { id: "antigravity", label: "Antigravity", binary: "agy" },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +66,7 @@ pub fn is_known(id: &str) -> bool {
 }
 
 pub fn is_supported(id: &str) -> bool {
-    matches!(id, "claude" | "codex" | "grok" | "dsh")
+    matches!(id, "claude" | "codex" | "grok" | "dsh" | "pi" | "antigravity")
 }
 
 /// 应用管理里手动指定的 CLI 程序路径。进程内共享，保存配置和启动时写入。
@@ -409,8 +410,8 @@ mod tests {
     }
 
     #[test]
-    fn is_known_matches_the_five_ids() {
-        for id in ["claude", "codex", "grok", "dsh", "pi"] {
+    fn is_known_matches_the_six_ids() {
+        for id in ["claude", "codex", "grok", "dsh", "pi", "antigravity"] {
             assert!(is_known(id), "{id} 应当是已知 CLI");
         }
         assert!(!is_known("gemini"));
@@ -424,9 +425,9 @@ mod tests {
             |_path| Some("0.167.0".to_string()),
         );
 
-        assert_eq!(found.len(), 5);
+        assert_eq!(found.len(), 6);
         let ids: Vec<&str> = found.iter().map(|cli| cli.id.as_str()).collect();
-        assert_eq!(ids, ["claude", "codex", "grok", "dsh", "pi"]);
+        assert_eq!(ids, ["claude", "codex", "grok", "dsh", "pi", "antigravity"]);
 
         let codex = &found[1];
         assert!(codex.installed);
@@ -442,13 +443,13 @@ mod tests {
     }
 
     #[test]
-    fn supported_clis_preserve_display_order_and_leave_only_pi_pending() {
+    fn supported_clis_preserve_display_order_for_all_six() {
         let clis = detect_with(|_| None, |_| None);
         let ids: Vec<&str> = clis.iter().map(|cli| cli.id.as_str()).collect();
-        assert_eq!(ids, ["claude", "codex", "grok", "dsh", "pi"]);
+        assert_eq!(ids, ["claude", "codex", "grok", "dsh", "pi", "antigravity"]);
         assert_eq!(
             clis.iter().map(|cli| cli.supported).collect::<Vec<_>>(),
-            [true, true, true, true, false]
+            [true, true, true, true, true, true]
         );
     }
 
@@ -576,7 +577,7 @@ mod tests {
         set_path_override("pi", Some(missing.clone()));
         let info = detect_one("pi");
         set_path_override("pi", None);
-        assert!(!info.installed && !info.supported);
+        assert!(!info.installed && info.supported);
         assert_eq!(info.path.as_deref(), Some(missing.to_string_lossy().as_ref()));
         assert_eq!(info.version, None);
         assert_eq!(info.label, "Pi");

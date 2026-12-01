@@ -1,3 +1,4 @@
+import antigravity from "../assets/cli-icons/antigravity.svg";
 import claude from "../assets/cli-icons/claude.svg";
 import codex from "../assets/cli-icons/codex.svg";
 import copilot from "../assets/cli-icons/copilot.svg";
@@ -21,6 +22,7 @@ export interface CliIconInfo {
 
 // 来源与许可见 src/assets/cli-icons/README.md。kimi 混有固定蓝色，反相会变色，不标 mono，改用浅色底（lightTile）。
 const ICONS = new Map<string, CliIconInfo>(Object.entries({
+  antigravity: { src: antigravity, mono: true, lightTile: false },
   claude: { src: claude, mono: false, lightTile: false },
   codex: { src: codex, mono: false, lightTile: false },
   grok: { src: grok, mono: true, lightTile: false },
