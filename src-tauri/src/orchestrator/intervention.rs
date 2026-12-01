@@ -6,7 +6,7 @@ use crate::store::agents::{self, Agent};
 use crate::store::instructions::{self, Instruction, NewTask};
 use crate::store::messages::{self, Message};
 use crate::store::{new_id, now_ms, projects};
-use super::protocol::{self, parse_final, rework_target_id, ActionKind, LimitContext};
+use super::protocol::{self, parse_final, rework_target_ids, ActionKind, LimitContext};
 use super::state::*;
 
 /// 运行中的普通消息或 `@成员` 入队。不修改已有 run。
@@ -90,7 +90,7 @@ pub fn finish_direct_instruction(conn: &Connection, instruction_id: &str, succee
         }
         let now = now_ms();
         conn.execute(
-            "UPDATE instructions SET status = 'completed', finished_at = ?1, updated_at = ?1 WHERE id = ?2",
+            "UPDATE instructions SET status = 'completed', wait_reason = NULL, finished_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now, instruction.id],
         )?;
         set_project_status(conn, &instruction.project_id, "idle")?;
@@ -296,25 +296,25 @@ pub(super) fn continue_instruction_in(tx: &Connection, instruction: &Instruction
         let phase = snap.stashed_phase.clone().unwrap_or_else(|| fresh.phase.clone());
         let stashed_run_id = snap.stashed_run_id.clone();
         let roster = agents::list(tx, &fresh.project_id)?;
-        let target = rework_target_id(&text);
-        let task = rework_limit(tx, &fresh, target.as_deref())?;
+        let targets = rework_target_ids(&text);
+        let rework_tasks = rework_limits(tx, &fresh, &targets)?;
         let guard = instruction_limits(&fresh)?;
         let limits = LimitContext {
             discuss_rounds: fresh.discuss_rounds.max(0) as u32,
-            discuss_round_limit: guard.discuss_rounds, rework_limit: guard.reworks_per_task, task,
+            discuss_round_limit: guard.discuss_rounds, rework_limit: guard.reworks_per_task, rework_tasks,
             replacement_tasks: replacement_limits(tx, &fresh.id)?,
         };
         let parsed = parse_final(&text, protocol_phase(&phase), &roster, &limits);
         match parsed {
-            Ok(protocol::ParsedLeaderTurn { action: protocol::ProtocolAction { kind: ActionKind::Rework { task_id, feedback }, .. }, .. }) => {
+            Ok(protocol::ParsedLeaderTurn { action: protocol::ProtocolAction { kind: ActionKind::Rework { items }, .. }, .. }) => {
                 clear_stash(tx, &fresh.id)?;
-                tx.execute("UPDATE instructions SET resume_phase = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), fresh.id])?;
-                return queue_rework(tx, &fresh, &task_id, &feedback);
+                tx.execute("UPDATE instructions SET resume_phase = NULL, wait_reason = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), fresh.id])?;
+                return queue_reworks(tx, &fresh, &items);
             }
-            Err(error) if phase == "review" && target.is_some() => {
+            Err(error) if phase == "review" && !targets.is_empty() => {
                 // 暂存期间验收目标可能失效，重新验收当前批次并保留旧任务事实。
                 clear_stash(tx, &fresh.id)?;
-                tx.execute("UPDATE instructions SET resume_phase = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), fresh.id])?;
+                tx.execute("UPDATE instructions SET resume_phase = NULL, wait_reason = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), fresh.id])?;
                 set_phase(tx, &fresh.id, "review")?;
                 set_project_status(tx, &fresh.project_id, "discussing")?;
                 messages::insert(tx, &fresh.project_id, "system", None, "system",
@@ -323,7 +323,7 @@ pub(super) fn continue_instruction_in(tx: &Connection, instruction: &Instruction
             }
             Ok(valid) => {
                 clear_stash(tx, &fresh.id)?;
-                tx.execute("UPDATE instructions SET resume_phase = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), fresh.id])?;
+                tx.execute("UPDATE instructions SET resume_phase = NULL, wait_reason = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), fresh.id])?;
                 return replay_action(tx, &fresh, valid, stashed_run_id.as_deref(), &phase);
             }
             Err(error) => return Err(error),
@@ -344,7 +344,7 @@ pub(super) fn end_instruction(conn: &Connection, instruction: &Instruction) -> A
         messages::insert(conn, &instruction.project_id, "system", None, "system", &notice)?;
     }
     conn.execute(
-        "UPDATE instructions SET status = 'completed', finished_at = ?1, updated_at = ?1 WHERE id = ?2",
+        "UPDATE instructions SET status = 'completed', wait_reason = NULL, finished_at = ?1, updated_at = ?1 WHERE id = ?2",
         params![now, instruction.id],
     )?;
     set_project_status(conn, &instruction.project_id, "idle")
@@ -374,7 +374,7 @@ pub(super) fn replace_batch(
     messages::set_run(conn, inserted.decision_message_id, run_id)?;
     // 替换已消费旧干预目标；之后的插话或点名从新批次的实际阶段重新保存。
     conn.execute(
-        "UPDATE instructions SET phase = 'execute', resume_phase = NULL, updated_at = ?1 WHERE id = ?2",
+        "UPDATE instructions SET phase = 'execute', resume_phase = NULL, wait_reason = NULL, updated_at = ?1 WHERE id = ?2",
         params![now_ms(), instruction.id],
     )?;
     set_project_status(conn, &instruction.project_id, "executing")
@@ -418,7 +418,7 @@ pub(super) fn replay_action(
             }
             let now = now_ms();
             conn.execute(
-                "UPDATE instructions SET status = 'completed', finished_at = ?1, updated_at = ?1 WHERE id = ?2",
+                "UPDATE instructions SET status = 'completed', wait_reason = NULL, finished_at = ?1, updated_at = ?1 WHERE id = ?2",
                 params![now, instruction.id],
             )?;
             set_project_status(conn, &instruction.project_id, "idle")
@@ -431,7 +431,7 @@ pub(super) fn replay_action(
                 ..StoredSnapshot::default()
             };
             conn.execute(
-                "UPDATE instructions SET phase = 'discuss', discuss_rounds = discuss_rounds + 1, context_snapshot_json = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE instructions SET phase = 'discuss', discuss_rounds = discuss_rounds + 1, wait_reason = NULL, context_snapshot_json = ?1, updated_at = ?2 WHERE id = ?3",
                 params![serde_json::to_string(&stored).map_err(|error| invalid(error.to_string()))?, now_ms(), instruction.id],
             )?;
             set_project_status(conn, &instruction.project_id, "discussing")
@@ -446,7 +446,7 @@ pub(super) fn restore_phase(conn: &Connection, instruction: &Instruction) -> App
     if fresh.kind == "direct" && resumed.is_none() {
         let now = now_ms();
         conn.execute(
-            "UPDATE instructions SET status = 'completed', resume_phase = NULL, finished_at = ?1, updated_at = ?1 WHERE id = ?2",
+            "UPDATE instructions SET status = 'completed', resume_phase = NULL, wait_reason = NULL, finished_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now, instruction.id],
         )?;
         return set_project_status(conn, &instruction.project_id, "idle");
@@ -455,7 +455,7 @@ pub(super) fn restore_phase(conn: &Connection, instruction: &Instruction) -> App
         if matches!(fresh.phase.as_str(), "intervention" | "direct") { "triage".to_string() } else { fresh.phase.clone() }
     });
     conn.execute(
-        "UPDATE instructions SET phase = ?1, resume_phase = NULL, updated_at = ?2 WHERE id = ?3",
+        "UPDATE instructions SET phase = ?1, resume_phase = NULL, wait_reason = NULL, updated_at = ?2 WHERE id = ?3",
         params![phase, now_ms(), instruction.id],
     )?;
     let status = if phase == "execute" { "executing" } else { "discussing" };

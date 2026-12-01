@@ -144,6 +144,50 @@ pub fn effective_model(conn: &Connection, cli_id: &str, member_model: Option<&st
     Ok(load(conn, cli_id)?.default_model)
 }
 
+/// 仅用于运行审计记录：当成员与应用设置均未显式指定模型时，读取 Codex / Antigravity
+/// 本地配置文件中激活的默认模型名（不改变发给 CLI 的命令行参数，也不伪造为 CLI 回报值）。
+pub fn audit_requested_model(cli_id: &str, explicit_model: Option<&str>) -> Option<String> {
+    if let Some(model) = explicit_model.map(str::trim).filter(|m| !m.is_empty()) {
+        return Some(model.to_string());
+    }
+    local_default_model(cli_id)
+}
+
+pub fn local_default_model(cli_id: &str) -> Option<String> {
+    local_default_model_with(cli_id, &|key| std::env::var(key).ok())
+}
+
+fn local_default_model_with(cli_id: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let non_empty = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let home = non_empty(env("USERPROFILE")).or_else(|| non_empty(env("HOME"))).map(PathBuf::from);
+    match cli_id {
+        "codex" => {
+            let dir = non_empty(env("CODEX_HOME"))
+                .map(PathBuf::from)
+                .or_else(|| home.map(|h| h.join(".codex")))?;
+            let text = std::fs::read_to_string(dir.join("config.toml")).ok()?;
+            let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let value: toml::Value = toml::from_str(clean).ok()?;
+            value.get("model")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }
+        "antigravity" => {
+            let path = home?.join(".gemini").join("antigravity-cli").join("settings.json");
+            let text = std::fs::read_to_string(path).ok()?;
+            let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+            value.get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }
+        _ => None,
+    }
+}
+
 /// 启动时把已保存的手动路径写进 `cli_registry`。读不出来的跳过，不阻止应用启动。
 pub fn load_path_overrides(conn: &Connection) {
     for spec in cli_registry::KNOWN_CLIS.iter() {
@@ -883,5 +927,44 @@ mod tests {
         let result = claude_codex_catalog("codex", true, bad_proxy, &env_for(dir.path()), &counting);
         assert!(result.error.is_some());
         assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn local_default_model_reads_codex_toml_and_antigravity_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_dir = home.path().join(".codex");
+        let agy_dir = home.path().join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        std::fs::write(
+            codex_dir.join("config.toml"),
+            "\u{feff}model = \"gpt-6.2-sol\"\n[model_providers.custom]\nmodel = \"nested\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agy_dir.join("settings.json"),
+            r#"{"model":"Gemini 4 Neon (High)","colorScheme":"dark"}"#,
+        )
+        .unwrap();
+
+        let home_str = home.path().to_string_lossy().to_string();
+        let env = move |key: &str| match key {
+            "HOME" => Some(home_str.clone()),
+            _ => None,
+        };
+        assert_eq!(local_default_model_with("codex", &env).as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(local_default_model_with("antigravity", &env).as_deref(), Some("Gemini 4 Neon (High)"));
+        assert_eq!(local_default_model_with("claude", &env), None);
+
+        // CODEX_HOME 优先级高于 HOME/.codex
+        let custom_codex = tempfile::tempdir().unwrap();
+        std::fs::write(custom_codex.path().join("config.toml"), "model = \"custom-codex\"\n").unwrap();
+        let custom_str = custom_codex.path().to_string_lossy().to_string();
+        let env_override = move |key: &str| match key {
+            "CODEX_HOME" => Some(custom_str.clone()),
+            _ => None,
+        };
+        assert_eq!(local_default_model_with("codex", &env_override).as_deref(), Some("custom-codex"));
+        assert_eq!(audit_requested_model("codex", Some(" explicit-model ")).as_deref(), Some("explicit-model"));
     }
 }

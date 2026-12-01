@@ -1859,5 +1859,85 @@ mod tests {
         let wave = advance(&conn, &project_id).unwrap();
         assert_eq!(wave.len(), 1, "文件重叠与携带 checkCommand 的任务必须串行执行");
     }
+
+    #[test]
+    fn batch_rework_dispatches_disjoint_tasks_in_parallel_with_isolated_feedback() {
+        let (conn, project_id, _) = setup(&["定价", "文案"]);
+        start_team(&conn, &project_id);
+        let inst = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
+        let triage = advance(&conn, &project_id).unwrap();
+        let assign = fence(
+            "双线派工。",
+            r#"{"action":"assign","decision":"并行出稿","tasks":[
+                {"to":"定价","title":"定价表","detail":"写 docs/pricing.md","deliverables":{"files":["docs/pricing.md"]}},
+                {"to":"文案","title":"商品文案","detail":"写 docs/copy.md","deliverables":{"files":["docs/copy.md"]}}
+            ]}"#,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+        let wave1 = advance(&conn, &project_id).unwrap();
+        assert_eq!(wave1.len(), 2);
+        apply_outcome(&conn, &wave1[0].run_id, &ok_text("定价初稿")).unwrap();
+        apply_outcome(&conn, &wave1[1].run_id, &ok_text("文案初稿")).unwrap();
+
+        let tasks = instructions::list_tasks(&conn, &inst.id).unwrap();
+        assert_eq!(tasks.len(), 2);
+        let review = advance(&conn, &project_id).unwrap();
+        let batch_rework = fence(
+            "两份交付均需修订，同时退回。",
+            &format!(
+                r#"{{"action":"rework","tasks":[{{"task_id":"{}","feedback":"修正毛利率尾数"}},{{"task_id":"{}","feedback":"删除无依据发货承诺"}}]}}"#,
+                tasks[0].id, tasks[1].id
+            ),
+        );
+        apply_outcome(&conn, &review[0].run_id, &ok_text(&batch_rework)).unwrap();
+
+        let wave2 = advance(&conn, &project_id).unwrap();
+        assert_eq!(wave2.len(), 2, "批量返工两个互不重叠任务应并行重跑");
+        assert!(wave2[0].prompt.contains("修正毛利率尾数") && !wave2[0].prompt.contains("删除无依据发货承诺"));
+        assert!(wave2[1].prompt.contains("删除无依据发货承诺") && !wave2[1].prompt.contains("修正毛利率尾数"));
+    }
+
+    #[test]
+    fn intervention_clears_wait_reason_after_replace_and_completion() {
+        let (conn, project_id, _) = setup(&["研究员"]);
+        start_team(&conn, &project_id);
+        let inst = instructions::active_instruction(&conn, &project_id).unwrap().unwrap();
+        let triage = advance(&conn, &project_id).unwrap();
+        let assign = fence(
+            "先写初稿。",
+            r#"{"action":"assign","decision":"先出初稿","tasks":[{"to":"研究员","title":"写快报","detail":"写 docs/brief.md"}]}"#,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+        let exec = advance(&conn, &project_id).unwrap();
+
+        // 执行中途追加补充需求
+        queue_user_text(&conn, &project_id, "临时补充：增加汇率敏感性章节").unwrap();
+        apply_outcome(&conn, &exec[0].run_id, &ok_text("初稿完成")).unwrap();
+
+        // 切入 intervention 后 wait_reason 携带补充正文
+        let interv = advance(&conn, &project_id).unwrap();
+        assert_eq!(
+            instructions::get(&conn, &inst.id).unwrap().wait_reason.as_deref(),
+            Some("临时补充：增加汇率敏感性章节")
+        );
+
+        // 组长响应补充并替换派工后，wait_reason 必须立刻清零
+        let replace = fence(
+            "补充派工。",
+            r#"{"action":"assign","disposition":"replace","decision":"补充汇率章节","tasks":[{"to":"研究员","title":"补汇率章节","detail":"补齐章节"}]}"#,
+        );
+        apply_outcome(&conn, &interv[0].run_id, &ok_text(&replace)).unwrap();
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().wait_reason, None);
+
+        // 最终签收完成后 wait_reason 仍为 None
+        let exec2 = advance(&conn, &project_id).unwrap();
+        apply_outcome(&conn, &exec2[0].run_id, &ok_text("已补齐")).unwrap();
+        let review = advance(&conn, &project_id).unwrap();
+        let done = fence("签收通过。", r#"{"action":"reply","message":"签收通过。"}"#);
+        apply_outcome(&conn, &review[0].run_id, &ok_text(&done)).unwrap();
+        let completed = instructions::get(&conn, &inst.id).unwrap();
+        assert_eq!(completed.status, "completed");
+        assert_eq!(completed.wait_reason, None);
+    }
 }
 

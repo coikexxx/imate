@@ -395,6 +395,11 @@ pub(super) async fn execute_project(
     // 空闲点名在启动时读一次当前护栏，会话重建沿用同一份。
     let config = app.state::<AppState>().db_lock().map(|conn| crate::runtime_settings::effective_limits(&conn)).unwrap_or_default().runner_config();
     loop {
+        if started.request.model.is_none() {
+            if let Some(local) = crate::cli_config::local_default_model(&started.prepared.agent.cli) {
+                super::runtime::record_requested_model(&app.state::<AppState>(), &started.run_id, Some(&local));
+            }
+        }
         let adapter = match app.state::<AppState>().make_member_runtime_adapter(&cli, RunMode::Execute, started.baseline.clone(), &started.prepared.agent, false) {
             Ok(adapter) => adapter,
             Err(error) => {

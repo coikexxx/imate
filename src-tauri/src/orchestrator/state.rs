@@ -206,40 +206,65 @@ pub(super) fn in_effective_batch(instruction: &Instruction, task: &TaskRecord) -
         && task.superseded_by_task_id.is_none()
 }
 
-pub(super) fn rework_limit(conn: &Connection, instruction: &Instruction, task_id: Option<&str>) -> AppResult<Option<TaskLimit>> {
-    let Some(task_id) = task_id else { return Ok(None); };
-    match instructions::get_task(conn, task_id) {
-        Ok(task) if in_effective_batch(instruction, &task) => Ok(Some(TaskLimit {
-            id: task.id, status: task.status,
-            rework_count: u32::try_from(task.rework_count.max(0)).unwrap_or(u32::MAX),
-        })),
-        Ok(_) | Err(AppError::NotFound(_)) => Ok(None),
-        Err(error) => Err(error),
+pub(super) fn rework_limits(conn: &Connection, instruction: &Instruction, task_ids: &[String]) -> AppResult<Vec<TaskLimit>> {
+    let mut found = Vec::with_capacity(task_ids.len());
+    for task_id in task_ids {
+        match instructions::get_task(conn, task_id) {
+            Ok(task) if in_effective_batch(instruction, &task) => found.push(TaskLimit {
+                id: task.id, status: task.status,
+                rework_count: u32::try_from(task.rework_count.max(0)).unwrap_or(u32::MAX),
+            }),
+            Ok(_) | Err(AppError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
     }
+    Ok(found)
 }
 
-/// 普通验收和暂存动作共用同一个写入条件，避免让调度器拿不到已重排的任务。
-pub(super) fn queue_rework(conn: &Connection, instruction: &Instruction, task_id: &str, feedback: &str) -> AppResult<()> {
-    let changed = conn.execute(
-        "UPDATE tasks SET status = 'pending', rework_count = rework_count + 1, finished_at = NULL \
-         WHERE id = ?1 AND instruction_id = ?2 \
-         AND batch_id = (SELECT current_batch FROM instructions WHERE id = ?2) \
-         AND superseded_by_task_id IS NULL AND status IN ('done', 'failed') AND MAX(rework_count, 0) < ?3",
-        params![task_id, instruction.id, instruction_limits(instruction)?.reworks_per_task],
-    )?;
-    if changed != 1 {
-        return Err(invalid("返工任务已不可执行，请按当前批次重新验收"));
+/// 普通验收和暂存动作共用同一个写入条件，支持单任务与多任务并行批量打回。
+pub(super) fn queue_reworks(conn: &Connection, instruction: &Instruction, items: &[super::protocol::ReworkItem]) -> AppResult<()> {
+    if items.is_empty() {
+        return Err(invalid("返工清单不能为空"));
     }
-    let trimmed = feedback.trim();
-    if !trimmed.is_empty() {
-        let fresh = instructions::get(conn, &instruction.id)?;
-        let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
-        snap.rework_task = Some(task_id.to_string());
-        snap.rework_feedback = Some(trimmed.to_string());
-        snap.rework_feedbacks.insert(task_id.to_string(), trimmed.to_string());
+    let rework_limit = instruction_limits(instruction)?.reworks_per_task;
+    let fresh = instructions::get(conn, &instruction.id)?;
+    let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
+    let mut snapshot_changed = false;
+    for item in items {
+        let changed = conn.execute(
+            "UPDATE tasks SET status = 'pending', rework_count = rework_count + 1, finished_at = NULL \
+             WHERE id = ?1 AND instruction_id = ?2 \
+             AND batch_id = (SELECT current_batch FROM instructions WHERE id = ?2) \
+             AND superseded_by_task_id IS NULL AND status IN ('done', 'failed') AND MAX(rework_count, 0) < ?3",
+            params![item.task_id, instruction.id, rework_limit],
+        )?;
+        if changed != 1 {
+            return Err(invalid("返工任务已不可执行，请按当前批次重新验收"));
+        }
+        let trimmed = item.feedback.trim();
+        if !trimmed.is_empty() {
+            snap.rework_feedbacks.insert(item.task_id.clone(), trimmed.to_string());
+            snapshot_changed = true;
+        }
+    }
+    if items.len() == 1 {
+        let trimmed = items[0].feedback.trim();
+        if !trimmed.is_empty() {
+            snap.rework_task = Some(items[0].task_id.clone());
+            snap.rework_feedback = Some(trimmed.to_string());
+        }
+    } else if snap.rework_task.is_some() || snap.rework_feedback.is_some() {
+        snap.rework_task = None;
+        snap.rework_feedback = None;
+        snapshot_changed = true;
+    }
+    if snapshot_changed {
         save_snapshot(conn, &instruction.id, &snap)?;
     }
-    set_phase(conn, &instruction.id, "execute")?;
+    conn.execute(
+        "UPDATE instructions SET phase = 'execute', wait_reason = NULL, updated_at = ?1 WHERE id = ?2",
+        params![now_ms(), instruction.id],
+    )?;
     set_project_status(conn, &instruction.project_id, "executing")
 }
 

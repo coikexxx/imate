@@ -319,7 +319,8 @@ pub(super) async fn run_orchestrated(
     };
     let request = crate::adapters::TurnRequest { prompt: spec.prompt.clone(), session_id: session,
         cwd: folder.clone(), mode, model: agent.model.clone() };
-    record_requested_model(&state, &spec.run_id, request.model.as_deref());
+    let recorded_model = crate::cli_config::audit_requested_model(&agent.cli, request.model.as_deref());
+    record_requested_model(&state, &spec.run_id, recorded_model.as_deref());
     let run_id = spec.run_id.clone();
     let agent_id = spec.agent_id.clone();
     let stage_label = spec.stage_label.clone();

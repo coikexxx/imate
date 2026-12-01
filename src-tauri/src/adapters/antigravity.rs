@@ -182,6 +182,12 @@ impl CliAdapter for AntigravityAdapter {
                         events.push(AgentEvent::SessionStarted { session_id: id.into() });
                     }
                 }
+                if !self.model_reported {
+                    if let Some(ev) = super::model_event(u) {
+                        self.model_reported = true;
+                        events.push(ev);
+                    }
+                }
                 if state == "DONE" && u["usage"].is_object() {
                     self.step_usages.push(u["usage"].clone());
                 }
@@ -223,6 +229,12 @@ impl CliAdapter for AntigravityAdapter {
                     if let Some(id) = r["conversation_id"].as_str().filter(|s| !s.is_empty()) {
                         self.session_reported = true;
                         events.push(AgentEvent::SessionStarted { session_id: id.into() });
+                    }
+                }
+                if !self.model_reported {
+                    if let Some(ev) = super::model_event(r) {
+                        self.model_reported = true;
+                        events.push(ev);
                     }
                 }
                 if r["num_turns"].as_u64().is_some_and(|n| n > 1) {
@@ -311,5 +323,23 @@ mod tests {
         let error = feed(include_str!("../../tests/fixtures/antigravity/error.jsonl"), RunMode::Discuss);
         assert!(error.iter().any(|e| matches!(e, AgentEvent::Error { message } if message.contains("does-not-exist-2026"))));
         assert!(!error.iter().any(|e| matches!(e, AgentEvent::TurnCompleted { .. })));
+    }
+
+    #[test]
+    fn reports_model_once_when_emitted_in_step_update_or_result() {
+        let stream = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"state\":\"DONE\",\"step_type\":\"agent_response\",\"model\":\"Gemini 4 Neon (High)\"}}\n",
+            "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"model\":\"Gemini 4 Carbon (Low)\",\"response\":\"ok\"}}\n"
+        );
+        let events = feed(stream, RunMode::Discuss);
+        let models: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ModelReported { model } => Some(model.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(models, vec!["Gemini 4 Neon (High)"]);
     }
 }

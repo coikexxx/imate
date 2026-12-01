@@ -10,6 +10,7 @@ import { Icon } from "../components/ui/Icon";
 import { Button, Field, buttonClass, inputClass } from "../components/ui/ui";
 import { closedCliIds } from "../lib/cliConfig";
 import { assistantAvailable } from "../lib/clis";
+import { INDUSTRY_PACKS, buildPackAgents, buildPackRules, type IndustryPack } from "../lib/industryPacks";
 import { MAX_AGENTS, validateBasics, validateRules, validateTeam } from "../lib/wizard";
 import type { AgentInput, CliInfo, DraftInput, DraftMember, PersonaTemplate, RuleDoc } from "../types";
 
@@ -35,9 +36,27 @@ export default function ProjectWizard() {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [rulesDraftOpen, setRulesDraftOpen] = useState(false);
+  const [selectedPackId, setSelectedPackId] = useState<string | null>(null);
   const [closedClis, setClosedClis] = useState<ReadonlySet<string>>(new Set());
   const assistantReady = assistantAvailable(clis, closedClis);
   const assistantReason = assistantReady ? undefined : "没有已安装且已接入的 CLI";
+
+  function applyIndustryPack(pack: IndustryPack) {
+    setSelectedPackId(pack.id);
+    if (!name.trim()) setName(pack.sampleProjectName);
+    if (!description.trim()) setDescription(pack.sampleDescription);
+    if (ruleTemplates.length > 0) {
+      setRules(buildPackRules(pack, ruleTemplates));
+    }
+    const defaultCli =
+      clis.find((c) => c.supported && c.installed && !closedClis.has(c.id))?.id ??
+      clis.find((c) => c.supported && !closedClis.has(c.id))?.id ??
+      "";
+    if (personaTemplates.length > 0 && defaultCli) {
+      setAgents(buildPackAgents(pack, personaTemplates, defaultCli));
+    }
+    setError(null);
+  }
 
   const draftContext = (
     extra: Pick<DraftInput, "memberName" | "role" | "targetFilename">,
@@ -174,15 +193,43 @@ export default function ProjectWizard() {
         <section className="rounded-xl border border-line bg-surface p-6 shadow-[0_1px_2px_rgba(24,25,23,0.03)]">
           {step === 0 && (
             <div className="space-y-4">
+              <div className="space-y-2 rounded-lg border border-line bg-surface-subtle/50 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[13px] font-medium text-ink">行业场景模板（可选，一键预填规章与团队）</span>
+                  {selectedPackId && (
+                    <span className="text-xs text-accent">已预填规章与 3 人默认团队，后续步骤可自由调整</span>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {INDUSTRY_PACKS.map((pack) => {
+                    const active = selectedPackId === pack.id;
+                    return (
+                      <button
+                        key={pack.id}
+                        type="button"
+                        onClick={() => applyIndustryPack(pack)}
+                        className={`rounded-lg border px-3 py-2 text-left transition ${
+                          active
+                            ? "border-accent bg-accent-soft/60 text-ink"
+                            : "border-line bg-surface text-ink hover:border-line-strong"
+                        }`}
+                      >
+                        <span className="block text-[13px] font-medium">{pack.name}</span>
+                        <span className="block truncate text-[11px] text-ink-muted">{pack.tagline}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
               <Field label="项目名称">
                 <input
                   className={inputClass}
-                  placeholder="例如：ESB 接口平台"
+                  placeholder="例如：双12大促策划、慢病科普手册、订单计价模块"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                 />
               </Field>
-              <Field label="项目文件夹" hint="Agent 将在这个本地文件夹里读取和修改工作文件">
+              <Field label="项目文件夹" hint="团队成员将在这个本地文件夹里读取资料和写入交付物">
                 <div className="flex gap-2">
                   <input
                     className={`${inputClass} font-mono text-xs`}
@@ -200,7 +247,7 @@ export default function ProjectWizard() {
                 <textarea
                   className={inputClass}
                   rows={5}
-                  placeholder="描述项目要交付什么、使用什么技术或遵循哪些边界"
+                  placeholder="描述项目要交付什么成果、面向谁、有哪些必须遵守的合规或业务边界"
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                 />

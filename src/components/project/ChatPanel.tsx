@@ -4,6 +4,7 @@ import { useStore } from "zustand";
 import { api } from "../../api";
 import { errorHint } from "../../lib/errorHint";
 import { mentionCandidates, parseMention, shouldSendOnEnter } from "../../lib/mentions";
+import { formatWorkspacePaths } from "../../lib/messageFormat";
 import { modelNote } from "../../lib/modelNote";
 import { describeCleanup, describeRunFinished } from "../../lib/runErrors";
 import { extractActiveRetryNotice } from "../../lib/verification";
@@ -58,6 +59,7 @@ function kindBadge(kind: string, round: number | null): { text: string; classNam
 interface Props {
   projectId: string;
   agents: Agent[];
+  folderPath?: string;
   folderExists: boolean;
   mention?: string;
   onMentionUsed?: () => void;
@@ -65,7 +67,7 @@ interface Props {
   onStatusChange?: (status: ProjectStatus) => void;
 }
 
-export function ChatPanel({ projectId, agents, folderExists, mention, onMentionUsed, onFinished, onStatusChange }: Props) {
+export function ChatPanel({ projectId, agents, folderPath, folderExists, mention, onMentionUsed, onFinished, onStatusChange }: Props) {
   const state = useStore(projectStore);
   const [input, setInput] = useState("");
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -406,7 +408,8 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
 
         {visibleMessages.map((message) => {
           const stream = visibleStreams.find((s) => s.messageId === message.id);
-          const content = stream && !stream.final ? stream.text : message.content;
+          const rawContent = stream && !stream.final ? stream.text : message.content;
+          const content = message.senderType === "user" ? rawContent : formatWorkspacePaths(rawContent, folderPath);
 
           if (message.senderType === "system") {
             return (
@@ -471,7 +474,7 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
                   <span className="font-medium text-ink">{sender(stream.agentId, "assistant")}</span>
                   <span className="rounded bg-accent-soft px-1.5 py-0.2 text-[11px] font-medium text-accent">输出中</span>
                 </p>
-                <div className="studio-message-content">{stream.text}</div>
+                <div className="studio-message-content">{formatWorkspacePaths(stream.text, folderPath)}</div>
               </div>
             </article>
           ))}

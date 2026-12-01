@@ -219,28 +219,32 @@ export function AgentForm({
         )}
       </div>
 
-      {permissions && (
-        <Field
-          label="执行权限"
-          hint={`${
-            permissionLocked ? "项目空闲时可修改 CLI 和执行权限。" : "执行权限用于派工和点名，档位变更后会开启新会话。"
-          }讨论固定使用 ${permissions.discuss}。`}
-        >
-          <Select
-            aria-label="执行权限"
-            value={permission}
-            onChange={setPermission}
-            disabled={permissionLocked || busy}
-            options={[
-              { value: "", label: `默认（${permissions.defaultExecute}）` },
-              ...permissions.options.map(({ id, label }) => ({ value: id, label: `${label}（${id}）` })),
-              ...(permission && !permissions.options.some(({ id }) => id === permission)
-                ? [{ value: permission, label: `${permission}（当前不可用）`, disabled: true }]
-                : []),
-            ]}
-          />
-        </Field>
-      )}
+      {permissions && (() => {
+        const defaultExecLabel =
+          permissions.options.find(({ id }) => id === permissions.defaultExecute)?.label ?? permissions.defaultExecute;
+        return (
+          <Field
+            label="执行权限"
+            hint={`${
+              permissionLocked ? "项目空闲时可修改工具引擎和执行权限。" : "用于派工与直接点名，切换档位后会开启新会话。"
+            }讨论与审校阶段固定为只读查阅。`}
+          >
+            <Select
+              aria-label="执行权限"
+              value={permission}
+              onChange={setPermission}
+              disabled={permissionLocked || busy}
+              options={[
+                { value: "", label: `默认（${defaultExecLabel}）` },
+                ...permissions.options.map(({ id, label }) => ({ value: id, label })),
+                ...(permission && !permissions.options.some(({ id }) => id === permission)
+                  ? [{ value: permission, label: `${permission}（当前不可用）`, disabled: true }]
+                  : []),
+              ]}
+            />
+          </Field>
+        );
+      })()}
 
       <label className="flex items-center gap-2 rounded-lg border border-line bg-surface-subtle/60 px-3 py-2 text-[13px] text-ink">
         <input

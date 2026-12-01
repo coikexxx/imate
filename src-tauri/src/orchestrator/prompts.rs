@@ -11,12 +11,15 @@ const CONSTRAINTS: &str = "\
 # 回合约束\n\
 本次调用只是你的一次发言，调度由应用负责。说完就结束，不要等其他成员回复，不要反复查看文件等别人的进展。\n\
 以本回合的要求为准。群消息里更早的计划和发言只是参考，不是待办。\n\
+严格遵循当前项目的人设角色与行业语境，不要套用与当前业务无关的全局研发流程术语；在发言与汇报中引用项目文件时只写相对路径（例如 docs/pricing.md），不要输出 file:// 或本机绝对路径。\n\
 不得修改 .imates/，尤其是 .imates/rules/；需要调整规章时在汇报中提出，由用户通过规章编辑入口处理。";
 
 const PROTOCOL: &str = "\
 # 指令协议\n\
-回复末尾只能有一个闭合的 imates 代码块，之前的文字是发言。\n\
-reply 需要 message。discuss 需要 to 和 topic。assign 需要 decision 和 tasks，每项含 to、title、detail，可选 replaces_task_id 与 deliverables（files、requiredHeadings、criteria、checkCommand，用于自动核验客观产物）。rework 需要 task_id 和 feedback。\n\
+回复末尾只能有一个闭合的 imates 代码块，之前的文字是发言。代码块内必须是合法 JSON 对象且必填 action 字段（reply / discuss / assign / rework）。\n\
+reply 需要 message。discuss 需要 to 和 topic。assign 需要 decision 和 tasks，每项含 to、title、detail，可选 replaces_task_id 与 deliverables（files、requiredHeadings、criteria、checkCommand，用于自动核验客观产物）。\n\
+to 字段必须精确填写上方花名册中的成员显示名（如花名册第一列所示），严禁自造英文代号或未登记的 ID。\n\
+rework 可打回单个任务（task_id、feedback），也可使用 tasks: [{\"task_id\":\"...\",\"feedback\":\"...\"}] 一次并行打回多个互不冲突的任务。\n\
 replaces_task_id 只能引用本条指令内尚未被替代的 failed/cancelled 任务，同一批不能重复替代；跨指令重试请新建任务，不要填写 replaces_task_id。旧消息里的任务编号不代表本条指令的任务。\n\
 只有干预研判可以带 disposition：continue、end 或 replace。";
 
@@ -181,7 +184,7 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
             } else {
                 format!(
                     "违反规章或越界时，可用 rework 打回当前有效批次中未被替代的 done/failed 任务。\
-必须写任务编号，每个任务最多返工 {} 次。需要处理其他未完成的工作时，用 assign 派发新任务。",
+必须写任务编号，每个任务最多返工 {} 次；若多个不同文件的任务同时需要修订，优先用 rework.tasks 一次并行打回，避免多轮串行等待。需要处理其他未完成的工作时，用 assign 派发新任务。",
                     snapshot.rework_limit
                 )
             };
@@ -238,7 +241,10 @@ fn frozen_rules(snapshot: &TeamSnapshot<'_>) -> String {
 }
 
 fn frozen_roster(snapshot: &TeamSnapshot<'_>) -> String {
-    let mut text = format!("# 冻结的花名册（版本 {}）\n", snapshot.roster_version);
+    let mut text = format!(
+        "# 冻结的花名册（版本 {}；to 字段请精确填写下列成员显示名）\n",
+        snapshot.roster_version
+    );
     for member in snapshot.roster {
         text.push_str(&format!("- {}｜{}\n", member.name, member.role));
     }

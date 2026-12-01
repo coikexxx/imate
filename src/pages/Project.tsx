@@ -275,6 +275,7 @@ export default function Project() {
                 key={id}
                 projectId={id}
                 agents={agents}
+                folderPath={project.folderPath}
                 folderExists={detail.folderExists}
                 mention={mention}
                 onMentionUsed={consumeMention}

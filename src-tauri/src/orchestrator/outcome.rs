@@ -7,7 +7,7 @@ use crate::store::instructions::{self, Instruction, NewTask, TaskRecord, TaskVer
 use crate::store::messages;
 use crate::store::now_ms;
 use super::intervention::{apply_intervention, arm_next_input, park_leader};
-use super::protocol::{parse_final, rework_target_id, ActionKind, LimitContext};
+use super::protocol::{parse_final, rework_target_ids, ActionKind, LimitContext};
 use super::remedy::protocol_failed;
 use super::state::*;
 use super::verifier::format_gap_feedback;
@@ -131,12 +131,12 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
         return mark_waiting(conn, instruction, outcome.error.as_deref().unwrap_or("组长回合失败"));
     }
     let roster = agents::list(conn, &instruction.project_id)?;
-    let target = rework_target_id(&outcome.final_text);
-    let task = rework_limit(conn, instruction, target.as_deref())?;
+    let targets = rework_target_ids(&outcome.final_text);
+    let rework_tasks = rework_limits(conn, instruction, &targets)?;
     let guard = instruction_limits(instruction)?;
     let limits = LimitContext {
         discuss_rounds: instruction.discuss_rounds.max(0) as u32,
-        discuss_round_limit: guard.discuss_rounds, rework_limit: guard.reworks_per_task, task,
+        discuss_round_limit: guard.discuss_rounds, rework_limit: guard.reworks_per_task, rework_tasks,
         replacement_tasks: replacement_limits(conn, &instruction.id)?,
     };
     let parsed = match parse_final(&outcome.final_text, protocol_phase(&instruction.phase), &roster, &limits) {
@@ -162,7 +162,7 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
             messages::set_run(conn, inserted.decision_message_id, &run.id)?;
             let tx = conn.unchecked_transaction()?;
             save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
-            tx.execute("UPDATE instructions SET phase = 'execute', updated_at = ?1 WHERE id = ?2", params![now_ms(), instruction.id])?;
+            tx.execute("UPDATE instructions SET phase = 'execute', wait_reason = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), instruction.id])?;
             set_project_status(&tx, &instruction.project_id, "executing")?;
             finish_run(&tx, &run.id, outcome, "ok")?;
             remember_agent(&tx, run, agent, outcome)?;
@@ -176,7 +176,7 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
             }
             let now = now_ms();
             tx.execute(
-                "UPDATE instructions SET status = 'completed', finished_at = ?1, updated_at = ?1 WHERE id = ?2",
+                "UPDATE instructions SET status = 'completed', wait_reason = NULL, finished_at = ?1, updated_at = ?1 WHERE id = ?2",
                 params![now, instruction.id],
             )?;
             set_project_status(&tx, &instruction.project_id, "idle")?;
@@ -194,7 +194,7 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
                 ..StoredSnapshot::default()
             };
             tx.execute(
-                "UPDATE instructions SET phase = 'discuss', discuss_rounds = discuss_rounds + 1, context_snapshot_json = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE instructions SET phase = 'discuss', discuss_rounds = discuss_rounds + 1, wait_reason = NULL, context_snapshot_json = ?1, updated_at = ?2 WHERE id = ?3",
                 params![serde_json::to_string(&stored).map_err(|error| invalid(error.to_string()))?, now_ms(), instruction.id],
             )?;
             set_project_status(&tx, &instruction.project_id, "discussing")?;
@@ -202,10 +202,10 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
             remember_agent(&tx, run, agent, outcome)?;
             tx.commit()?;
         }
-        ActionKind::Rework { task_id, feedback } => {
+        ActionKind::Rework { items } => {
             let tx = conn.unchecked_transaction()?;
             save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
-            queue_rework(&tx, instruction, &task_id, &feedback)?;
+            queue_reworks(&tx, instruction, &items)?;
             finish_run(&tx, &run.id, outcome, "ok")?;
             remember_agent(&tx, run, agent, outcome)?;
             tx.commit()?;

@@ -49,7 +49,7 @@ pub struct LimitContext {
     pub discuss_round_limit: u32,
     /// 单个任务允许的返工次数上限。
     pub rework_limit: u32,
-    pub task: Option<TaskLimit>,
+    pub rework_tasks: Vec<TaskLimit>,
     pub replacement_tasks: Vec<ReplacementLimit>,
 }
 
@@ -61,13 +61,20 @@ pub enum Disposition {
     Replace,
 }
 
+/// 返工清单中的一项。支持单任务简写与多任务并行批量打回。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReworkItem {
+    pub task_id: String,
+    pub feedback: String,
+}
+
 /// 已绑定成员 ID 的动作。`to` 是 Agent ID，不再是显示名。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionKind {
     Reply { message: String },
     Discuss { to: Vec<String>, topic: String },
     Assign { decision: String, tasks: Vec<AssignedTask> },
-    Rework { task_id: String, feedback: String },
+    Rework { items: Vec<ReworkItem> },
 }
 
 /// 派工清单中的一项。`to` 是绑定后的 Agent ID。
@@ -124,12 +131,30 @@ pub fn parse_final(
 }
 
 /// 查询返工目标前先按正式协议定位围栏，并按相同规则裁掉编号的首尾空白。
-pub(super) fn rework_target_id(text: &str) -> Option<String> {
-    let (_, json) = split_trailing_fence(text).ok()?;
-    if json.len() > BLOCK_MAX_BYTES { return None; }
-    let value: Value = serde_json::from_str(&json).ok()?;
-    if value["action"].as_str()? != "rework" { return None; }
-    Some(value["task_id"].as_str()?.trim().to_string())
+/// 兼容单个 `task_id` 与批量 `tasks` 数组。
+pub(super) fn rework_target_ids(text: &str) -> Vec<String> {
+    let Ok((_, json)) = split_trailing_fence(text) else { return Vec::new(); };
+    if json.len() > BLOCK_MAX_BYTES { return Vec::new(); }
+    let Ok(value) = serde_json::from_str::<Value>(&json) else { return Vec::new(); };
+    if value["action"].as_str() != Some("rework") { return Vec::new(); }
+    if let Some(items) = value.get("tasks").and_then(Value::as_array) {
+        let mut ids = Vec::new();
+        for item in items {
+            let raw = item.get("task_id").or_else(|| item.get("taskId")).and_then(Value::as_str);
+            if let Some(id) = raw.map(str::trim).filter(|id| !id.is_empty()) {
+                if !ids.iter().any(|existing| existing == id) {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+        return ids;
+    }
+    value["task_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| vec![id.to_string()])
+        .unwrap_or_default()
 }
 
 fn invalid(message: impl Into<String>) -> AppError {
@@ -215,11 +240,19 @@ fn parse_action(json: &str, agents: &[Agent]) -> AppResult<ProtocolAction> {
             }
         }
         "rework" => {
-            expect_keys(obj, &["action", "task_id", "feedback", "disposition"])?;
-            ActionKind::Rework {
-                task_id: require_text(obj.get("task_id"), "task_id", LONG_MAX)?,
-                feedback: require_text(obj.get("feedback"), "feedback", LONG_MAX)?,
-            }
+            expect_keys(obj, &["action", "task_id", "feedback", "tasks", "disposition"])?;
+            let items = if let Some(tasks_value) = obj.get("tasks") {
+                if obj.contains_key("task_id") || obj.contains_key("feedback") {
+                    return Err(invalid("rework 使用 tasks 批量返工时不能同时提供顶层 task_id 或 feedback"));
+                }
+                parse_rework_items(tasks_value)?
+            } else {
+                vec![ReworkItem {
+                    task_id: require_text(obj.get("task_id"), "task_id", LONG_MAX)?,
+                    feedback: require_text(obj.get("feedback"), "feedback", LONG_MAX)?,
+                }]
+            };
+            ActionKind::Rework { items }
         }
         other => return Err(invalid(format!("未知 action：{other}"))),
     };
@@ -401,6 +434,29 @@ fn normalize_deliverables(raw: Option<TaskDeliverables>) -> AppResult<Option<Tas
     Ok((!normalized.is_empty()).then_some(normalized))
 }
 
+fn parse_rework_items(value: &Value) -> AppResult<Vec<ReworkItem>> {
+    let list = value.as_array().ok_or_else(|| invalid("rework.tasks 必须是数组"))?;
+    if list.is_empty() {
+        return Err(invalid("rework.tasks 不能为空"));
+    }
+    let mut items = Vec::with_capacity(list.len());
+    let mut seen = std::collections::HashSet::new();
+    for raw in list {
+        let obj = raw.as_object().ok_or_else(|| invalid("rework.tasks 的每一项必须是对象"))?;
+        expect_keys(obj, &["task_id", "taskId", "feedback"])?;
+        if obj.contains_key("task_id") && obj.contains_key("taskId") {
+            return Err(invalid("rework.tasks 项不能同时提供 task_id 和 taskId"));
+        }
+        let task_id = require_text(obj.get("task_id").or_else(|| obj.get("taskId")), "task_id", LONG_MAX)?;
+        if !seen.insert(task_id.clone()) {
+            return Err(invalid(format!("rework.tasks 包含重复的 task_id「{task_id}」")));
+        }
+        let feedback = require_text(obj.get("feedback"), "feedback", LONG_MAX)?;
+        items.push(ReworkItem { task_id, feedback });
+    }
+    Ok(items)
+}
+
 fn validate_phase(phase: Phase, action: &ProtocolAction, limits: &LimitContext) -> AppResult<()> {
     if phase != Phase::Intervention && action.disposition.is_some() {
         return Err(invalid("当前阶段不能使用 disposition"));
@@ -418,7 +474,7 @@ fn validate_phase(phase: Phase, action: &ProtocolAction, limits: &LimitContext) 
         },
         Phase::Review => match &action.kind {
             ActionKind::Reply { .. } | ActionKind::Assign { .. } => Ok(()),
-            ActionKind::Rework { task_id, .. } => validate_rework(task_id, limits),
+            ActionKind::Rework { items } => validate_rework(items, limits),
             ActionKind::Discuss { .. } if limits.discuss_rounds < limits.discuss_round_limit => Ok(()),
             ActionKind::Discuss { .. } => Err(invalid(format!(
                 "审校或讨论已达 {} 轮，验收必须使用 reply、rework 或 assign",
@@ -434,15 +490,20 @@ fn validate_phase(phase: Phase, action: &ProtocolAction, limits: &LimitContext) 
     }
 }
 
-fn validate_rework(task_id: &str, limits: &LimitContext) -> AppResult<()> {
-    let Some(task) = limits.task.as_ref().filter(|task| task.id == task_id) else {
-        return Err(invalid("rework 的 task_id 必须指向本条指令当前批次中未被替代的任务，需要继续处理时请用 assign 派工"));
-    };
-    if task.status != "done" && task.status != "failed" {
-        return Err(invalid(format!("任务状态 {} 不能返工", task.status)));
+fn validate_rework(items: &[ReworkItem], limits: &LimitContext) -> AppResult<()> {
+    if items.is_empty() {
+        return Err(invalid("rework 至少需要一个目标任务"));
     }
-    if task.rework_count >= limits.rework_limit {
-        return Err(invalid(format!("任务已达返工上限（{} 次）", limits.rework_limit)));
+    for item in items {
+        let Some(task) = limits.rework_tasks.iter().find(|task| task.id == item.task_id) else {
+            return Err(invalid("rework 的 task_id 必须指向本条指令当前批次中未被替代的任务，需要继续处理时请用 assign 派工"));
+        };
+        if task.status != "done" && task.status != "failed" {
+            return Err(invalid(format!("任务状态 {} 不能返工", task.status)));
+        }
+        if task.rework_count >= limits.rework_limit {
+            return Err(invalid(format!("任务已达返工上限（{} 次）", limits.rework_limit)));
+        }
     }
     Ok(())
 }
@@ -481,7 +542,46 @@ mod tests {
         }
     }
     fn limits(rounds: u32, task: Option<TaskLimit>) -> LimitContext {
-        LimitContext { discuss_rounds: rounds, discuss_round_limit: 3, rework_limit: 2, task, replacement_tasks: Vec::new() }
+        LimitContext {
+            discuss_rounds: rounds,
+            discuss_round_limit: 3,
+            rework_limit: 2,
+            rework_tasks: task.into_iter().collect(),
+            replacement_tasks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn batch_rework_parses_multiple_tasks_and_rejects_duplicates_or_mixed_fields() {
+        let agents = vec![agent("a", "组长"), agent("b", "前端")];
+        let batch = "```imates\n{\"action\":\"rework\",\"tasks\":[{\"task_id\":\"t1\",\"feedback\":\"统一满减口径\"},{\"taskId\":\"t2\",\"feedback\":\"修正毛利率尾数\"}]}\n```";
+        assert_eq!(rework_target_ids(batch), vec!["t1", "t2"]);
+        let ctx = LimitContext {
+            discuss_rounds: 0,
+            discuss_round_limit: 3,
+            rework_limit: 2,
+            rework_tasks: vec![task("t1", "done", 0), task("t2", "done", 1)],
+            replacement_tasks: Vec::new(),
+        };
+        let parsed = parse_final(batch, Phase::Review, &agents, &ctx).unwrap();
+        assert_eq!(
+            parsed.action.kind,
+            ActionKind::Rework {
+                items: vec![
+                    ReworkItem { task_id: "t1".into(), feedback: "统一满减口径".into() },
+                    ReworkItem { task_id: "t2".into(), feedback: "修正毛利率尾数".into() },
+                ]
+            }
+        );
+
+        let dup = "```imates\n{\"action\":\"rework\",\"tasks\":[{\"task_id\":\"t1\",\"feedback\":\"a\"},{\"task_id\":\"t1\",\"feedback\":\"b\"}]}\n```";
+        assert!(parse_final(dup, Phase::Review, &agents, &ctx).unwrap_err().to_string().contains("重复"));
+
+        let mixed = "```imates\n{\"action\":\"rework\",\"task_id\":\"t1\",\"tasks\":[{\"task_id\":\"t1\",\"feedback\":\"a\"}]}\n```";
+        assert!(parse_final(mixed, Phase::Review, &agents, &ctx).unwrap_err().to_string().contains("不能同时提供"));
+
+        let over_limit = LimitContext { rework_tasks: vec![task("t1", "done", 0), task("t2", "done", 2)], ..ctx };
+        assert!(parse_final(batch, Phase::Review, &agents, &over_limit).unwrap_err().to_string().contains("返工上限"));
     }
 
     #[test]
