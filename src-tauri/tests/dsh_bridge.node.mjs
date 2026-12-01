@@ -18,6 +18,36 @@ test('来源 profile 仅通过只读接口组合，不触发原生 profile 迁�
   assert.deepEqual(readSourceRows(boot,{home:'/source',installAnchor:'/install'},'web').map(row=>row.id),['base','web','home']);
 });
 
+test('来源 profile 仅有 cordis.patch.yml 而无 package.json 时只读借用 headless 基础层，全空时仍报错',()=>{
+  const makeBoot = hasWebPatch => ({
+    resolveProfileDir: name => `/source/${name}`,
+    readProfileManifest: (_bin, dir) => {
+      if (dir === '/source/web') {
+        const err = new Error('ENOENT: no such file or directory');
+        err.code = 'ENOENT';
+        throw err;
+      }
+      return dir === '/source/headless' ? { dsh:{profile:{bundles:['base']}} } : { dsh:{bundle:{patch:'base.yml'}} };
+    },
+    readProfileVersionExemptions: () => ({}),
+    resolveBundleDir: () => '/bundle',
+    assertBundlePlatform: () => {}, evaluatePluginCompatibility: () => undefined,
+    bundlePatchPaths: () => ['/bundle/base.yml'],
+    loadOverlayPatches: () => [{id:'base'}],
+    loadOptionalPatches: (_bin, path) => {
+      const p = path.replaceAll('\\','/');
+      if (p.endsWith('web/cordis.patch.yml')) return hasWebPatch ? [{id:'web-custom'}] : null;
+      return [{id:'home'}];
+    },
+    composeEntries: layers => layers.flat(),
+  });
+  assert.deepEqual(
+    readSourceRows(makeBoot(true), {home:'/source',installAnchor:'/install'}, 'web').map(row=>row.id),
+    ['base','web-custom','home'],
+  );
+  assert.throws(() => readSourceRows(makeBoot(false), {home:'/source',installAnchor:'/install'}, 'web'), /ENOENT/);
+});
+
 function fixture() {
   const updates = [];
   const rows = [

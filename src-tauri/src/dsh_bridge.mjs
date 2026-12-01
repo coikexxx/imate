@@ -13,11 +13,27 @@ const accountNeeded = config => config.operation === 'catalog' || config.selecti
 
 export function readSourceRows(boot, context, profile) {
   const dir = boot.resolveProfileDir(profile, context.home);
-  // loadProfileDirectory 会迁移废弃 bundle；这里仅使用原生只读接口，保持来源配置原样。
-  const manifest = boot.readProfileManifest('dsh', dir);
-  const exemptions = boot.readProfileVersionExemptions(dir);
+  const patchOverlay = boot.loadOptionalPatches('dsh', join(dir, 'cordis.patch.yml'));
+  let manifestDir = dir;
+  let manifest;
+  try {
+    // loadProfileDirectory 会迁移废弃 bundle；这里仅使用原生只读接口，保持来源配置原样。
+    manifest = boot.readProfileManifest('dsh', dir);
+  } catch (error) {
+    // 常见场景：外部工具（如 cc-switch）仅写入 web/cordis.patch.yml，尚未启动过 dsh web 生成 package.json。
+    // 此时只读借用 headless 的基础 bundle 清单，仍叠加来源 profile 自己的 cordis.patch.yml。
+    const missingManifest = error?.code === 'ENOENT' || String(error).includes('ENOENT');
+    const fallbackDir = profile !== 'headless' ? boot.resolveProfileDir('headless', context.home) : null;
+    if (missingManifest && patchOverlay && fallbackDir && fallbackDir !== dir) {
+      manifestDir = fallbackDir;
+      manifest = boot.readProfileManifest('dsh', fallbackDir);
+    } else {
+      throw error;
+    }
+  }
+  const exemptions = boot.readProfileVersionExemptions(manifestDir);
   const layers = (manifest.dsh?.profile?.bundles ?? []).flatMap(packageName => {
-    const packageDir = boot.resolveBundleDir('dsh', packageName, context.installAnchor, dir);
+    const packageDir = boot.resolveBundleDir('dsh', packageName, context.installAnchor, manifestDir);
     const bundleManifest = boot.readProfileManifest('dsh', packageDir);
     const bundle = bundleManifest.dsh?.bundle;
     if (!bundle) throw new Error('Dsh 来源 bundle 配置不可用');
@@ -26,7 +42,7 @@ export function readSourceRows(boot, context, profile) {
     if (issue && !issue.exempted) throw new Error('Dsh 来源 bundle 版本不兼容');
     return boot.bundlePatchPaths(packageDir, bundle).map(path => boot.loadOverlayPatches('dsh', path));
   });
-  return boot.composeEntries([...layers, boot.loadOptionalPatches('dsh', join(dir, 'cordis.patch.yml')) ?? [],
+  return boot.composeEntries([...layers, patchOverlay ?? [],
     boot.loadOptionalPatches('dsh', join(context.home, 'cordis.patch.yml')) ?? []]);
 }
 
