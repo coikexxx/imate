@@ -719,6 +719,75 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--color-accent);
   background: var(--color-line-strong);
   flex-shrink: 0;
 }
+.studio-live-activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--color-line);
+}
+.studio-live-activity-card {
+  border-radius: 10px;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface-subtle);
+  padding: 9px 12px;
+}
+.studio-live-activity-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+.studio-live-activity-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 999px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .studio-live-activity-dot { animation: trajectory-pulse 1.8s ease-in-out infinite; }
+}
+.studio-live-activity-name {
+  font-weight: 600;
+  color: var(--color-ink);
+}
+.studio-live-activity-stage {
+  border-radius: 5px;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface);
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--color-ink-secondary);
+}
+.studio-live-activity-elapsed {
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-ink-muted);
+}
+.studio-live-activity-current {
+  margin-top: 5px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+}
+.studio-live-activity-trail {
+  margin-top: 5px;
+  padding-left: 12px;
+  border-left: 1.5px solid var(--color-line-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--color-ink-muted);
+  overflow-wrap: anywhere;
+}
 .studio-composer {
   padding: 12px 16px;
   border-top: 1px solid var(--color-line);

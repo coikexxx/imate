@@ -52,7 +52,36 @@ describe("运行输出归并", () => {
     const subscription = attachProjectEvents(async () => () => { removed += 1; }, () => {});
     subscription.dispose();
     await subscription.ready;
-    expect(removed).toBe(6);
+    expect(removed).toBe(7);
+  });
+
+  it("实时活动事件按回合累积，刷新快照可恢复多并行回合，终态自动清理", () => {
+    const store = createProjectStore();
+    const state = store.getState();
+    state.beginHydrate("甲");
+    state.hydrate("甲", [], {
+      active: null,
+      activeRuns: [
+        {
+          projectId: "甲", runId: "r1", agentId: "a1", messageId: null, status: "working", seq: 0, partialText: "",
+          stage: "执行：写文档", startedAt: 1000, activities: [{ seq: 1, kind: "stage", text: "正在启动并思考…", at: 1000 }],
+        },
+        {
+          projectId: "甲", runId: "r2", agentId: "a2", messageId: null, status: "thinking", seq: 0, partialText: "",
+          stage: "执行：写测试", startedAt: 1001, activities: [{ seq: 1, kind: "stage", text: "正在启动并思考…", at: 1001 }],
+        },
+      ],
+      cleanupRequired: [],
+    });
+    expect(Object.keys(store.getState().runActivities)).toEqual(["r1", "r2"]);
+    state.applyEvent("run:activity", {
+      projectId: "甲", runId: "r1", agentId: "a1", stage: "执行：写文档", startedAt: 1000,
+      entry: { seq: 2, kind: "tool", text: "写入文件：docs/a.md", at: 2000 },
+    });
+    expect(store.getState().runActivities.r1.entries.map((e) => e.text)).toEqual(["正在启动并思考…", "写入文件：docs/a.md"]);
+    state.applyEvent("run:finished", { projectId: "甲", runId: "r1", agentId: "a1", seq: 1, status: "ok", error: null });
+    expect(store.getState().runActivities.r1).toBeUndefined();
+    expect(store.getState().runActivities.r2).toBeDefined();
   });
   it("加载期间结束的回合不会被较旧的运行快照复活", () => {
     const store = createProjectStore(); const state = store.getState();

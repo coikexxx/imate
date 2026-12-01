@@ -901,10 +901,9 @@ mod integration_tests {
         assert_eq!(direct_snap.message_id, Some(started.agent_message_id));
         state.runtime_lock().unwrap().remove(&first, &started.run_id);
 
-        state.runtime_lock().unwrap().team_started(&first, RuntimeSnapshot {
-            project_id: first.clone(), run_id: "team-run-1".into(), agent_id: started.prepared.agent.id.clone(),
-            message_id: None, status: "thinking".into(), seq: 0, partial_text: String::new(),
-        });
+        state.runtime_lock().unwrap().team_started(&first, RuntimeSnapshot::new(
+            first.clone(), "team-run-1", started.prepared.agent.id.clone(), None, "团队讨论",
+        ));
         let team_snap = state.runtime_snapshot(&first).unwrap().active.unwrap();
         assert_eq!(team_snap.message_id, None);
     }

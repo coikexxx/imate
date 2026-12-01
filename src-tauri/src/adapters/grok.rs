@@ -100,8 +100,9 @@ impl CliAdapter for GrokAdapter {
                         Some("tool_use") => {
                             if let Some(id) = block["id"].as_str() {
                                 if self.active_tools.insert(id.into()) {
-                                    // 只报工具名，不带参数，避免路径和内容进入界面与日志。
-                                    events.push(AgentEvent::ToolUse { name: block["name"].as_str().unwrap_or("工具").into(), summary: "正在运行工具".into() });
+                                    let name = block["name"].as_str().unwrap_or("工具");
+                                    let summary = super::format_tool_activity(name, &block["input"]);
+                                    events.push(AgentEvent::ToolUse { name: name.into(), summary });
                                     events.push(AgentEvent::ToolState { active: true });
                                 }
                             }
@@ -220,7 +221,7 @@ mod tests {
     fn execute_and_resume_share_a_session_and_report_per_turn_numbers() {
         let execute = feed(include_str!("../../tests/fixtures/grok/execute.jsonl"), RunMode::Execute);
         assert!(execute.iter().any(|e| matches!(e, AgentEvent::SessionStarted { session_id } if session_id == "01a1c3fa-67ee-7753-b052-bd4b77b54600")));
-        assert!(execute.iter().any(|e| matches!(e, AgentEvent::ToolUse { name, summary } if name == "write" && !summary.contains("hello.txt"))));
+        assert!(execute.iter().any(|e| matches!(e, AgentEvent::ToolUse { name, summary } if name == "write" && summary.contains("写入文件：") && summary.contains("hello.txt"))));
         let (final_text, usage) = completion(&execute);
         assert!(final_text.contains("hello.txt"));
         assert_eq!((usage.input_tokens, usage.output_tokens, usage.cost_usd), (Some(18531), Some(260), Some(0.049374)));

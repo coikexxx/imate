@@ -14,6 +14,7 @@ import { Icon } from "../ui/Icon";
 import { Switch } from "../ui/Switch";
 import { Button } from "../ui/ui";
 import { InstructionBar } from "./InstructionBar";
+import { LiveActivityStrip } from "./LiveActivityStrip";
 
 const EMPTY_TASKS: TaskItem[] = [];
 
@@ -176,12 +177,15 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
     if ((initialLoad || stickToBottom.current) && box.scrollHeight > box.clientHeight) {
       box.scrollTop = box.scrollHeight;
     }
-  }, [state.messages, state.streams, projectId]);
+  }, [state.messages, state.streams, state.runActivities, projectId]);
 
   const projectMatches = state.projectId === projectId;
   const tasks = useStore(projectStore, (current) => (current.projectId === projectId ? current.tasks : EMPTY_TASKS));
   const visibleMessages = projectMatches ? state.messages : [];
   const visibleStreams = projectMatches ? Object.values(state.streams) : [];
+  const visibleActivities = projectMatches
+    ? Object.values(state.runActivities).sort((a, b) => a.startedAt - b.startedAt)
+    : [];
   const visibleCleanup = projectMatches ? state.cleanupRequired : [];
   const lastRun = projectMatches ? state.lastRun : null;
   const runNotice = lastRun ? describeRunFinished(lastRun.status, lastRun.error) : null;
@@ -471,6 +475,8 @@ export function ChatPanel({ projectId, agents, folderExists, mention, onMentionU
               </div>
             </article>
           ))}
+
+        {visibleActivities.length > 0 && <LiveActivityStrip activities={visibleActivities} agents={agents} />}
       </div>
 
       {visibleCleanup.map((notice) => {

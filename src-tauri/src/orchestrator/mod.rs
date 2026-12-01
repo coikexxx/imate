@@ -1771,5 +1771,93 @@ mod tests {
             _ => panic!("expected legacy discuss pending"),
         }
     }
+
+    #[test]
+    fn disjoint_file_tasks_for_different_members_execute_in_parallel_with_isolated_verifier_feedback() {
+        let (conn, project_id, _) = setup(&["前端", "后端"]);
+        start_team(&conn, &project_id);
+        let triage = advance(&conn, &project_id).unwrap();
+        assert!(triage[0].lightweight_stage);
+        assert_eq!(triage[0].stage_label, "组长研判");
+
+        let assign = fence(
+            "并行派工。",
+            r###"{"action":"assign","decision":"双线并行","tasks":[
+                {"to":"前端","title":"写前端文档","detail":"写 docs/fe.md","deliverables":{"files":["docs/fe.md"],"requiredHeadings":["## 概览"]}},
+                {"to":"后端","title":"写后端文档","detail":"写 docs/be.md","deliverables":{"files":["docs/be.md"],"requiredHeadings":["## 接口"]}}
+            ]}"###,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+
+        let wave1 = advance(&conn, &project_id).unwrap();
+        assert_eq!(wave1.len(), 2, "互不重叠文件且不同成员的两个任务应并行派发");
+        assert!(!wave1[0].lightweight_stage && !wave1[1].lightweight_stage);
+        assert!(wave1[0].stage_label.starts_with("执行："));
+
+        // 两个并行任务同时客观核验失败：各自保留独立缺口反馈，且等两个都结束才留在 execute
+        let fail_fe = crate::store::instructions::TaskVerification {
+            passed: false,
+            checked_at: 1,
+            checks: vec![crate::store::instructions::VerificationCheck {
+                kind: "heading".into(),
+                target: "## 概览".into(),
+                passed: false,
+                detail: "前端文档缺概览".into(),
+            }],
+            summary: "前端缺口".into(),
+        };
+        let fail_be = crate::store::instructions::TaskVerification {
+            passed: false,
+            checked_at: 1,
+            checks: vec![crate::store::instructions::VerificationCheck {
+                kind: "heading".into(),
+                target: "## 接口".into(),
+                passed: false,
+                detail: "后端文档缺接口".into(),
+            }],
+            summary: "后端缺口".into(),
+        };
+        apply_outcome_with_verification(&conn, &wave1[0].run_id, &ok_text("前端提交"), Some(fail_fe)).unwrap();
+        // 第二个还在运行，不能提前切 phase
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap().unwrap().phase, "execute");
+        apply_outcome_with_verification(&conn, &wave1[1].run_id, &ok_text("后端提交"), Some(fail_be)).unwrap();
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap().unwrap().phase, "execute");
+
+        // 下一波仍并行自修，各自提示词只带自己的缺口反馈
+        let wave2 = advance(&conn, &project_id).unwrap();
+        assert_eq!(wave2.len(), 2);
+        assert!(wave2[0].prompt.contains("前端文档缺概览") && !wave2[0].prompt.contains("后端文档缺接口"));
+        assert!(wave2[1].prompt.contains("后端文档缺接口") && !wave2[1].prompt.contains("前端文档缺概览"));
+
+        // 两个都通过后，第二个结束时统一进入 review
+        let pass = crate::store::instructions::TaskVerification {
+            passed: true,
+            checked_at: 2,
+            checks: vec![],
+            summary: "通过".into(),
+        };
+        apply_outcome_with_verification(&conn, &wave2[0].run_id, &ok_text("前端补齐"), Some(pass.clone())).unwrap();
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap().unwrap().phase, "execute");
+        apply_outcome_with_verification(&conn, &wave2[1].run_id, &ok_text("后端补齐"), Some(pass)).unwrap();
+        assert_eq!(instructions::active_instruction(&conn, &project_id).unwrap().unwrap().phase, "review");
+    }
+
+    #[test]
+    fn overlapping_files_or_same_member_or_check_command_stay_serial() {
+        let (conn, project_id, _) = setup(&["前端", "后端"]);
+        start_team(&conn, &project_id);
+        let triage = advance(&conn, &project_id).unwrap();
+        let assign = fence(
+            "派工。",
+            r#"{"action":"assign","decision":"含重叠文件与命令","tasks":[
+                {"to":"前端","title":"任务一","detail":"写 shared.md","deliverables":{"files":["docs/shared.md"]}},
+                {"to":"后端","title":"任务二","detail":"也写 shared.md","deliverables":{"files":["docs/shared.md"]}},
+                {"to":"后端","title":"任务三","detail":"带核验命令","deliverables":{"files":["docs/other.md"],"checkCommand":"npm test"}}
+            ]}"#,
+        );
+        apply_outcome(&conn, &triage[0].run_id, &ok_text(&assign)).unwrap();
+        let wave = advance(&conn, &project_id).unwrap();
+        assert_eq!(wave.len(), 1, "文件重叠与携带 checkCommand 的任务必须串行执行");
+    }
 }
 

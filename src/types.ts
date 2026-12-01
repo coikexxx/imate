@@ -186,6 +186,20 @@ export interface RunFinished {
   status: "ok" | "failed" | "timeout" | "cancelled"; error: string | null;
   replacement?: { runId: string; messageId: number };
 }
+export interface RunActivityEntry {
+  seq: number;
+  kind: "stage" | "tool" | "thinking" | "writing" | "retry" | string;
+  text: string;
+  at: number;
+}
+export interface RunActivityEvent {
+  projectId: string;
+  runId: string;
+  agentId: string;
+  stage: string;
+  startedAt: number;
+  entry: RunActivityEntry;
+}
 export interface RuntimeSnapshot {
   projectId: string;
   runId: string;
@@ -194,9 +208,16 @@ export interface RuntimeSnapshot {
   status: AgentStatus;
   seq: number;
   partialText: string;
+  stage?: string;
+  startedAt?: number;
+  activities?: RunActivityEntry[];
 }
 export interface CleanupNotice { runId: string; projectId: string | null; folderPath: string }
-export interface ProjectRuntime { active: RuntimeSnapshot | null; cleanupRequired: CleanupNotice[] }
+export interface ProjectRuntime {
+  active: RuntimeSnapshot | null;
+  activeRuns?: RuntimeSnapshot[];
+  cleanupRequired: CleanupNotice[];
+}
 export interface SendMessageResponse { runId: string; userMessage: Message; agentMessageId: number }
 
 export interface FileEntry { path: string; name: string; isDir: boolean }
@@ -266,6 +287,7 @@ export interface ProjectEventMap {
   "message:delta": MessageDelta;
   "message:new": MessageNew;
   "agent:status": AgentStatusEvent;
+  "run:activity": RunActivityEvent;
   "run:finished": RunFinished;
   "files:changed": FilesChanged;
   "rules:changed": RulesChanged;

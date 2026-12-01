@@ -106,7 +106,30 @@ pub fn rebuild_turn(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Ap
     // 同一逻辑回合只补救一次：会话重建后的回合不再触发协议重发。
     let new_run = insert_run_with(&tx, &agent, &run.mode, &instruction.id, run.task_id.as_deref(), bound, run.elevated, true)?;
     tx.commit()?;
-    let mut rebuilt = spec(new_run, agent.id, &instruction.id, run.task_id, &run.mode, prompt, bound, run.elevated);
+    let mut rebuilt = spec(new_run, agent.id, &instruction.id, run.task_id.clone(), &run.mode, prompt, bound, run.elevated);
+    rebuilt.stage_label = if run.mode == "execute" {
+        if let Some(task_id) = run.task_id.as_deref() {
+            let title = instructions::get_task(conn, task_id).ok().map(|t| t.title);
+            stage_label_for(Stage::Execute, false, title.as_deref())
+        } else {
+            "点名执行".into()
+        }
+    } else if run.is_leader.unwrap_or(agent.is_leader) {
+        let stage = match instruction.phase.as_str() {
+            "decide" => Stage::Decide,
+            "review" => Stage::Review,
+            "intervention" => Stage::Intervention,
+            _ => Stage::Triage,
+        };
+        stage_label_for(stage, false, None)
+    } else {
+        let peer_review = matches!(
+            load_snapshot(&instruction.context_snapshot_json).ok().and_then(|s| s.pending),
+            Some(StoredPending::Discuss { return_phase, .. }) if return_phase == "review"
+        );
+        stage_label_for(Stage::Discuss, peer_review, None)
+    };
+    rebuilt.lightweight_stage = run.mode == "discuss";
     rebuilt.limits = instruction_limits(&instruction)?;
     Ok(Some(rebuilt))
 }

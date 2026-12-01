@@ -258,8 +258,10 @@ pub(super) fn apply_execute(
                     )?;
                     let fresh_inst = instructions::get(conn, &instruction.id)?;
                     let mut snap = load_snapshot(&fresh_inst.context_snapshot_json)?;
+                    let feedback = format!("{VERIFY_GAP_MARKER}{}", format_gap_feedback(&check_report));
                     snap.rework_task = Some(task_id.clone());
-                    snap.rework_feedback = Some(format!("{VERIFY_GAP_MARKER}{}", format_gap_feedback(&check_report)));
+                    snap.rework_feedback = Some(feedback.clone());
+                    snap.rework_feedbacks.insert(task_id.clone(), feedback);
                     save_snapshot(conn, &instruction.id, &snap)?;
                     messages::insert(
                         conn,
@@ -291,15 +293,25 @@ pub(super) fn apply_execute(
     }
     finish_run(conn, &run.id, outcome, &outcome.status)?;
     remember_agent(conn, run, agent, outcome)?;
+    // 并行执行波次里只要还有其他任务在跑，先等待同波次全部落库，再统一决定是否切入 review 或消费排队干预。
+    if running_count(conn, &instruction.id)? > 0 {
+        return Ok(());
+    }
     let pending: i64 = conn.query_row(
         "SELECT COUNT(*) FROM tasks WHERE instruction_id = ?1 AND batch_id = ?2 \
          AND superseded_by_task_id IS NULL AND status IN ('pending', 'running')",
         params![instruction.id, instruction.current_batch],
         |row| row.get(0),
     )?;
-    let next_phase = if bounced_by_verifier {
+    let failed_in_batch: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM tasks WHERE instruction_id = ?1 AND batch_id = ?2 \
+         AND superseded_by_task_id IS NULL AND status = 'failed'",
+        params![instruction.id, instruction.current_batch],
+        |row| row.get(0),
+    )?;
+    let next_phase = if bounced_by_verifier && failed_in_batch == 0 {
         "execute"
-    } else if pending == 0 || outcome.status != "ok" || verification_exhausted {
+    } else if pending == 0 || outcome.status != "ok" || verification_exhausted || failed_in_batch > 0 {
         "review"
     } else {
         "execute"

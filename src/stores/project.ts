@@ -1,4 +1,5 @@
 import { createStore } from "zustand/vanilla";
+import { liveActivityFromSnapshot, mergeRunActivity, type LiveRunActivity } from "../lib/liveActivity";
 import type { AgentStatus, Message, ProjectEventMap, ProjectRuntime, RunFinished, TaskItem } from "../types";
 
 export interface StreamText { projectId: string; runId: string; seq: number; text: string }
@@ -15,6 +16,8 @@ interface ProjectState {
   projectId: string;
   messages: Message[];
   streams: Record<string, Stream>;
+  /** 每个正在运行回合的实时阶段、耗时起点与工具微轨迹，终态后自动清理。 */
+  runActivities: Record<string, LiveRunActivity>;
   agentStatuses: Record<string, AgentStatus>;
   activeRunId: string | null;
   /** 正在运行的回合，按开始顺序。并行讨论时不止一个。 */
@@ -57,10 +60,10 @@ function latestRun(live: string[]): string | null {
 }
 export function createProjectStore() {
   return createStore<ProjectState>((set, get) => ({
-    projectId: "", messages: [], streams: {}, agentStatuses: {}, activeRunId: null, liveRuns: [],
+    projectId: "", messages: [], streams: {}, runActivities: {}, agentStatuses: {}, activeRunId: null, liveRuns: [],
     cleanupRequired: [], lastRun: null, error: null, sending: false, hydrating: false, buffered: [],
     changedFiles: [], filesTick: 0, rulesTick: 0, tasks: [],
-    beginHydrate: (projectId) => set({ projectId, messages: [], streams: {}, agentStatuses: {}, activeRunId: null, liveRuns: [],
+    beginHydrate: (projectId) => set({ projectId, messages: [], streams: {}, runActivities: {}, agentStatuses: {}, activeRunId: null, liveRuns: [],
       cleanupRequired: [], lastRun: null, error: null, sending: false, hydrating: true, buffered: [],
       changedFiles: [], filesTick: 0, rulesTick: 0, tasks: [] }),
     mergeHistory: (projectId, messages) => {
@@ -72,9 +75,13 @@ export function createProjectStore() {
       const buffered = get().buffered;
       set((state) => {
         const streams = { ...state.streams };
+        const runActivities = { ...state.runActivities };
         const agentStatuses = { ...state.agentStatuses };
-        if (runtime.active) {
-          const active = runtime.active;
+        const snapshots = runtime.activeRuns && runtime.activeRuns.length > 0
+          ? runtime.activeRuns
+          : runtime.active ? [runtime.active] : [];
+        const liveRuns: string[] = [];
+        for (const active of snapshots) {
           const previous = streams[active.runId];
           // 优先使用后端显式下发的占位消息 ID；团队回合为 null，绝不误绑到该成员上一条已完成的历史消息。
           const placeholder = history
@@ -90,9 +97,13 @@ export function createProjectStore() {
           streams[active.runId] = { ...streamFor(projectId, active.runId, active.agentId), text: active.partialText,
             seq: active.seq, messageId, finished: previous?.finished ?? false, final: previous?.final ?? false };
           agentStatuses[active.agentId] = active.status;
+          if (!previous?.finished) {
+            liveRuns.push(active.runId);
+            runActivities[active.runId] = liveActivityFromSnapshot(active);
+          }
         }
-        return { messages: upsert(state.messages, history), streams, agentStatuses,
-          activeRunId: runtime.active?.runId ?? null, liveRuns: runtime.active ? [runtime.active.runId] : [], cleanupRequired: runtime.cleanupRequired, hydrating: false, buffered: [] };
+        return { messages: upsert(state.messages, history), streams, runActivities, agentStatuses,
+          activeRunId: runtime.active?.runId ?? latestRun(liveRuns), liveRuns, cleanupRequired: runtime.cleanupRequired, hydrating: false, buffered: [] };
       });
       const deltas = buffered.filter((event) => event.name === "message:delta")
         .sort((a, b) => (a.payload as ProjectEventMap["message:delta"]).seq - (b.payload as ProjectEventMap["message:delta"]).seq);
@@ -141,6 +152,15 @@ export function createProjectStore() {
           if (!active || !event.runId) return { agentStatuses };
           return { agentStatuses, liveRuns: withRun(state.liveRuns, event.runId), activeRunId: event.runId, lastRun: null };
         }
+        if (name === "run:activity") {
+          const event = payload as ProjectEventMap["run:activity"];
+          if (streams[event.runId]?.finished) return {};
+          const runActivities = {
+            ...state.runActivities,
+            [event.runId]: mergeRunActivity(state.runActivities[event.runId], event),
+          };
+          return { runActivities, liveRuns: withRun(state.liveRuns, event.runId), activeRunId: event.runId, lastRun: null };
+        }
         if (name === "files:changed") {
           const event = payload as ProjectEventMap["files:changed"];
           return { changedFiles: event.changed, filesTick: state.filesTick + 1 };
@@ -158,6 +178,8 @@ export function createProjectStore() {
         if (previous.finished) return {};
         const finished = { ...previous, seq: Math.max(previous.seq, event.seq), finished: true };
         const remaining = state.liveRuns.filter((id) => id !== event.runId);
+        const runActivities = { ...state.runActivities };
+        delete runActivities[event.runId];
         if (event.replacement) {
           const { runId, messageId } = event.replacement;
           const next = streams[runId] ?? streamFor(event.projectId, runId, event.agentId);
@@ -166,7 +188,7 @@ export function createProjectStore() {
           const liveRuns = next.finished ? remaining : withRun(remaining, runId);
           if (!next.finished) agentStatuses[event.agentId] = next.text ? "talking" : "thinking";
           // 自动重开：失败的旧回合不留提醒，由新回合的终态决定。
-          return { streams, agentStatuses, liveRuns, activeRunId: latestRun(liveRuns), lastRun: null };
+          return { streams, runActivities, agentStatuses, liveRuns, activeRunId: latestRun(liveRuns), lastRun: null };
         }
         streams[event.runId] = finished;
         agentStatuses[event.agentId] = event.status === "ok" || event.status === "cancelled" ? "idle" : "error";
@@ -174,7 +196,7 @@ export function createProjectStore() {
         const lastRun: LastRun | null = event.status === "ok"
           ? state.lastRun
           : { runId: event.runId, agentId: event.agentId, status: event.status, error: event.error };
-        return { streams, agentStatuses, liveRuns: remaining,
+        return { streams, runActivities, agentStatuses, liveRuns: remaining,
           activeRunId: state.activeRunId === event.runId ? latestRun(remaining) : state.activeRunId,
           lastRun, sending: remaining.length === 0 ? false : state.sending };
       });
@@ -193,7 +215,7 @@ export function attachProjectEvents(
   receive: (name: keyof ProjectEventMap, payload: ProjectEventMap[keyof ProjectEventMap]) => void,
 ): { ready: Promise<void>; dispose: () => void } {
   let disposed = false; const unlisteners: (() => void)[] = [];
-  const names: (keyof ProjectEventMap)[] = ["message:delta", "message:new", "agent:status", "run:finished", "files:changed", "rules:changed"];
+  const names: (keyof ProjectEventMap)[] = ["message:delta", "message:new", "agent:status", "run:activity", "run:finished", "files:changed", "rules:changed"];
   const ready = Promise.all(names.map(async (name) => {
     const unlisten = await subscribe(name, (payload) => { if (!disposed) receive(name, payload); });
     if (disposed) unlisten(); else unlisteners.push(unlisten);

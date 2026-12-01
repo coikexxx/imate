@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -70,11 +71,36 @@ pub fn is_supported(id: &str) -> bool {
 /// 应用管理里手动指定的 CLI 程序路径。进程内共享，保存配置和启动时写入。
 static PATH_OVERRIDES: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
+const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedCli {
+    at: Instant,
+    override_path: Option<PathBuf>,
+    resolved: ResolvedCli,
+}
+
+static RESOLVED_CACHE: OnceLock<Mutex<HashMap<String, CachedCli>>> = OnceLock::new();
+
+fn resolve_cache() -> &'static Mutex<HashMap<String, CachedCli>> {
+    RESOLVED_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 清空进程内 CLI 解析缓存（用于应用管理刷新或单元测试隔离）。
+pub fn clear_cache() {
+    resolve_cache().lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+fn invalidate_cached(id: &str) {
+    resolve_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+}
+
 /// 设置或清除（传 `None`）某个 CLI 的手动路径。
 pub fn set_path_override(id: &str, path: Option<PathBuf>) {
     let mut overrides = PATH_OVERRIDES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     overrides.retain(|(key, _)| key != id);
     if let Some(path) = path { overrides.push((id.to_string(), path)); }
+    drop(overrides);
+    invalidate_cached(id);
 }
 
 /// 测试里会改动 pi 手动路径的用例共用这把锁，避免并行时互相覆盖。
@@ -237,15 +263,30 @@ fn resolve_with_fallback(
 pub fn resolve_cli(id: &str) -> AppResult<ResolvedCli> {
     let spec = KNOWN_CLIS.iter().find(|spec| spec.id == id)
         .ok_or_else(|| AppError::Invalid(format!("未知 CLI：{id}")))?;
-    if let Some(program) = path_override(id) {
-        let mut resolved = resolved_from_override(id, program, std::env::var_os("PATH"))
-            .ok_or_else(|| AppError::Invalid(format!("手动指定的 {} 路径不可用，请在应用管理中重新指定", spec.label)))?;
-        resolved.info.version = run_version(&resolved.program, &resolved.path_env);
-        return Ok(resolved);
+    let current_override = path_override(id);
+    {
+        let cache = resolve_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = cache.get(id) {
+            if entry.at.elapsed() < RESOLVE_CACHE_TTL
+                && entry.override_path == current_override
+                && entry.resolved.program.is_file()
+            {
+                return Ok(entry.resolved.clone());
+            }
+        }
     }
-    let mut resolved = resolve_with_fallback(id, std::env::var_os("PATH"), login_shell_path, find_in_path)
-        .ok_or_else(|| AppError::Invalid(format!("未找到 {}，请检查 PATH 或登录 shell 启动配置", spec.label)))?;
+    let mut resolved = if let Some(program) = current_override.clone() {
+        resolved_from_override(id, program, std::env::var_os("PATH"))
+            .ok_or_else(|| AppError::Invalid(format!("手动指定的 {} 路径不可用，请在应用管理中重新指定", spec.label)))?
+    } else {
+        resolve_with_fallback(id, std::env::var_os("PATH"), login_shell_path, find_in_path)
+            .ok_or_else(|| AppError::Invalid(format!("未找到 {}，请检查 PATH 或登录 shell 启动配置", spec.label)))?
+    };
     resolved.info.version = run_version(&resolved.program, &resolved.path_env);
+    resolve_cache().lock().unwrap_or_else(|p| p.into_inner()).insert(
+        id.to_string(),
+        CachedCli { at: Instant::now(), override_path: current_override, resolved: resolved.clone() },
+    );
     Ok(resolved)
 }
 
@@ -274,6 +315,7 @@ pub fn detect_with(
 
 /// 探测本机安装情况。路径解析与后续 runner 使用同一搜索规则。
 pub fn detect_all() -> Vec<CliInfo> {
+    clear_cache();
     let process_path = std::env::var_os("PATH");
     let needs_fallback = KNOWN_CLIS.iter().any(|spec| {
         process_path.as_ref().and_then(|path| find_in_path(spec.binary, path)).is_none()
@@ -292,6 +334,7 @@ pub fn detect_all() -> Vec<CliInfo> {
 
 /// 探测单个 CLI，规则与 `detect_all` 一致：有手动路径只看该路径，失效就报未安装（路径仍带出）。
 pub fn detect_one(id: &str) -> CliInfo {
+    invalidate_cached(id);
     let process_path = std::env::var_os("PATH");
     detect_one_with(
         id,
@@ -590,5 +633,35 @@ mod tests {
         assert_eq!(info.version.as_deref(), Some("1.0.0"));
         let none = detect_one_with("codex", None, None, || None, |_| None);
         assert!(!none.installed && none.path.is_none());
+    }
+
+    #[test]
+    fn resolve_cli_cache_hits_and_invalidates_when_override_or_file_changes() {
+        let _guard = PI_OVERRIDE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("fake-pi");
+        std::fs::write(&program, b"#!/bin/sh\necho 1.2.3\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        set_path_override("pi", Some(program.clone()));
+        let first = resolve_cli("pi").unwrap();
+        assert_eq!(first.program, program);
+        assert_eq!(first.info.version.as_deref(), Some("1.2.3"));
+
+        // 命中缓存，即便文件已写入不同版本输出也不重复跑 --version
+        std::fs::write(&program, b"#!/bin/sh\necho 9.9.9\n").unwrap();
+        let cached = resolve_cli("pi").unwrap();
+        assert_eq!(cached.info.version.as_deref(), Some("1.2.3"));
+
+        // 移除文件后缓存立即失效，不能把已删除的程序当作有效缓存返回
+        std::fs::remove_file(&program).unwrap();
+        assert!(resolve_cli("pi").is_err());
+
+        set_path_override("pi", None);
+        clear_cache();
     }
 }

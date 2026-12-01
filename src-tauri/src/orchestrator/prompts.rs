@@ -132,17 +132,18 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
     let body = match stage {
         Stage::Triage => format!(
             "# 组长研判\n当前目标：{}\n单人快通道：能直接答复就使用 reply；目标单一明确时可直接一步 assign 给最合适的一名成员，不要为了显得忙而发起多余讨论。\n\
-派工时每个任务的 detail 要写清要做什么、交付什么、怎样算完成，必要时附带 deliverables（files/requiredHeadings/criteria/checkCommand）供系统自动核验。\n\
-把活拆小：单个执行任务控制在十分钟左右，预计更久的拆成多个可独立验证的任务。\n\n{PROTOCOL}",
+派工时每个任务的 detail 要写清要做什么、交付什么、怎样算完成，必要时附带 deliverables（files/requiredHeadings/criteria/checkCommand）供系统自动核验；\
+把互不冲突的不同文件任务分给不同成员并声明 deliverables.files 时，系统会自动并行执行以提速。\n\
+把活拆小：单个执行任务控制在十分钟左右，预计更久的拆成多个可独立验证的任务。快速给出简洁结论与合法指令块。\n\n{PROTOCOL}",
             snapshot.goal.trim()
         ),
         Stage::Discuss if snapshot.peer_review => format!(
-            "# 只读交叉审校\n审校议题：{}\n请只读检查当前批次任务的交付产物与汇报，指出具体缺口、风险或给出放行结论。\n本回合严禁修改任何文件。\n\n当前任务与客观核验事实：\n{}",
+            "# 只读交叉审校\n审校议题：{}\n请只读检查当前批次任务的交付产物与汇报，指出具体缺口、风险或给出放行结论。\n本回合严禁修改任何文件；聚焦关键交付物，精炼回复（约 200~400 字）。\n\n当前任务与客观核验事实：\n{}",
             snapshot.topic.trim(),
             format_tasks(snapshot.tasks)
         ),
         Stage::Discuss => format!(
-            "# 成员讨论\n议题：{}\n请给出立场和理由，可以反驳他人。本回合不得修改文件。",
+            "# 成员讨论\n议题：{}\n请给出立场和理由，可以反驳他人。本回合不得修改文件；直奔重点、精炼发言（约 200~400 字），非必要不扫描无关目录或联网检索。",
             snapshot.topic.trim()
         ),
         Stage::Decide => {
@@ -165,7 +166,8 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
             };
             format!(
                 "# 成员执行\n任务编号：{}\n标题：{}\n详情：{}\n\
-开始前先做权限预检：用一条几秒钟的只读命令确认关键工具可用（例如 npm --version、psql --version、which docker），再开始耗时的改动。\n\
+执行效率要求：聚焦任务和交付契约指定的目标路径，已有足够上下文时直接读写目标文件，避免盲扫无关目录；除非任务明确要求外部最新资料，否则不要主动联网检索。\n\
+开始前先做权限预检：仅在需要外部命令/环境时用一条几秒钟的只读命令确认关键工具可用（例如 npm --version、psql --version、which docker），再开始耗时的改动。\n\
 如果某个操作被权限拦截且无法绕过，不要声称它已经完成，也不要反复重试或绕路；立即收尾，\
 在汇报末尾单独一行写：受阻：<操作>｜<原文摘要>。\n\
 完成后给出简短汇报：做了什么、改了哪些文件、还有什么遗留问题。\n\

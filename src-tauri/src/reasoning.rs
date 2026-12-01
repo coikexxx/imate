@@ -27,6 +27,20 @@ pub fn normalize(cli: &str, effort: Option<&str>) -> AppResult<Option<String>> {
     Ok(Some(effort.to_string()))
 }
 
+/// 按运行阶段解析有效推理强度：
+/// - 成员已显式配置推理强度时严格尊重用户设置；
+/// - 未显式配置且处于轻量协调/只读讨论阶段时，对支持 `low` 的 CLI 自动降档至 `low` 提速；
+/// - 执行阶段或不支持的 CLI 保持 `None`（沿用 CLI 默认）。
+pub fn for_stage(cli: &str, configured: Option<&str>, lightweight_stage: bool) -> Option<String> {
+    if let Some(explicit) = configured.map(str::trim).filter(|value| !value.is_empty()) {
+        return Some(explicit.to_string());
+    }
+    if lightweight_stage && levels(cli).contains(&"low") {
+        return Some("low".to_string());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -49,5 +63,16 @@ mod tests {
         assert_eq!(normalize("dsh", None).unwrap(), None);
         assert!(normalize("dsh", Some("high")).is_err());
         assert!(levels("dsh").is_empty());
+    }
+
+    #[test]
+    fn lightweight_stage_auto_lowers_only_when_unconfigured() {
+        assert_eq!(for_stage("codex", None, true).as_deref(), Some("low"));
+        assert_eq!(for_stage("claude", None, true).as_deref(), Some("low"));
+        assert_eq!(for_stage("grok", None, true).as_deref(), Some("low"));
+        assert_eq!(for_stage("dsh", None, true), None);
+        assert_eq!(for_stage("codex", None, false), None);
+        assert_eq!(for_stage("codex", Some("high"), true).as_deref(), Some("high"));
+        assert_eq!(for_stage("codex", Some("high"), false).as_deref(), Some("high"));
     }
 }

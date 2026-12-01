@@ -226,13 +226,28 @@ pub(super) async fn run_with_rebuild(
             {
                 transient_attempt += 1;
                 let notice = format!("检测到{reason}，{delay_secs} 秒后自动第 {transient_attempt} 次重试…");
+                let mut retry_events = Vec::new();
                 if let Ok(conn) = app.state::<AppState>().db_lock() {
                     if let Ok(message) = messages::insert(&conn, project_id, "system", None, "system", &notice) {
-                        emit_events(app, vec![("message:new", json!({
+                        retry_events.push(("message:new", json!({
                             "projectId": project_id, "runId": spec.run_id, "message": message
-                        }))]);
+                        })));
                     }
                 }
+                retry_events.push(("run:activity", json!({
+                    "projectId": project_id,
+                    "runId": spec.run_id,
+                    "agentId": spec.agent_id,
+                    "stage": spec.stage_label,
+                    "startedAt": crate::store::now_ms(),
+                    "entry": {
+                        "seq": u64::from(transient_attempt) + 1000,
+                        "kind": "retry",
+                        "text": notice,
+                        "at": crate::store::now_ms(),
+                    }
+                })));
+                emit_events(app, retry_events);
                 if crate::orchestrator::retry::wait_with_cancellation(Duration::from_secs(delay_secs), &mut cancellation).await {
                     continue;
                 }
@@ -298,7 +313,7 @@ pub(super) async fn run_orchestrated(
         .and_then(|conn| session.as_deref().and_then(|id| runs::latest_usage(&conn, &agent.id, id).ok().flatten()))
         .and_then(|value| serde_json::from_value(value).ok());
     // 与直接点名路径一致：带上代理环境和 Dsh 设置。它自己会拿数据库锁，调用时不能持有锁。
-    let adapter = match state.make_member_runtime_adapter(&cli, mode, baseline, &agent, spec.elevated) {
+    let adapter = match state.make_member_runtime_adapter_for_stage(&cli, mode, baseline, &agent, spec.elevated, spec.lightweight_stage) {
         Ok(adapter) => adapter,
         Err(error) => return refuse(&error.to_string()),
     };
@@ -307,7 +322,8 @@ pub(super) async fn run_orchestrated(
     record_requested_model(&state, &spec.run_id, request.model.as_deref());
     let run_id = spec.run_id.clone();
     let agent_id = spec.agent_id.clone();
-    {
+    let stage_label = spec.stage_label.clone();
+    let (started_at, initial_entry) = {
         let Ok(mut runtime) = state.runtime_lock() else { return refuse("运行预留已失效"); };
         if !runtime.accepts_launch(project_id, hold, &folder) {
             // 停止或待清理分支负责结束指令，不能在这里覆盖其终态。
@@ -321,18 +337,66 @@ pub(super) async fn run_orchestrated(
             drop(runtime);
             return refuse(&error.to_string());
         }
-        runtime.team_started(project_id, RuntimeSnapshot { project_id: project_id.to_string(), run_id: run_id.clone(),
-            agent_id: agent_id.clone(), message_id: None, status: "thinking".into(), seq: 0, partial_text: String::new() });
-    }
-    emit_events(app, vec![("agent:status", json!({"projectId": project_id, "runId": run_id, "agentId": agent_id, "status": "thinking"}))]);
+        let mut snap = RuntimeSnapshot::new(project_id, &run_id, &agent_id, None, &stage_label);
+        let initial_entry = snap.push_activity("stage", "正在启动并思考…");
+        let started_at = snap.started_at;
+        runtime.team_started(project_id, snap);
+        (started_at, initial_entry)
+    };
+    emit_events(app, vec![
+        ("agent:status", json!({"projectId": project_id, "runId": run_id, "agentId": agent_id, "status": "thinking"})),
+        ("run:activity", json!({
+            "projectId": project_id,
+            "runId": run_id,
+            "agentId": agent_id,
+            "stage": stage_label,
+            "startedAt": started_at,
+            "entry": initial_entry,
+        })),
+    ]);
     let mut shown: &'static str = "thinking";
+    let mut last_activity_kind: &'static str = "stage";
     let outcome = crate::runner::run_turn_managed(adapter, request, cancellation, |event| {
         record_reported_model(&app.state::<AppState>(), &run_id, &event);
+        let mut outgoing = Vec::new();
         let next = live_status(mode, &event, shown);
-        if next == shown { return; }
-        shown = next;
-        if let Ok(mut runtime) = app.state::<AppState>().runtime_lock() { runtime.team_status(project_id, &run_id, next); }
-        emit_events(app, vec![("agent:status", json!({"projectId": project_id, "runId": run_id, "agentId": agent_id, "status": next}))]);
+        if next != shown {
+            shown = next;
+            if let Ok(mut runtime) = app.state::<AppState>().runtime_lock() { runtime.team_status(project_id, &run_id, next); }
+            outgoing.push(("agent:status", json!({"projectId": project_id, "runId": run_id, "agentId": agent_id, "status": next})));
+        }
+        let activity = match &event {
+            crate::adapters::AgentEvent::ToolUse { summary, .. } => {
+                last_activity_kind = "tool";
+                Some(("tool", summary.clone()))
+            }
+            crate::adapters::AgentEvent::ToolState { active: false } if last_activity_kind == "tool" => {
+                last_activity_kind = "thinking";
+                Some(("thinking", "正在整理工具结果…".to_string()))
+            }
+            crate::adapters::AgentEvent::TextDelta { .. } if last_activity_kind != "writing" => {
+                last_activity_kind = "writing";
+                Some(("writing", "正在生成回复…".to_string()))
+            }
+            _ => None,
+        };
+        if let Some((kind, text)) = activity {
+            if let Ok(mut runtime) = app.state::<AppState>().runtime_lock() {
+                if let Some((stage, started_at, entry)) = runtime.team_activity(project_id, &run_id, kind, text) {
+                    outgoing.push(("run:activity", json!({
+                        "projectId": project_id,
+                        "runId": run_id,
+                        "agentId": agent_id,
+                        "stage": stage,
+                        "startedAt": started_at,
+                        "entry": entry,
+                    })));
+                }
+            }
+        }
+        if !outgoing.is_empty() {
+            emit_events(app, outgoing);
+        }
     }, spec.limits.runner_config(),
         Some(state.data_dir.join("runs").join(format!("{run_id}.log"))),
         |pid| app.state::<AppState>().mark_started_under(project_id, hold, &run_id, pid)).await;

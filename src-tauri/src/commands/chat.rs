@@ -70,8 +70,9 @@ impl AppState {
         for id in runtime.directories.values_mut() { if id == &reservation { *id = run_id.clone(); } }
         for id in runtime.sessions.values_mut() { if id == &reservation { *id = run_id.clone(); } }
         runtime.generations.remove(&reservation); runtime.generations.insert(run_id.clone(), 0);
-        runtime.snapshots.insert(project_id.into(), RuntimeSnapshot { project_id: project_id.into(), run_id: run_id.clone(),
-            agent_id: prepared.agent.id.clone(), message_id: Some(agent_message_id), status: "thinking".into(), seq: 0, partial_text: String::new() });
+        runtime.snapshots.insert(project_id.into(), RuntimeSnapshot::new(
+            project_id, &run_id, &prepared.agent.id, Some(agent_message_id), "直接对话",
+        ));
         Ok(StartedMessage { prepared, request, run_id, user_message, agent_message_id, cancellation, baseline })
     }
     /// 用户消息和直接指令已经落库。这里只补运行预留、占位消息和执行回合。
@@ -121,8 +122,9 @@ impl AppState {
         for id in runtime.directories.values_mut() { if id == &reservation { *id = run_id.clone(); } }
         for id in runtime.sessions.values_mut() { if id == &reservation { *id = run_id.clone(); } }
         runtime.generations.remove(&reservation); runtime.generations.insert(run_id.clone(), 0);
-        runtime.snapshots.insert(project_id.into(), RuntimeSnapshot { project_id: project_id.into(), run_id: run_id.clone(),
-            agent_id: prepared.agent.id.clone(), message_id: Some(agent_message_id), status: "thinking".into(), seq: 0, partial_text: String::new() });
+        runtime.snapshots.insert(project_id.into(), RuntimeSnapshot::new(
+            project_id, &run_id, &prepared.agent.id, Some(agent_message_id), "直接对话",
+        ));
         Ok(StartedMessage { prepared, request, run_id, user_message, agent_message_id, cancellation, baseline })
     }
     pub fn apply_project_event(&self, started: &StartedMessage, event: AgentEvent) -> AppResult<Vec<(&'static str, Value)>> {
@@ -133,17 +135,38 @@ impl AppState {
         ChatService::on_event(&conn, &started.prepared, &started.run_id, &event)?;
         let Some(snapshot) = runtime.snapshots.get_mut(project_id) else { return Ok(vec![]); };
         let mut emitted = Vec::new();
-        match event {
+        let activity = match event {
             AgentEvent::TextDelta { text } => {
+                let first_writing = snapshot.activities.last().map(|a| a.kind.as_str()) != Some("writing");
                 snapshot.seq += 1; snapshot.partial_text.push_str(&text); snapshot.status = "talking".into();
                 messages::update_content(&conn, started.agent_message_id, &snapshot.partial_text)?;
                 emitted.push(("message:delta", json!({"projectId": project_id, "runId": started.run_id,
                     "agentId": started.prepared.agent.id, "seq": snapshot.seq, "text": text})));
+                first_writing.then(|| ("writing", "正在生成回复…".to_string()))
             }
-            AgentEvent::ToolUse { .. } | AgentEvent::ToolState { active: true } => snapshot.status = "working".into(),
-            AgentEvent::ToolState { active: false } => snapshot.status = "thinking".into(),
-            AgentEvent::Error { .. } => snapshot.status = "error".into(),
-            _ => {}
+            AgentEvent::ToolUse { summary, .. } => {
+                snapshot.status = "working".into();
+                Some(("tool", summary))
+            }
+            AgentEvent::ToolState { active: true } => { snapshot.status = "working".into(); None }
+            AgentEvent::ToolState { active: false } => {
+                snapshot.status = "thinking".into();
+                let was_tool = snapshot.activities.last().map(|a| a.kind.as_str()) == Some("tool");
+                was_tool.then(|| ("thinking", "正在整理工具结果…".to_string()))
+            }
+            AgentEvent::Error { .. } => { snapshot.status = "error".into(); None }
+            _ => None,
+        };
+        if let Some((kind, text)) = activity {
+            let entry = snapshot.push_activity(kind, text);
+            emitted.push(("run:activity", json!({
+                "projectId": project_id,
+                "runId": started.run_id,
+                "agentId": started.prepared.agent.id,
+                "stage": snapshot.stage,
+                "startedAt": snapshot.started_at,
+                "entry": entry,
+            })));
         }
         emitted.push(("agent:status", json!({"projectId": project_id, "runId": started.run_id,
             "agentId": started.prepared.agent.id, "status": snapshot.status})));
@@ -227,7 +250,9 @@ impl AppState {
         for id in runtime.directories.values_mut() { if id == &old_id { *id = run.id.clone(); } }
         runtime.sessions.retain(|_, id| id != &old_id);
         runtime.generations.remove(&old_id); runtime.generations.insert(run.id.clone(), 0);
-        runtime.snapshots.insert(project_id.clone(), RuntimeSnapshot { project_id: project_id.clone(), run_id: run.id.clone(), agent_id: prepared.agent.id.clone(), message_id: Some(started.agent_message_id), status: "thinking".into(), seq: 0, partial_text: String::new() });
+        runtime.snapshots.insert(project_id.clone(), RuntimeSnapshot::new(
+            project_id.clone(), run.id.clone(), prepared.agent.id.clone(), Some(started.agent_message_id), "直接对话",
+        ));
         let events = vec![("run:finished", json!({"projectId":project_id,"runId":old_id,"agentId":prepared.agent.id,
             "seq":seq,"status":"failed","error":null,
             "replacement":{"runId":run.id,"messageId":started.agent_message_id}}))];
@@ -314,8 +339,26 @@ pub(super) async fn launch_direct_message(app: tauri::AppHandle, state: State<'_
 pub(super) fn spawn_direct(app: tauri::AppHandle, project_id: String, started: StartedMessage, cli: crate::cli_registry::ResolvedCli) -> AppResult<SendMessageResponse> {
     begin_change_window(&app, &project_id);
     let response = SendMessageResponse { run_id: started.run_id.clone(), user_message: started.user_message.clone(), agent_message_id: started.agent_message_id };
-    emit_events(&app, vec![("message:new", json!({"projectId":project_id,"runId":started.run_id,"message":started.user_message})),
-        ("agent:status", json!({"projectId":project_id,"runId":started.run_id,"agentId":started.prepared.agent.id,"status":"thinking"}))]);
+    let initial_activity = app.state::<AppState>().runtime_lock().ok().and_then(|mut runtime| {
+        let snap = runtime.snapshots.get_mut(&project_id)?;
+        let entry = snap.push_activity("stage", "正在启动并思考…");
+        Some((snap.stage.clone(), snap.started_at, entry))
+    });
+    let mut start_events = vec![
+        ("message:new", json!({"projectId":project_id,"runId":started.run_id,"message":started.user_message})),
+        ("agent:status", json!({"projectId":project_id,"runId":started.run_id,"agentId":started.prepared.agent.id,"status":"thinking"})),
+    ];
+    if let Some((stage, started_at, entry)) = initial_activity {
+        start_events.push(("run:activity", json!({
+            "projectId": project_id,
+            "runId": started.run_id,
+            "agentId": started.prepared.agent.id,
+            "stage": stage,
+            "startedAt": started_at,
+            "entry": entry,
+        })));
+    }
+    emit_events(&app, start_events);
     let rescue_project = project_id;
     let active_run_id = std::sync::Arc::new(Mutex::new(started.run_id.clone()));
     let worker_run_id = active_run_id.clone();

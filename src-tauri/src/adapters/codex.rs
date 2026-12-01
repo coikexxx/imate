@@ -114,7 +114,8 @@ impl CliAdapter for CodexAdapter {
                             }
                             events
                         } else if self.active_tools.insert(id.into()) {
-                            vec![AgentEvent::ToolUse { name: kind.into(), summary: "正在运行工具".into() }, AgentEvent::ToolState { active: true }]
+                            let summary = codex_tool_summary(kind, item);
+                            vec![AgentEvent::ToolUse { name: kind.into(), summary }, AgentEvent::ToolState { active: true }]
                         } else { vec![] }
                     }
                     _ => vec![],
@@ -127,6 +128,35 @@ impl CliAdapter for CodexAdapter {
             }
             _ => vec![],
         }
+    }
+}
+
+/// Codex 工具条目转脱敏中文摘要（剥壳、屏蔽密钥、不暴露用户绝对目录前缀）。
+fn codex_tool_summary(kind: &str, item: &Value) -> String {
+    match kind {
+        "command_execution" => item["command"]
+            .as_str()
+            .map(super::sanitize_command_summary)
+            .unwrap_or_else(|| "运行命令".into()),
+        "file_change" => {
+            let path = item["changes"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|first| first["path"].as_str())
+                .or_else(|| item["path"].as_str())
+                .map(super::sanitize_path_summary)
+                .filter(|s| !s.is_empty());
+            match path {
+                Some(p) => format!("编辑文件：{p}"),
+                None => "修改文件".into(),
+            }
+        }
+        "web_search" => super::format_tool_activity("web_search", item),
+        "mcp_tool_call" => {
+            let tool = item["tool"].as_str().or_else(|| item["name"].as_str()).unwrap_or("MCP 工具");
+            super::format_tool_activity(tool, &item["arguments"])
+        }
+        other => super::format_tool_activity(other, item),
     }
 }
 

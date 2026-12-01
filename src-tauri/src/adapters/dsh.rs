@@ -101,8 +101,9 @@ impl CliAdapter for DshAdapter {
                 let Some(id) = v["callId"].as_str() else { return vec![]; };
                 let tool = v["tool"].as_str().unwrap_or("工具").to_string();
                 if self.active_tools.insert(id.into(), tool.clone()).is_some() { return vec![]; }
-                // 只报工具名，不带参数。
-                vec![AgentEvent::ToolUse { name: tool, summary: "正在运行工具".into() },
+                let input = if v["args"].is_object() { &v["args"] } else if v["input"].is_object() { &v["input"] } else { &v["arguments"] };
+                let summary = super::format_tool_activity(&tool, input);
+                vec![AgentEvent::ToolUse { name: tool, summary },
                     AgentEvent::ToolState { active: true }]
             }
             Some("tool_result") => {
@@ -187,7 +188,7 @@ mod tests {
     fn real_discuss_sums_step_usage_without_counting_final_again() {
         let events = feed(include_str!("../../tests/fixtures/dsh/discuss.jsonl"), RunMode::Discuss);
         assert!(events.iter().any(|e| matches!(e, AgentEvent::SessionStarted { session_id } if session_id == "session-af4b6cd9-c143-4e9a-a36e-2fbfeae47afe")));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolUse { name, summary } if name == "read" && !summary.contains("README"))));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolUse { name, summary } if name == "read" && summary.contains("读取文件：") && summary.contains("README"))));
         let states: Vec<bool> = events.iter().filter_map(|e| match e { AgentEvent::ToolState { active } => Some(*active), _ => None }).collect();
         assert_eq!(states, [true, false]);
         let texts: Vec<&String> = events.iter().filter_map(|e| match e { AgentEvent::TextDelta { text } => Some(text), _ => None }).collect();

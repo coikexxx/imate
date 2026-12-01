@@ -34,6 +34,17 @@ pub(super) fn lock<'a>(state: &'a State<'_, AppState>) -> AppResult<MutexGuard<'
 }
 
 
+const MAX_SNAPSHOT_ACTIVITIES: usize = 8;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunActivityEntry {
+    pub seq: u64,
+    pub kind: String,
+    pub text: String,
+    pub at: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSnapshot {
@@ -45,7 +56,50 @@ pub struct RuntimeSnapshot {
     pub status: String,
     pub seq: u64,
     pub partial_text: String,
+    pub stage: String,
+    pub started_at: i64,
+    pub activities: Vec<RunActivityEntry>,
 }
+
+impl RuntimeSnapshot {
+    pub fn new(
+        project_id: impl Into<String>,
+        run_id: impl Into<String>,
+        agent_id: impl Into<String>,
+        message_id: Option<i64>,
+        stage: impl Into<String>,
+    ) -> Self {
+        Self {
+            project_id: project_id.into(),
+            run_id: run_id.into(),
+            agent_id: agent_id.into(),
+            message_id,
+            status: "thinking".into(),
+            seq: 0,
+            partial_text: String::new(),
+            stage: stage.into(),
+            started_at: crate::store::now_ms(),
+            activities: Vec::new(),
+        }
+    }
+
+    pub fn push_activity(&mut self, kind: &str, text: impl Into<String>) -> RunActivityEntry {
+        let next_seq = self.activities.last().map(|item| item.seq + 1).unwrap_or(1);
+        let entry = RunActivityEntry {
+            seq: next_seq,
+            kind: kind.to_string(),
+            text: text.into(),
+            at: crate::store::now_ms(),
+        };
+        self.activities.push(entry.clone());
+        if self.activities.len() > MAX_SNAPSHOT_ACTIVITIES {
+            let overflow = self.activities.len() - MAX_SNAPSHOT_ACTIVITIES;
+            self.activities.drain(0..overflow);
+        }
+        entry
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CleanupNotice {
@@ -55,7 +109,11 @@ pub struct CleanupNotice {
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProjectRuntime { pub active: Option<RuntimeSnapshot>, pub cleanup_required: Vec<CleanupNotice> }
+pub struct ProjectRuntime {
+    pub active: Option<RuntimeSnapshot>,
+    pub active_runs: Vec<RuntimeSnapshot>,
+    pub cleanup_required: Vec<CleanupNotice>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,6 +236,11 @@ impl ActiveRuns {
             snapshot.status = status.to_string();
         }
     }
+    pub fn team_activity(&mut self, project_id: &str, run_id: &str, kind: &str, text: impl Into<String>) -> Option<(String, i64, RunActivityEntry)> {
+        let snapshot = self.team.get_mut(project_id)?.iter_mut().find(|item| item.run_id == run_id)?;
+        let entry = snapshot.push_activity(kind, text);
+        Some((snapshot.stage.clone(), snapshot.started_at, entry))
+    }
     pub fn team_finished(&mut self, project_id: &str, run_id: &str) {
         if let Some(list) = self.team.get_mut(project_id) {
             list.retain(|item| item.run_id != run_id);
@@ -188,6 +251,17 @@ impl ActiveRuns {
     pub fn active_snapshot(&self, project_id: &str) -> Option<RuntimeSnapshot> {
         self.snapshots.get(project_id).cloned()
             .or_else(|| self.team.get(project_id).and_then(|list| list.last().cloned()))
+    }
+    /// 返回项目当前全部活动回合快照（含并行讨论与并行执行），用于刷新页面或切页后完整恢复实时活动卡。
+    pub fn active_snapshots(&self, project_id: &str) -> Vec<RuntimeSnapshot> {
+        let mut all = Vec::new();
+        if let Some(direct) = self.snapshots.get(project_id) {
+            all.push(direct.clone());
+        }
+        if let Some(team) = self.team.get(project_id) {
+            all.extend(team.iter().cloned());
+        }
+        all
     }
     /// 进程树没清干净：目录改挂到这个 run 名下，直到用户确认。
     pub fn block_directory(&mut self, canonical: PathBuf, run_id: &str) {
@@ -320,7 +394,11 @@ impl AppState {
         let runtime = self.runtime_lock()?; let conn = self.db_lock()?;
         let cleanup_required = pending_project_cleanup(&conn, project_id)?.into_iter()
             .map(|owner| CleanupNotice { run_id: owner.run_id, project_id: owner.project_id, folder_path: owner.folder_path }).collect();
-        Ok(ProjectRuntime { active: runtime.active_snapshot(project_id), cleanup_required })
+        Ok(ProjectRuntime {
+            active: runtime.active_snapshot(project_id),
+            active_runs: runtime.active_snapshots(project_id),
+            cleanup_required,
+        })
     }
     pub fn confirm_cleanup(&self, run_id: &str) -> AppResult<()> {
         let mut runtime = self.runtime_lock()?; let conn = self.db_lock()?;
@@ -356,8 +434,19 @@ impl AppState {
         Ok(Box::new(crate::proxy::ProxyAdapter::new(adapter, environment)))
     }
     pub(super) fn make_member_runtime_adapter(&self, cli: &crate::cli_registry::ResolvedCli, mode: RunMode, baseline: Option<Usage>, agent: &Agent, elevated: bool) -> AppResult<Box<dyn CliAdapter>> {
+        self.make_member_runtime_adapter_for_stage(cli, mode, baseline, agent, elevated, false)
+    }
+    pub(super) fn make_member_runtime_adapter_for_stage(
+        &self,
+        cli: &crate::cli_registry::ResolvedCli,
+        mode: RunMode,
+        baseline: Option<Usage>,
+        agent: &Agent,
+        elevated: bool,
+        lightweight_stage: bool,
+    ) -> AppResult<Box<dyn CliAdapter>> {
         let mut adapter = self.make_runtime_adapter(cli, mode, baseline)?;
-        configure_member_adapter(adapter.as_mut(), agent, elevated)?;
+        configure_member_adapter_for_stage(adapter.as_mut(), agent, elevated, lightweight_stage)?;
         Ok(adapter)
     }
 }
@@ -388,9 +477,19 @@ pub fn make_adapter(cli: &crate::cli_registry::ResolvedCli, mode: RunMode, basel
 }
 
 pub(super) fn configure_member_adapter(adapter: &mut dyn CliAdapter, agent: &Agent, elevated: bool) -> AppResult<()> {
+    configure_member_adapter_for_stage(adapter, agent, elevated, false)
+}
+
+pub(super) fn configure_member_adapter_for_stage(
+    adapter: &mut dyn CliAdapter,
+    agent: &Agent,
+    elevated: bool,
+    lightweight_stage: bool,
+) -> AppResult<()> {
     let permission = crate::execution_permissions::normalize(adapter.id(), agent.execution_permission.as_deref())?;
     adapter.set_execution_permission(permission);
-    adapter.set_reasoning_effort(agent.reasoning_effort.clone());
+    let effort = crate::reasoning::for_stage(adapter.id(), agent.reasoning_effort.as_deref(), lightweight_stage);
+    adapter.set_reasoning_effort(effort);
     adapter.set_elevated(elevated);
     Ok(())
 }
@@ -476,8 +575,7 @@ mod runtime_tests {
     }
 
     fn snapshot(project: &str, run: &str, agent: &str) -> RuntimeSnapshot {
-        RuntimeSnapshot { project_id: project.into(), run_id: run.into(), agent_id: agent.into(),
-            message_id: None, status: "thinking".into(), seq: 0, partial_text: String::new() }
+        RuntimeSnapshot::new(project, run, agent, None, "团队讨论")
     }
 
     #[test]

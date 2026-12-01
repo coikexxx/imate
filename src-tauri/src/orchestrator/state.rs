@@ -23,6 +23,10 @@ pub struct TurnSpec {
     pub message_bound: i64,
     /// 这次回合使用用户授权的高权限档。
     pub elevated: bool,
+    /// 面向界面活动卡展示的中文阶段标签（如「组长研判」「只读交叉审校」「执行任务：…」）。
+    pub stage_label: String,
+    /// 是否属于轻量协调/只读讨论阶段；成员未显式指定推理强度时可自动降档至 low 提速。
+    pub lightweight_stage: bool,
     /// 指令冻结的护栏；runner 的超时配置从这里取。
     pub limits: RuntimeLimits,
 }
@@ -59,6 +63,9 @@ pub(super) struct StoredSnapshot {
     pub(super) rework_task: Option<String>,
     #[serde(default)]
     pub(super) rework_feedback: Option<String>,
+    /// 按任务 ID 隔离的返工/核验缺口反馈，支持并行执行多任务同时打回而不互相覆盖。
+    #[serde(default)]
+    pub(super) rework_feedbacks: std::collections::BTreeMap<String, String>,
     /// 组长最近一次待消费的协议纠错原因及所属阶段，防止跨阶段泄漏或与会话重建混淆。
     #[serde(default)]
     pub(super) protocol_remedy_phase: Option<String>,
@@ -92,6 +99,7 @@ impl Default for StoredSnapshot {
             elevated_reason: None,
             rework_task: None,
             rework_feedback: None,
+            rework_feedbacks: std::collections::BTreeMap::new(),
             protocol_remedy_phase: None,
             protocol_remedy_reason: None,
             limits: None,
@@ -228,6 +236,7 @@ pub(super) fn queue_rework(conn: &Connection, instruction: &Instruction, task_id
         let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
         snap.rework_task = Some(task_id.to_string());
         snap.rework_feedback = Some(trimmed.to_string());
+        snap.rework_feedbacks.insert(task_id.to_string(), trimmed.to_string());
         save_snapshot(conn, &instruction.id, &snap)?;
     }
     set_phase(conn, &instruction.id, "execute")?;
@@ -296,17 +305,14 @@ pub(super) fn leader(conn: &Connection, project_id: &str) -> AppResult<Agent> {
     agents::list(conn, project_id)?.into_iter().find(|agent| agent.is_leader).ok_or_else(|| invalid("项目没有组长"))
 }
 
-pub(super) fn next_pending(conn: &Connection, instruction_id: &str, batch_id: &str) -> AppResult<Option<TaskRecord>> {
-    let id: Option<String> = conn.query_row(
+pub(super) fn pending_tasks(conn: &Connection, instruction_id: &str, batch_id: &str) -> AppResult<Vec<TaskRecord>> {
+    let mut stmt = conn.prepare(
         "SELECT id FROM tasks WHERE instruction_id = ?1 AND batch_id = ?2 \
-         AND superseded_by_task_id IS NULL AND status = 'pending' ORDER BY order_index LIMIT 1",
-        params![instruction_id, batch_id],
-        |row| row.get(0),
-    ).optional()?;
-    match id {
-        Some(id) => Ok(Some(instructions::get_task(conn, &id)?)),
-        None => Ok(None),
-    }
+         AND superseded_by_task_id IS NULL AND status = 'pending' ORDER BY order_index, created_at",
+    )?;
+    let ids: Vec<String> = stmt.query_map(params![instruction_id, batch_id], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    ids.into_iter().map(|id| instructions::get_task(conn, &id)).collect()
 }
 
 /// 人设的长度加 64 位 FNV-1a。只用来比较「是不是同一版人设」。
@@ -491,8 +497,43 @@ pub(super) fn set_project_status(conn: &Connection, project_id: &str, status: &s
 }
 
 pub(super) fn spec(run_id: String, agent_id: String, instruction_id: &str, task_id: Option<String>, mode: &str, prompt: String, message_bound: i64, elevated: bool) -> TurnSpec {
-    TurnSpec { run_id, agent_id, instruction_id: instruction_id.to_string(), task_id, mode: mode.to_string(), prompt, message_bound, elevated,
-        limits: RuntimeLimits::default() }
+    let lightweight_stage = mode == "discuss";
+    let stage_label = if mode == "discuss" { "团队讨论".to_string() } else { "执行任务".to_string() };
+    TurnSpec {
+        run_id,
+        agent_id,
+        instruction_id: instruction_id.to_string(),
+        task_id,
+        mode: mode.to_string(),
+        prompt,
+        message_bound,
+        elevated,
+        stage_label,
+        lightweight_stage,
+        limits: RuntimeLimits::default(),
+    }
+}
+
+pub(super) fn stage_label_for(stage: super::prompts::Stage, peer_review: bool, task_title: Option<&str>) -> String {
+    match stage {
+        super::prompts::Stage::Triage => "组长研判".into(),
+        super::prompts::Stage::Decide => "组长裁定".into(),
+        super::prompts::Stage::Review => "验收核查".into(),
+        super::prompts::Stage::Intervention => "响应补充".into(),
+        super::prompts::Stage::Discuss if peer_review => "只读交叉审校".into(),
+        super::prompts::Stage::Discuss => "团队讨论".into(),
+        super::prompts::Stage::Execute => match task_title.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(title) => {
+                let short = if title.chars().count() > 24 {
+                    format!("{}…", title.chars().take(24).collect::<String>())
+                } else {
+                    title.to_string()
+                };
+                format!("执行：{short}")
+            }
+            None => "执行任务".into(),
+        },
+    }
 }
 
 pub(super) fn invalid(message: impl Into<String>) -> AppError {

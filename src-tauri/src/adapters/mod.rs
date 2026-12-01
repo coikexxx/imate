@@ -103,6 +103,213 @@ pub(crate) fn denial_detail(text: &str) -> String {
     else { trimmed.chars().take(300).collect::<String>() + "…" }
 }
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        text.chars().take(max_chars).collect::<String>() + "…"
+    }
+}
+
+fn strip_wrapping_quotes(text: &str) -> &str {
+    let trimmed = text.trim();
+    if trimmed.len() >= 2 {
+        if (trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+        {
+            return &trimmed[1..trimmed.len() - 1];
+        }
+    }
+    trimmed
+}
+
+/// 剥离常见的壳包装（`bash -lc ...`、`zsh -c ...`、`cmd /c ...`、`pwsh.exe -NoProfile -Command ...`），
+/// 露出真正要执行的短命令。
+fn unwrap_shell_command(raw: &str) -> String {
+    let flat = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = flat.to_lowercase();
+
+    for flag in [" -command ", " -lc ", " -c ", " /c "] {
+        if let Some(pos) = lower.find(flag) {
+            let head = &lower[..pos];
+            let is_shell = ["bash", "zsh", "sh", "pwsh", "powershell", "cmd"]
+                .iter()
+                .any(|shell| head.contains(shell));
+            if is_shell {
+                let inner = strip_wrapping_quotes(&flat[pos + flag.len()..]);
+                if !inner.is_empty() {
+                    return inner.to_string();
+                }
+            }
+        }
+    }
+    flat
+}
+
+fn looks_secret_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASS", "AUTH", "COOKIE", "CREDENTIAL"]
+        .iter()
+        .any(|needle| upper.contains(needle))
+}
+
+fn looks_secret_value(token: &str) -> bool {
+    let trimmed = strip_wrapping_quotes(token);
+    if trimmed.len() < 8 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    ["sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "akia", "eyj"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+/// 生成面向界面的脱敏短命令摘要：剥壳、截断 heredoc 正文、屏蔽密钥/令牌参数、限长 72 字。
+pub(crate) fn sanitize_command_summary(raw: &str) -> String {
+    let inner = unwrap_shell_command(raw);
+    if inner.is_empty() {
+        return "运行命令".to_string();
+    }
+    // 含 heredoc（如 `cat > a.md <<'EOF' ...`）时只保留命令头，避免把整段文件正文塞进活动条。
+    let inner = match inner.find("<<") {
+        Some(pos) if pos > 0 => inner[..pos].trim_end().to_string(),
+        _ => inner,
+    };
+    let tokens: Vec<&str> = inner.split_whitespace().collect();
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut redact_next = false;
+    for token in tokens {
+        if redact_next {
+            out.push("***".to_string());
+            redact_next = false;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "--token" | "--api-key" | "--apikey" | "--secret" | "--password" | "--auth" | "bearer"
+        ) {
+            out.push(token.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some((left, right)) = token.split_once('=') {
+            if looks_secret_key(left) || looks_secret_value(right) {
+                out.push(format!("{left}=***"));
+                continue;
+            }
+        }
+        if let Some((left, right)) = token.split_once(':') {
+            if looks_secret_key(left) && !right.is_empty() {
+                out.push(format!("{left}:***"));
+                continue;
+            }
+        }
+        if looks_secret_value(token) {
+            out.push("***".to_string());
+            continue;
+        }
+        out.push(token.to_string());
+    }
+    let summary = truncate_chars(&out.join(" "), 72);
+    format!("运行命令：{summary}")
+}
+
+/// 路径摘要：转为正斜杠并裁剪绝对路径前缀（仅保留尾部 2~3 段），不暴露用户主目录全路径。
+pub(crate) fn sanitize_path_summary(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_abs = trimmed.starts_with('/')
+        || (trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':');
+    let compact = if is_abs {
+        let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+        let keep = parts.len().min(3);
+        parts[parts.len() - keep..].join("/")
+    } else {
+        trimmed.to_string()
+    };
+    truncate_chars(&compact, 64)
+}
+
+fn first_str<'a>(value: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// 将各 CLI 适配器的工具调用归一为面向界面的中文可读短摘要。
+pub(crate) fn format_tool_activity(tool_name: &str, input: &serde_json::Value) -> String {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let path = first_str(input, &["file_path", "path", "notebook_path", "target_file", "filename"])
+        .map(sanitize_path_summary)
+        .filter(|s| !s.is_empty());
+    let cmd = first_str(input, &["command", "cmd", "script"]);
+    let query = first_str(input, &["query", "pattern", "q", "url"]);
+
+    if matches!(
+        lower.as_str(),
+        "bash" | "shell" | "exec" | "terminal" | "command_execution" | "run_command" | "execute_command"
+    ) {
+        return cmd.map(sanitize_command_summary).unwrap_or_else(|| "运行命令".into());
+    }
+    if matches!(lower.as_str(), "read" | "read_file" | "view_file" | "file_read" | "cat") {
+        return match path {
+            Some(p) => format!("读取文件：{p}"),
+            None => "读取文件".into(),
+        };
+    }
+    if matches!(lower.as_str(), "write" | "write_file" | "create_file" | "file_write") {
+        return match path {
+            Some(p) => format!("写入文件：{p}"),
+            None => "写入文件".into(),
+        };
+    }
+    if matches!(
+        lower.as_str(),
+        "edit" | "multiedit" | "edit_file" | "apply_patch" | "patch" | "file_change" | "replace_file_content"
+    ) {
+        return match path {
+            Some(p) => format!("编辑文件：{p}"),
+            None => "编辑文件".into(),
+        };
+    }
+    if matches!(
+        lower.as_str(),
+        "grep" | "glob" | "search" | "find_files" | "list_dir" | "ls" | "ripgrep"
+    ) {
+        if let Some(q) = query {
+            return format!("搜索内容：{}", truncate_chars(q, 48));
+        }
+        return match path {
+            Some(p) => format!("浏览目录：{p}"),
+            None => "搜索项目文件".into(),
+        };
+    }
+    if matches!(lower.as_str(), "websearch" | "web_search" | "webfetch" | "web_fetch" | "fetch") {
+        if let Some(q) = query {
+            let clean = q.split('?').next().unwrap_or(q);
+            return format!("联网检索：{}", truncate_chars(clean, 56));
+        }
+        return "联网检索".into();
+    }
+    let clean_name = truncate_chars(tool_name.trim(), 40);
+    if clean_name.is_empty() {
+        "调用工具".into()
+    } else if let Some(p) = path {
+        format!("调用 {clean_name}：{p}")
+    } else {
+        format!("调用工具：{clean_name}")
+    }
+}
+
 pub trait CliAdapter: Send + Sync {
     fn id(&self) -> &'static str;
     #[allow(dead_code, reason = "保留手册定义的适配器探测接口，应用通过 CLI 注册表统一探测")]
@@ -199,5 +406,45 @@ mod tests {
         assert_eq!(request.cwd, std::path::PathBuf::from("/tmp/当前目录"));
         assert_eq!(spec.program, std::path::PathBuf::from("/bin/test-helper"));
         assert!(spec.prompt_file.is_none());
+    }
+
+    #[test]
+    fn sanitize_command_unwraps_shells_and_redacts_secrets() {
+        let pwsh = r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "Get-Content -LiteralPath .\README.md -Raw""#;
+        let out = sanitize_command_summary(pwsh);
+        assert_eq!(out, r"运行命令：Get-Content -LiteralPath .\README.md -Raw");
+        assert!(!out.contains("PowerShell"));
+
+        let bash = "/bin/zsh -lc 'OPENAI_API_KEY=sk-1234567890abcdef curl -H Authorization:secretvalue --token mytok https://api.example.com'";
+        let sanitized = sanitize_command_summary(bash);
+        assert!(sanitized.contains("OPENAI_API_KEY=***"), "{sanitized}");
+        assert!(sanitized.contains("Authorization:***"), "{sanitized}");
+        assert!(sanitized.contains("--token ***"), "{sanitized}");
+        assert!(!sanitized.contains("sk-1234567890abcdef"));
+        assert!(!sanitized.contains("mytok"));
+
+        // mkdir -p 等常见短参数不能误脱敏，heredoc 正文应截断只留命令头
+        let heredoc = "mkdir -p docs && cat > docs/part-a.md <<'EOF'\n## 要点\n内容\nEOF";
+        assert_eq!(sanitize_command_summary(heredoc), "运行命令：mkdir -p docs && cat > docs/part-a.md");
+    }
+
+    #[test]
+    fn format_tool_activity_covers_files_commands_and_web() {
+        assert_eq!(
+            format_tool_activity("Read", &serde_json::json!({"file_path": "/Users/alice/work/project/docs/brief.md"})),
+            "读取文件：project/docs/brief.md"
+        );
+        assert_eq!(
+            format_tool_activity("Write", &serde_json::json!({"file_path": "./docs/brief.md"})),
+            "写入文件：docs/brief.md"
+        );
+        assert_eq!(
+            format_tool_activity("Bash", &serde_json::json!({"command": "npm test -- src/lib/verification.test.ts"})),
+            "运行命令：npm test -- src/lib/verification.test.ts"
+        );
+        assert_eq!(
+            format_tool_activity("web_search", &serde_json::json!({"query": "https://example.com/docs?token=secret"})),
+            "联网检索：https://example.com/docs"
+        );
     }
 }

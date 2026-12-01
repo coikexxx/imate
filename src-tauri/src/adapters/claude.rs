@@ -126,8 +126,9 @@ impl CliAdapter for ClaudeAdapter {
                                 if let Some(id) = block["id"].as_str() {
                                     let name = block["name"].as_str().unwrap_or("工具");
                                     if !self.active_tools.contains_key(id) {
+                                        let activity = super::format_tool_activity(name, &block["input"]);
                                         self.active_tools.insert(id.into(), (name.into(), tool_summary(name, block)));
-                                        events.push(AgentEvent::ToolUse { name: name.into(), summary: "正在运行工具".into() });
+                                        events.push(AgentEvent::ToolUse { name: name.into(), summary: activity });
                                         events.push(AgentEvent::ToolState { active: true });
                                     }
                                 }
@@ -291,7 +292,7 @@ mod tests {
     fn execute_fixture_tracks_write_tool_and_session() {
         let events = feed(include_str!("../../tests/fixtures/claude/execute.jsonl"), RunMode::Execute);
         assert!(events.iter().any(|e| matches!(e, AgentEvent::SessionStarted { session_id } if session_id == "cfba7141-e804-4a67-b6ea-50623844e7c4")));
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolUse { name, summary } if name == "Write" && !summary.contains("hello.txt"))));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolUse { name, summary } if name == "Write" && summary.contains("写入文件：") && summary.contains("hello.txt") && !summary.contains("Users"))));
         assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolState { active: true })));
         assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolState { active: false })));
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnCompleted { final_text, usage: Some(usage) }

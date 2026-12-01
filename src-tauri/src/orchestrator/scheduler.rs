@@ -90,7 +90,10 @@ pub(super) fn schedule_leader(conn: &Connection, instruction: &Instruction, stag
     let (prompt, bound) = compose_prompt(conn, instruction, &leader, stage, None, "", protocol_reason.as_deref())?;
     let run_id = insert_run_with(conn, &leader, "discuss", &instruction.id, None, bound, false, correcting)?;
     set_project_status(conn, &instruction.project_id, "discussing")?;
-    Ok(vec![spec(run_id, leader.id, &instruction.id, None, "discuss", prompt, bound, false)])
+    let mut turn = spec(run_id, leader.id, &instruction.id, None, "discuss", prompt, bound, false);
+    turn.stage_label = stage_label_for(stage, false, None);
+    turn.lightweight_stage = true;
+    Ok(vec![turn])
 }
 
 pub(super) fn schedule_discuss(conn: &Connection, instruction: &Instruction) -> AppResult<Vec<TurnSpec>> {
@@ -111,12 +114,16 @@ pub(super) fn schedule_discuss(conn: &Connection, instruction: &Instruction) -> 
     let roster = agents::list(conn, &instruction.project_id)?;
     let bound = message_bound(conn, &instruction.project_id)?;
     let mut specs = Vec::with_capacity(agent_ids.len());
+    let peer_review = return_phase == "review";
     for agent_id in &agent_ids {
         let agent = roster.iter().find(|agent| agent.id == *agent_id).cloned()
             .ok_or_else(|| invalid(format!("成员 {agent_id} 不在花名册中")))?;
         let (prompt, prompt_bound) = compose_prompt(conn, instruction, &agent, Stage::Discuss, None, &topic, None)?;
         let run_id = insert_run(conn, &agent, "discuss", &instruction.id, None, prompt_bound, false)?;
-        specs.push(spec(run_id, agent.id, &instruction.id, None, "discuss", prompt, prompt_bound, false));
+        let mut turn = spec(run_id, agent.id, &instruction.id, None, "discuss", prompt, prompt_bound, false);
+        turn.stage_label = stage_label_for(Stage::Discuss, peer_review, None);
+        turn.lightweight_stage = true;
+        specs.push(turn);
     }
     stored.pending = Some(StoredPending::Discuss { agent_ids, topic, launched: true, return_phase });
     stored.message_bound = Some(bound);
@@ -125,84 +132,176 @@ pub(super) fn schedule_discuss(conn: &Connection, instruction: &Instruction) -> 
     Ok(specs)
 }
 
+const MAX_PARALLEL_EXECUTE: usize = 3;
+
+fn normalize_deliverable_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.starts_with(&format!("{b}/"))
+        || b.starts_with(&format!("{a}/"))
+}
+
+/// 仅当任务指定了不同执行人、显式声明了非空交付文件、未携带可能竞争工作区的核验命令、
+/// 且不是单次提权任务时，才允许进入并行执行波次。
+fn parallel_file_set(task: &TaskRecord, elevated_task: Option<&str>) -> Option<Vec<String>> {
+    if task.assignee_agent_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return None;
+    }
+    if elevated_task == Some(task.id.as_str()) {
+        return None;
+    }
+    let deliverables = task.deliverables.as_ref()?;
+    if deliverables.files.is_empty() || deliverables.check_command.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        return None;
+    }
+    let files: Vec<String> = deliverables
+        .files
+        .iter()
+        .map(|f| normalize_deliverable_path(f))
+        .filter(|f| !f.is_empty())
+        .collect();
+    if files.is_empty() { None } else { Some(files) }
+}
+
+fn select_execute_wave(pending: Vec<TaskRecord>, elevated_task: Option<&str>, max_count: usize) -> Vec<TaskRecord> {
+    let mut iter = pending.into_iter();
+    let Some(first) = iter.next() else { return Vec::new(); };
+    let cap = max_count.clamp(1, MAX_PARALLEL_EXECUTE);
+    let Some(first_files) = parallel_file_set(&first, elevated_task) else {
+        return vec![first];
+    };
+    let mut used_agents = std::collections::BTreeSet::new();
+    if let Some(assignee) = first.assignee_agent_id.clone() {
+        used_agents.insert(assignee);
+    }
+    let mut used_files = first_files;
+    let mut selected = vec![first];
+    for candidate in iter {
+        if selected.len() >= cap {
+            break;
+        }
+        let Some(cand_files) = parallel_file_set(&candidate, elevated_task) else {
+            continue;
+        };
+        let Some(assignee) = candidate.assignee_agent_id.clone() else {
+            continue;
+        };
+        if used_agents.contains(&assignee) {
+            continue;
+        }
+        let overlaps = cand_files
+            .iter()
+            .any(|c| used_files.iter().any(|u| paths_overlap(c, u)));
+        if overlaps {
+            continue;
+        }
+        used_agents.insert(assignee);
+        used_files.extend(cand_files);
+        selected.push(candidate);
+    }
+    selected
+}
+
 pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> AppResult<Vec<TurnSpec>> {
     let Some(batch_id) = instruction.current_batch.clone() else {
         set_phase(conn, &instruction.id, "review")?;
         let refreshed = instructions::get(conn, &instruction.id)?;
         return schedule_leader(conn, &refreshed, Stage::Review);
     };
-    let pending = next_pending(conn, &instruction.id, &batch_id)?;
-    let Some(task) = pending else {
+    let pending = pending_tasks(conn, &instruction.id, &batch_id)?;
+    if pending.is_empty() {
         set_phase(conn, &instruction.id, "review")?;
         let refreshed = instructions::get(conn, &instruction.id)?;
         return schedule_leader(conn, &refreshed, Stage::Review);
-    };
-    if !reserve(conn, instruction, 1)? {
+    }
+    let mut stored = load_snapshot(&instruction.context_snapshot_json)?;
+    let turn_limit = i64::from(instruction_limits(instruction)?.turns_per_instruction);
+    let remaining_turns = (turn_limit - instruction.turn_count).max(1) as usize;
+    let selected = select_execute_wave(pending, stored.elevated_task.as_deref(), remaining_turns);
+    if !reserve(conn, instruction, selected.len() as i64)? {
         return Ok(Vec::new());
     }
-    conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?1", [&task.id])?;
-    let assignee = agents::get(conn, task.assignee_agent_id.as_deref().unwrap_or(""))?;
-    let mut stored = load_snapshot(&instruction.context_snapshot_json)?;
-    let elevated = stored.elevated_task.as_deref() == Some(task.id.as_str());
-    let elevated_reason = if elevated { stored.elevated_reason.clone() } else { None };
-    let rework_feedback = if stored.rework_task.as_deref() == Some(task.id.as_str()) {
-        stored.rework_feedback.clone()
-    } else {
-        None
-    };
+
     let mut snapshot_changed = false;
-    if elevated {
-        // 只消费一次：这一回合无论成败，下次都不再自动提权。
-        stored.elevated_task = None;
-        stored.elevated_reason = None;
-        snapshot_changed = true;
-    }
-    if rework_feedback.is_some() {
-        stored.rework_task = None;
-        stored.rework_feedback = None;
-        snapshot_changed = true;
+    let mut specs = Vec::with_capacity(selected.len());
+    for task in selected {
+        conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?1", [&task.id])?;
+        let assignee = agents::get(conn, task.assignee_agent_id.as_deref().unwrap_or(""))?;
+        let elevated = stored.elevated_task.as_deref() == Some(task.id.as_str());
+        let elevated_reason = if elevated { stored.elevated_reason.clone() } else { None };
+        let rework_feedback = stored.rework_feedbacks.remove(&task.id).or_else(|| {
+            if stored.rework_task.as_deref() == Some(task.id.as_str()) {
+                stored.rework_feedback.clone()
+            } else {
+                None
+            }
+        });
+        if elevated {
+            // 只消费一次：这一回合无论成败，下次都不再自动提权。
+            stored.elevated_task = None;
+            stored.elevated_reason = None;
+            snapshot_changed = true;
+        }
+        if rework_feedback.is_some() {
+            if stored.rework_task.as_deref() == Some(task.id.as_str()) {
+                stored.rework_task = None;
+                stored.rework_feedback = None;
+            }
+            snapshot_changed = true;
+        }
+        let mut prompt_agent = assignee.clone();
+        if crate::execution_permissions::isolated_elevation(&assignee.cli, assignee.execution_permission.as_deref(), "execute", elevated) {
+            prompt_agent.session_id = None;
+        }
+        let (mut prompt, bound) = compose_prompt(conn, instruction, &prompt_agent, Stage::Execute, Some(&task), "", None)?;
+        if let Some(deliverables) = task.deliverables.as_ref().filter(|d| !d.is_empty()) {
+            let mut lines = vec!["\n\n# 交付契约（提交后将自动核验）".to_string()];
+            if !deliverables.files.is_empty() {
+                lines.push(format!("- 必出非空文件：{}", deliverables.files.join("、")));
+            }
+            if !deliverables.required_headings.is_empty() {
+                lines.push(format!("- 必含章节/要点：{}", deliverables.required_headings.join("、")));
+            }
+            if !deliverables.criteria.is_empty() {
+                lines.push(format!("- 验收标准：{}", deliverables.criteria.join("；")));
+            }
+            if let Some(cmd) = deliverables.check_command.as_deref() {
+                lines.push(format!("- 核验命令：{cmd}"));
+            }
+            prompt.push_str(&lines.join("\n"));
+        }
+        if let Some(feedback) = rework_feedback.as_deref().filter(|text| !text.trim().is_empty()) {
+            if let Some(gaps) = feedback.strip_prefix(super::outcome::VERIFY_GAP_MARKER) {
+                prompt.push_str(&format!("\n\n# 产物核验未通过\n上一回合提交未通过系统客观核验，请直接补齐以下缺口后再汇报：\n{}", gaps.trim()));
+            } else {
+                prompt.push_str(&format!("\n\n# 返工意见\n组长验收打回了该任务，请按以下意见修改后再汇报：\n{}", feedback.trim()));
+            }
+        }
+        if elevated {
+            prompt.push_str(&format!(
+                "\n\n# 权限提权\n上一个回合因权限被拒：{}。本回合已按用户授权使用最高权限，请继续完成原任务；\
+                 不要重复已经完成的部分，也不要把被拒的步骤当成已完成。",
+                elevated_reason.as_deref().unwrap_or("权限不足")
+            ));
+        }
+        let run_id = insert_run(conn, &assignee, "execute", &instruction.id, Some(&task.id), bound, elevated)?;
+        let mut turn = spec(run_id, assignee.id, &instruction.id, Some(task.id), "execute", prompt, bound, elevated);
+        turn.stage_label = stage_label_for(Stage::Execute, false, Some(&task.title));
+        turn.lightweight_stage = false;
+        specs.push(turn);
     }
     if snapshot_changed {
         save_snapshot(conn, &instruction.id, &stored)?;
     }
-    let mut prompt_agent = assignee.clone();
-    if crate::execution_permissions::isolated_elevation(&assignee.cli, assignee.execution_permission.as_deref(), "execute", elevated) {
-        prompt_agent.session_id = None;
-    }
-    let (mut prompt, bound) = compose_prompt(conn, instruction, &prompt_agent, Stage::Execute, Some(&task), "", None)?;
-    if let Some(deliverables) = task.deliverables.as_ref().filter(|d| !d.is_empty()) {
-        let mut lines = vec!["\n\n# 交付契约（提交后将自动核验）".to_string()];
-        if !deliverables.files.is_empty() {
-            lines.push(format!("- 必出非空文件：{}", deliverables.files.join("、")));
-        }
-        if !deliverables.required_headings.is_empty() {
-            lines.push(format!("- 必含章节/要点：{}", deliverables.required_headings.join("、")));
-        }
-        if !deliverables.criteria.is_empty() {
-            lines.push(format!("- 验收标准：{}", deliverables.criteria.join("；")));
-        }
-        if let Some(cmd) = deliverables.check_command.as_deref() {
-            lines.push(format!("- 核验命令：{cmd}"));
-        }
-        prompt.push_str(&lines.join("\n"));
-    }
-    if let Some(feedback) = rework_feedback.as_deref().filter(|text| !text.trim().is_empty()) {
-        if let Some(gaps) = feedback.strip_prefix(super::outcome::VERIFY_GAP_MARKER) {
-            prompt.push_str(&format!("\n\n# 产物核验未通过\n上一回合提交未通过系统客观核验，请直接补齐以下缺口后再汇报：\n{}", gaps.trim()));
-        } else {
-            prompt.push_str(&format!("\n\n# 返工意见\n组长验收打回了该任务，请按以下意见修改后再汇报：\n{}", feedback.trim()));
-        }
-    }
-    if elevated {
-        prompt.push_str(&format!(
-            "\n\n# 权限提权\n上一个回合因权限被拒：{}。本回合已按用户授权使用最高权限，请继续完成原任务；\
-             不要重复已经完成的部分，也不要把被拒的步骤当成已完成。",
-            elevated_reason.as_deref().unwrap_or("权限不足")
-        ));
-    }
-    let run_id = insert_run(conn, &assignee, "execute", &instruction.id, Some(&task.id), bound, elevated)?;
     set_project_status(conn, &instruction.project_id, "executing")?;
-    Ok(vec![spec(run_id, assignee.id, &instruction.id, Some(task.id), "execute", prompt, bound, elevated)])
+    Ok(specs)
 }
 
 /// 运行中点名的提示词。会话重建时复用。
@@ -252,7 +351,10 @@ pub(super) fn schedule_mention(conn: &Connection, instruction: &Instruction) -> 
     stored.mention = Some(StoredMention { launched: true, ..mention });
     save_snapshot(conn, &instruction.id, &stored)?;
     set_project_status(conn, &instruction.project_id, "executing")?;
-    Ok(vec![spec(run_id, agent.id, &instruction.id, None, "execute", prompt, bound, false)])
+    let mut turn = spec(run_id, agent.id, &instruction.id, None, "execute", prompt, bound, false);
+    turn.stage_label = "点名执行".into();
+    turn.lightweight_stage = false;
+    Ok(vec![turn])
 }
 
 pub(super) fn compose_prompt(
