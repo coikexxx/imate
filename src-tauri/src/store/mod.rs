@@ -77,8 +77,8 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        // 迁移 7 新增任务交付契约与客观核验结果列。重复执行迁移后仍应是版本 7。
-        assert_eq!(version, 7);
+        // 迁移 8 新增内置助理起草用量归属列。重复执行迁移后仍应是版本 8。
+        assert_eq!(version, 8);
     }
 
     #[test]
