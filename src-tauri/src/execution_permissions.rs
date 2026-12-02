@@ -133,6 +133,23 @@ pub fn isolated_elevation(cli: &str, selected: Option<&str>, mode: &str, elevate
         && selected.is_some_and(|permission| permission != BYPASS)
 }
 
+/// 判断该成员当前执行档位是否允许运行宿主核验脚本（`deliverables.checkCommand`）。
+/// 只读、仅规划、拒绝需审批操作或显式关闭终端命令的档位禁止借核验脚本在宿主执行命令。
+pub fn allows_host_check_command(cli: &str, selected: Option<&str>, elevated: bool) -> bool {
+    if elevated {
+        return true;
+    }
+    let Some(prof) = profile(cli) else {
+        return false;
+    };
+    let norm = match normalize(cli, selected) {
+        Ok(val) => val,
+        Err(_) => return false,
+    };
+    let effective = prof.for_turn(RunMode::Execute, norm, false);
+    !matches!(effective, "plan" | "read-only" | "dontAsk" | "read" | "read,edit,write")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +171,24 @@ mod tests {
         assert!(normalize("pi", Some("read-only")).is_err());
         assert!(normalize("antigravity", Some("workspace-write")).is_err());
         assert!(normalize("unknown-cli", Some("read-only")).is_err());
+    }
+
+    #[test]
+    fn host_check_command_is_blocked_for_readonly_and_no_bash_tiers_unless_elevated() {
+        assert!(!allows_host_check_command("claude", Some("plan"), false));
+        assert!(!allows_host_check_command("claude", Some("dontAsk"), false));
+        assert!(!allows_host_check_command("codex", Some("read-only"), false));
+        assert!(!allows_host_check_command("dsh", Some("read-only"), false));
+        assert!(!allows_host_check_command("pi", Some("read"), false));
+        assert!(!allows_host_check_command("pi", Some("read,edit,write"), false));
+        assert!(!allows_host_check_command("antigravity", Some("plan"), false));
+
+        // 提权回合或具备命令/写入执行权限的档位允许执行核验命令
+        assert!(allows_host_check_command("codex", Some("read-only"), true));
+        assert!(allows_host_check_command("codex", None, false));
+        assert!(allows_host_check_command("claude", None, false));
+        assert!(allows_host_check_command("claude", Some("acceptEdits"), false));
+        assert!(allows_host_check_command("pi", Some("read,edit,write,bash"), false));
+        assert!(allows_host_check_command("antigravity", None, false));
     }
 }

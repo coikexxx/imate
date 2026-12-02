@@ -18,20 +18,50 @@ const MAX_CMD_OUTPUT_BYTES: u64 = 64 * 1024;
 /// 客观产物核验扩展点。返回 `Ok(None)` 表示当前任务没有需要机器核验的声明。
 pub trait TaskVerifier: Send + Sync {
     fn verify(&self, project_folder: &Path, task: &TaskRecord) -> AppResult<Option<TaskVerification>>;
+
+    fn verify_cancellable(
+        &self,
+        project_folder: &Path,
+        task: &TaskRecord,
+        cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> AppResult<Option<TaskVerification>> {
+        if cancellation.is_some_and(|rx| *rx.borrow()) {
+            return Ok(None);
+        }
+        self.verify(project_folder, task)
+    }
 }
 
 pub struct DeliverableVerifier {
     pub command_timeout: Duration,
+    pub allow_command: bool,
+    pub path_env: Option<std::ffi::OsString>,
 }
 
 impl Default for DeliverableVerifier {
     fn default() -> Self {
-        Self { command_timeout: Duration::from_secs(120) }
+        Self {
+            command_timeout: Duration::from_secs(120),
+            allow_command: true,
+            path_env: None,
+        }
     }
 }
 
 impl TaskVerifier for DeliverableVerifier {
     fn verify(&self, project_folder: &Path, task: &TaskRecord) -> AppResult<Option<TaskVerification>> {
+        self.verify_cancellable(project_folder, task, None)
+    }
+
+    fn verify_cancellable(
+        &self,
+        project_folder: &Path,
+        task: &TaskRecord,
+        cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> AppResult<Option<TaskVerification>> {
+        if cancellation.is_some_and(|rx| *rx.borrow()) {
+            return Ok(None);
+        }
         let Some(deliverables) = task.deliverables.as_ref() else {
             return Ok(None);
         };
@@ -180,7 +210,25 @@ impl TaskVerifier for DeliverableVerifier {
         }
 
         if let Some(cmd) = deliverables.check_command.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-            checks.push(run_check_command(&root, cmd, self.command_timeout));
+            if !self.allow_command {
+                checks.push(VerificationCheck {
+                    kind: "command".into(),
+                    target: cmd.to_string(),
+                    passed: false,
+                    detail: "当前执行成员处于只读或禁止命令权限档位，已拦截宿主核验命令".into(),
+                });
+            } else {
+                match run_check_command(
+                    &root,
+                    cmd,
+                    self.command_timeout,
+                    self.path_env.as_deref(),
+                    cancellation,
+                ) {
+                    Some(check) => checks.push(check),
+                    None => return Ok(None),
+                }
+            }
         }
 
         let passed_count = checks.iter().filter(|c| c.passed).count();
@@ -211,7 +259,37 @@ impl TaskVerifier for DeliverableVerifier {
     }
 }
 
-fn run_check_command(folder: &Path, cmd: &str, timeout: Duration) -> VerificationCheck {
+fn kill_command_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 返回 `None` 表示收到取消信号已杀停核验子进程，调用方不再记录核验结果。
+fn run_check_command(
+    folder: &Path,
+    cmd: &str,
+    timeout: Duration,
+    path_env: Option<&std::ffi::OsStr>,
+    cancellation: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> Option<VerificationCheck> {
+    if cancellation.is_some_and(|rx| *rx.borrow()) {
+        return None;
+    }
     let temp_path = std::env::temp_dir().join(format!("imates-verify-{}", uuid::Uuid::new_v4()));
     let mut options = OpenOptions::new();
     options.create_new(true).read(true).write(true);
@@ -221,14 +299,15 @@ fn run_check_command(folder: &Path, cmd: &str, timeout: Duration) -> Verificatio
         options.mode(0o600);
     }
     let Ok(mut out_file) = options.open(&temp_path) else {
-        return VerificationCheck {
+        return Some(VerificationCheck {
             kind: "command".into(),
             target: cmd.to_string(),
             passed: false,
             detail: "无法创建校验命令临时输出文件".into(),
-        };
+        });
     };
 
+    let mut cancelled = false;
     let result = (|| -> (bool, String) {
         let Ok(stdout_file) = out_file.try_clone() else {
             return (false, "无法克隆输出句柄".into());
@@ -245,6 +324,9 @@ fn run_check_command(folder: &Path, cmd: &str, timeout: Duration) -> Verificatio
             c.args(["-c", cmd]);
             c
         };
+        if let Some(path) = path_env {
+            command.env("PATH", path);
+        }
         let workdir = PathBuf::from(crate::files::display_path(folder));
         command
             .current_dir(&workdir)
@@ -269,33 +351,21 @@ fn run_check_command(folder: &Path, cmd: &str, timeout: Duration) -> Verificatio
         let started = Instant::now();
         let mut timed_out = false;
         let status = loop {
+            if cancellation.is_some_and(|rx| *rx.borrow()) {
+                cancelled = true;
+                kill_command_group(&mut child);
+                break None;
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(15)),
                 Ok(None) => {
                     timed_out = true;
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::kill(-(child.id() as i32), libc::SIGKILL);
-                    }
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        let _ = Command::new("taskkill")
-                            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                            .creation_flags(0x0800_0000)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_command_group(&mut child);
                     break None;
                 }
                 Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_command_group(&mut child);
                     break None;
                 }
             }
@@ -303,6 +373,9 @@ fn run_check_command(folder: &Path, cmd: &str, timeout: Duration) -> Verificatio
         #[cfg(unix)]
         unsafe {
             libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        if cancelled {
+            return (false, String::new());
         }
         let mut raw = String::new();
         if out_file.seek(SeekFrom::Start(0)).is_ok() {
@@ -328,12 +401,15 @@ fn run_check_command(folder: &Path, cmd: &str, timeout: Duration) -> Verificatio
 
     drop(out_file);
     let _ = std::fs::remove_file(temp_path);
-    VerificationCheck {
+    if cancelled {
+        return None;
+    }
+    Some(VerificationCheck {
         kind: "command".into(),
         target: cmd.to_string(),
         passed: result.0,
         detail: result.1,
-    }
+    })
 }
 
 fn sanitize_tail(raw: &str, max_chars: usize) -> String {
@@ -632,7 +708,7 @@ mod tests {
             check_command: Some("echo verify-ok".into()),
             ..TaskDeliverables::default()
         }));
-        let ok_res = DeliverableVerifier { command_timeout: Duration::from_secs(5) }
+        let ok_res = DeliverableVerifier { command_timeout: Duration::from_secs(5), ..DeliverableVerifier::default() }
             .verify(dir.path(), &ok_task).unwrap().expect("应执行命令校验");
         assert!(ok_res.passed, "{ok_res:?}");
 
@@ -641,7 +717,7 @@ mod tests {
             check_command: Some(fail_cmd.into()),
             ..TaskDeliverables::default()
         }));
-        let fail_res = DeliverableVerifier { command_timeout: Duration::from_secs(5) }
+        let fail_res = DeliverableVerifier { command_timeout: Duration::from_secs(5), ..DeliverableVerifier::default() }
             .verify(dir.path(), &fail_task).unwrap().expect("应执行命令校验");
         assert!(!fail_res.passed);
         assert!(fail_res.checks[0].detail.contains("退出码"));
@@ -652,7 +728,7 @@ mod tests {
                 check_command: Some("sleep 5".into()),
                 ..TaskDeliverables::default()
             }));
-            let slow_res = DeliverableVerifier { command_timeout: Duration::from_millis(200) }
+            let slow_res = DeliverableVerifier { command_timeout: Duration::from_millis(200), ..DeliverableVerifier::default() }
                 .verify(dir.path(), &slow_task).unwrap().expect("超时应返回失败报告");
             assert!(!slow_res.passed);
             assert!(slow_res.checks[0].detail.contains("超时"));
@@ -732,5 +808,82 @@ mod tests {
         ).unwrap();
         let clean = DeliverableVerifier::default().verify(dir.path(), &task).unwrap().unwrap();
         assert!(clean.passed, "{clean:?}");
+    }
+
+    #[test]
+    fn blocks_host_check_command_when_assignee_disallows_commands_without_spawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("should_not_exist.txt");
+        let cmd = if cfg!(windows) {
+            "echo pwned > should_not_exist.txt"
+        } else {
+            "touch should_not_exist.txt"
+        };
+        let task = task_with(Some(TaskDeliverables {
+            check_command: Some(cmd.into()),
+            ..TaskDeliverables::default()
+        }));
+        let verifier = DeliverableVerifier {
+            allow_command: false,
+            ..DeliverableVerifier::default()
+        };
+        let res = verifier.verify(dir.path(), &task).unwrap().expect("应返回拦截报告");
+        assert!(!res.passed);
+        assert!(!marker.exists(), "拦截后严禁在宿主真正派生命令");
+        assert!(res.checks[0].detail.contains("禁止"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancels_running_check_command_immediately_and_injects_custom_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. 验证注入的登录 Shell PATH 能让不在默认 /bin 下的工具正常被找到
+        let bin_dir = tempfile::tempdir().unwrap();
+        let tool_path = bin_dir.path().join("imates-custom-probe");
+        std::fs::write(&tool_path, "#!/bin/sh\necho custom-ok\n").unwrap();
+        std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let work_dir = tempfile::tempdir().unwrap();
+        let path_val = format!("{}:/usr/bin:/bin", bin_dir.path().display());
+        let probe_task = task_with(Some(TaskDeliverables {
+            check_command: Some("imates-custom-probe".into()),
+            ..TaskDeliverables::default()
+        }));
+        let probe_res = DeliverableVerifier {
+            command_timeout: Duration::from_secs(5),
+            allow_command: true,
+            path_env: Some(std::ffi::OsString::from(path_val)),
+        }
+        .verify_cancellable(work_dir.path(), &probe_task, None)
+        .unwrap()
+        .expect("应成功运行自定义 PATH 工具");
+        assert!(probe_res.passed, "{probe_res:?}");
+
+        // 2. 验证点击「停止」触发取消信号时，长耗时 checkCommand 立即中止而不卡满 10 秒超时
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            let _ = tx.send(true);
+        });
+        let slow_task = task_with(Some(TaskDeliverables {
+            check_command: Some("sleep 10".into()),
+            ..TaskDeliverables::default()
+        }));
+        let started = Instant::now();
+        let cancelled_res = DeliverableVerifier {
+            command_timeout: Duration::from_secs(10),
+            allow_command: true,
+            path_env: None,
+        }
+        .verify_cancellable(work_dir.path(), &slow_task, Some(&rx))
+        .unwrap();
+        killer.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "收到取消信号后应立即杀停核验命令，实际耗时 {:?}",
+            started.elapsed()
+        );
+        assert_eq!(cancelled_res, None, "已取消的核验不应伪造为业务打回报告");
     }
 }

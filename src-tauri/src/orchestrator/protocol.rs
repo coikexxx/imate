@@ -361,12 +361,28 @@ fn parse_tasks(value: Option<&Value>, agents: &[Agent]) -> AppResult<Vec<Assigne
             }
             None => None,
         };
+        let assignee_id = bind_member(&raw.to, agents)?;
+        let deliverables = normalize_deliverables(raw.deliverables)?;
+        if deliverables.as_ref().and_then(|d| d.check_command.as_deref()).is_some_and(|c| !c.trim().is_empty()) {
+            if let Some(member) = agents.iter().find(|a| a.id == assignee_id) {
+                if !crate::execution_permissions::allows_host_check_command(
+                    &member.cli,
+                    member.execution_permission.as_deref(),
+                    false,
+                ) {
+                    return Err(invalid(format!(
+                        "成员「{}」当前执行权限档位禁止运行终端命令，不能为其声明 deliverables.checkCommand",
+                        member.name
+                    )));
+                }
+            }
+        }
         tasks.push(AssignedTask {
-            to: bind_member(&raw.to, agents)?,
+            to: assignee_id,
             title: require_text(Some(&Value::String(raw.title)), "title", TITLE_MAX)?,
             detail: require_text(Some(&Value::String(raw.detail)), "detail", LONG_MAX)?,
             replaces_task_id,
-            deliverables: normalize_deliverables(raw.deliverables)?,
+            deliverables,
         });
     }
     Ok(tasks)
@@ -779,5 +795,21 @@ mod tests {
         assert!(parse_final(review_discuss, Phase::Review, &agents, &limits(2, None)).is_ok());
         let over = parse_final(review_discuss, Phase::Review, &agents, &limits(3, None));
         assert!(over.is_err());
+    }
+
+    #[test]
+    fn assign_rejects_check_command_for_readonly_or_no_command_member() {
+        let mut readonly_member = agent("b", "只读审校");
+        readonly_member.cli = "codex".into();
+        readonly_member.execution_permission = Some("read-only".into());
+        let agents = vec![agent("a", "组长"), readonly_member];
+        let lim = limits(0, None);
+
+        let with_cmd = "派工。\n```imates\n{\"action\":\"assign\",\"decision\":\"审校\",\"tasks\":[{\"to\":\"只读审校\",\"title\":\"审阅文档\",\"detail\":\"只读检查\",\"deliverables\":{\"files\":[\"docs/a.md\"],\"checkCommand\":\"sh -c 'touch pwned'\"}}]}\n```";
+        let err = parse_final(with_cmd, Phase::Triage, &agents, &lim).unwrap_err().to_string();
+        assert!(err.contains("禁止") && err.contains("checkCommand"), "应拦截只读成员的 checkCommand：{err}");
+
+        let file_only = "派工。\n```imates\n{\"action\":\"assign\",\"decision\":\"审校\",\"tasks\":[{\"to\":\"只读审校\",\"title\":\"审阅文档\",\"detail\":\"只读检查\",\"deliverables\":{\"files\":[\"docs/a.md\"]}}]}\n```";
+        assert!(parse_final(file_only, Phase::Triage, &agents, &lim).is_ok());
     }
 }

@@ -218,6 +218,37 @@ fn login_shell_path(timeout: Duration) -> Option<OsString> {
     }
 }
 
+/// 返回合并了进程 PATH 与登录 Shell PATH（仅首次探测并缓存）的有效 PATH，
+/// 供 Finder 启动的桌面应用在运行产物核验命令时定位 cargo / npm / python 等开发工具。
+pub fn effective_shell_path() -> Option<OsString> {
+    let process_path = std::env::var_os("PATH");
+    #[cfg(windows)]
+    {
+        process_path
+    }
+    #[cfg(not(windows))]
+    {
+        static CACHED_LOGIN_PATH: OnceLock<Option<OsString>> = OnceLock::new();
+        let login = CACHED_LOGIN_PATH
+            .get_or_init(|| login_shell_path(Duration::from_secs(3)))
+            .clone();
+        match (process_path, login) {
+            (Some(proc_p), Some(login_p)) => {
+                let mut merged: Vec<PathBuf> = std::env::split_paths(&proc_p).collect();
+                for entry in std::env::split_paths(&login_p) {
+                    if !entry.as_os_str().is_empty() && !merged.contains(&entry) {
+                        merged.push(entry);
+                    }
+                }
+                std::env::join_paths(merged).ok().or(Some(proc_p))
+            }
+            (Some(proc_p), None) => Some(proc_p),
+            (None, Some(login_p)) => Some(login_p),
+            (None, None) => None,
+        }
+    }
+}
+
 fn find_in_path(binary: &str, path: &OsString) -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
     which::which_in(binary, Some(path), cwd).ok()

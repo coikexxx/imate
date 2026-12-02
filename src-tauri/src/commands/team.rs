@@ -132,17 +132,32 @@ pub(super) async fn drive_team(app: tauri::AppHandle, project_id: String, mut pe
                 Ok((spec, StepResult::Outcome(outcome))) => {
                     let state = app.state::<AppState>();
                     // 客观产物核验（含可选命令）必须在持有数据库锁之外执行，避免阻塞事件和界面查询。
-                    let verification = if spec.mode == "execute" && outcome.status == "ok" && outcome.cleanup_complete {
+                    let verification = if spec.mode == "execute" && outcome.status == "ok" && outcome.cleanup_complete && !*cancellation.borrow() {
                         let target = spec.task_id.as_deref().and_then(|task_id| {
                             let conn = state.db_lock().ok()?;
                             let task = crate::store::instructions::get_task(&conn, task_id).ok()?;
                             let project = projects::get(&conn, &project_id).ok()?;
-                            Some((PathBuf::from(project.folder_path), task))
+                            let allow_command = agents::get(&conn, &spec.agent_id)
+                                .map(|agent| {
+                                    crate::execution_permissions::allows_host_check_command(
+                                        &agent.cli,
+                                        agent.execution_permission.as_deref(),
+                                        spec.elevated,
+                                    )
+                                })
+                                .unwrap_or(false);
+                            Some((PathBuf::from(project.folder_path), task, allow_command))
                         });
-                        if let Some((folder, task)) = target {
+                        if let Some((folder, task, allow_command)) = target {
+                            let cancel_rx = cancellation.clone();
                             tauri::async_runtime::spawn_blocking(move || {
                                 use crate::orchestrator::verifier::{DeliverableVerifier, TaskVerifier};
-                                DeliverableVerifier::default().verify(&folder, &task).ok().flatten()
+                                let verifier = DeliverableVerifier {
+                                    allow_command,
+                                    path_env: crate::cli_registry::effective_shell_path(),
+                                    ..DeliverableVerifier::default()
+                                };
+                                verifier.verify_cancellable(&folder, &task, Some(&cancel_rx)).ok().flatten()
                             })
                             .await
                             .ok()
