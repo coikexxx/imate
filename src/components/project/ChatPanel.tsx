@@ -412,12 +412,12 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
         {visibleMessages.map((message) => {
           const stream = visibleStreams.find((s) => s.messageId === message.id);
           const rawContent = stream && !stream.final ? stream.text : message.content;
-          const content = message.senderType === "user" ? rawContent : formatWorkspacePaths(rawContent, folderPath);
 
           if (message.senderType === "system") {
+            const systemText = formatWorkspacePaths(rawContent, folderPath);
             return (
               <div key={message.id} className="studio-system-event">
-                <span>{content}</span>
+                <span>{systemText}</span>
               </div>
             );
           }
@@ -454,12 +454,8 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
                   )}
                 </p>
                 <div className="studio-message-content">
-                  {content ? (
-                    isUser ? (
-                      content
-                    ) : (
-                      <MessageContent text={rawContent} folderPath={folderPath} onOpenFile={onPreviewFile} />
-                    )
+                  {rawContent.trim() ? (
+                    <MessageContent text={rawContent} folderPath={folderPath} onOpenFile={onPreviewFile} />
                   ) : stream?.finished ? (
                     "（本回合没有正文）"
                   ) : (

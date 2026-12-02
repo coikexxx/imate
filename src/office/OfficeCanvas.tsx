@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent, type WheelEvent } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../components/ui/Icon";
 import type { Agent, AgentStatus } from "../types";
@@ -170,6 +170,13 @@ function OfficeView({
         .find((hit) => x >= hit.x && x <= hit.x + hit.width && y >= hit.y && y <= hit.y + hit.height)?.id ?? null;
   }
 
+  function onWheel(event: WheelEvent<HTMLCanvasElement>) {
+    if (event.deltaY === 0) return;
+    event.preventDefault();
+    const factor = event.deltaY < 0 ? 1.2 : 1 / 1.2;
+    changeZoom(Number((camera.current.zoom * factor).toFixed(2)));
+  }
+
   function startDrag(event: PointerEvent<HTMLCanvasElement>) {
     if (zoom === 1 || event.button !== 0) return;
     setRegionId(null);
@@ -258,6 +265,7 @@ function OfficeView({
           ref={canvas}
           role="img"
           aria-label={summary}
+          onWheel={onWheel}
           onPointerDown={startDrag}
           onPointerMove={move}
           onLostPointerCapture={() => {

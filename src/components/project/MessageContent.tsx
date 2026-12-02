@@ -1,4 +1,4 @@
-import { Fragment } from "react";
+import { Fragment, useState } from "react";
 import {
   parseInline,
   parseMarkdownBlocks,
@@ -127,6 +127,37 @@ function renderList(
 }
 
 /** 安全渲染群聊与文档的 Markdown 正文，并将工作区相对文件路径转为可点击的预览胶囊。 */
+function CodeFenceBlock({ lang, code }: { lang: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+
+  function copy() {
+    if (!navigator.clipboard) return;
+    void navigator.clipboard.writeText(code).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    });
+  }
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-line bg-surface-subtle">
+      <div className="flex items-center justify-between border-b border-line/70 bg-paper/60 px-3 py-1 text-[11px] text-ink-muted">
+        <span className="font-mono">{lang || "code"}</span>
+        <button
+          type="button"
+          aria-label="复制代码"
+          onClick={copy}
+          className="rounded px-1.5 py-0.5 font-medium text-ink-secondary transition hover:bg-surface hover:text-ink"
+        >
+          {copied ? "已复制" : "复制"}
+        </button>
+      </div>
+      <pre className="studio-md-pre !rounded-none !border-0">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
 export function MessageContent({ text, folderPath, basePath, onOpenFile }: Props) {
   const normalized = formatWorkspacePaths(text, folderPath);
   const blocks = parseMarkdownBlocks(normalized);
@@ -161,11 +192,7 @@ export function MessageContent({ text, folderPath, basePath, onOpenFile }: Props
               </p>
             );
           case "code":
-            return (
-              <pre key={index} className="studio-md-pre">
-                <code>{block.code}</code>
-              </pre>
-            );
+            return <CodeFenceBlock key={index} lang={block.lang} code={block.code} />;
           case "blockquote":
             return (
               <blockquote key={index} className="studio-md-quote">

@@ -3,6 +3,7 @@ import { api } from "../../api";
 import { visibleRows } from "../../lib/fileTree";
 import type { FileListing } from "../../types";
 import { Icon } from "../ui/Icon";
+import { inputClass } from "../ui/ui";
 
 interface Props {
   projectId: string;
@@ -15,6 +16,7 @@ interface Props {
 export function FileTree({ projectId, changed, tick, onPreviewFile }: Props) {
   const [listing, setListing] = useState<FileListing | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [filter, setFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -55,75 +57,102 @@ export function FileTree({ projectId, changed, tick, onPreviewFile }: Props) {
 
   if (error && !listing) return <p className="p-4 text-sm text-danger">{error}</p>;
   if (!listing) return <p className="p-4 text-sm text-ink-secondary">正在读取目录结构…</p>;
-  const rows = visibleRows(listing.entries, collapsed, changed);
+  const rows = visibleRows(listing.entries, collapsed, changed, filter);
+  const filtering = filter.trim().length > 0;
 
   return (
     <div className="grid h-full min-h-0 grid-cols-[minmax(0,1fr)_minmax(210px,34%)] text-[13px]">
-      <div className="min-h-0 overflow-y-auto p-3">
-        {error && (
-          <p role="alert" className="mb-2 rounded-lg border border-danger-border bg-danger-soft px-3 py-1.5 text-xs text-danger">
-            {error}
-          </p>
-        )}
-        {rows.length === 0 && (
-          <p className="py-8 text-center text-xs text-ink-muted">项目文件夹里还没有可展示的文件</p>
-        )}
-        <ul className="space-y-0.5">
-          {rows.map((row) => (
-            <li key={row.path}>
+      <div className="flex min-h-0 flex-col">
+        <div className="border-b border-line px-3 py-2">
+          <div className="relative flex items-center">
+            <input
+              type="search"
+              aria-label="过滤项目文件"
+              placeholder="过滤文件路径…"
+              value={filter}
+              onChange={(event) => setFilter(event.target.value)}
+              className={`${inputClass} min-h-8 pr-7 py-1 font-mono text-xs`}
+            />
+            {filtering && (
               <button
                 type="button"
-                title={row.path}
-                style={{ paddingLeft: `${row.depth * 16 + 8}px` }}
-                className={`flex min-h-[30px] w-full items-center gap-2 rounded-md pr-2.5 text-left hover:bg-surface-subtle ${
-                  row.changed
-                    ? "font-medium text-warn"
-                    : row.isDir
-                      ? "font-medium text-ink"
-                      : "text-ink-secondary"
-                }`}
-                onClick={() => (row.isDir ? toggle(row.path) : openFile(row.path))}
+                aria-label="清空文件过滤"
+                onClick={() => setFilter("")}
+                className="absolute right-2 grid size-5 place-items-center rounded text-ink-muted hover:text-ink"
               >
-                {row.isDir ? (
-                  <>
-                    <Icon
-                      name={row.collapsed ? "chevronRight" : "chevronDown"}
-                      width="13"
-                      height="13"
-                      className="shrink-0 text-ink-muted"
-                    />
-                    <Icon
-                      name={row.collapsed ? "folder" : "folderOpen"}
-                      width="15"
-                      height="15"
-                      className={row.changed ? "shrink-0 text-warn" : "shrink-0 text-ink-muted"}
-                    />
-                  </>
-                ) : (
-                  <>
-                    <span className="w-[13px] shrink-0" aria-hidden="true" />
-                    <Icon
-                      name="file"
-                      width="15"
-                      height="15"
-                      className={row.changed ? "shrink-0 text-warn" : "shrink-0 text-ink-muted"}
-                    />
-                  </>
-                )}
-                <span className="truncate font-mono text-xs">{row.name}</span>
-                {row.changed && (
-                  <span
-                    className="ml-auto size-1.5 shrink-0 rounded-full bg-warn"
-                    aria-label="已变化"
-                  />
-                )}
+                <Icon name="close" width="12" height="12" />
               </button>
-            </li>
-          ))}
-        </ul>
-        {listing.truncated && (
-          <p className="px-2 pt-3 text-xs text-ink-muted">文件较多，仅显示前 2,000 项</p>
-        )}
+            )}
+          </div>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-3">
+          {error && (
+            <p role="alert" className="mb-2 rounded-lg border border-danger-border bg-danger-soft px-3 py-1.5 text-xs text-danger">
+              {error}
+            </p>
+          )}
+          {rows.length === 0 && (
+            <p className="py-8 text-center text-xs text-ink-muted">
+              {filtering ? "没有匹配该关键字的文件路径" : "项目文件夹里还没有可展示的文件"}
+            </p>
+          )}
+          <ul className="space-y-0.5">
+            {rows.map((row) => (
+              <li key={row.path}>
+                <button
+                  type="button"
+                  title={row.path}
+                  style={{ paddingLeft: `${row.depth * 16 + 8}px` }}
+                  className={`flex min-h-[30px] w-full items-center gap-2 rounded-md pr-2.5 text-left hover:bg-surface-subtle ${
+                    row.changed
+                      ? "font-medium text-warn"
+                      : row.isDir
+                        ? "font-medium text-ink"
+                        : "text-ink-secondary"
+                  }`}
+                  onClick={() => (row.isDir ? toggle(row.path) : openFile(row.path))}
+                >
+                  {row.isDir ? (
+                    <>
+                      <Icon
+                        name={row.collapsed ? "chevronRight" : "chevronDown"}
+                        width="13"
+                        height="13"
+                        className="shrink-0 text-ink-muted"
+                      />
+                      <Icon
+                        name={row.collapsed ? "folder" : "folderOpen"}
+                        width="15"
+                        height="15"
+                        className={row.changed ? "shrink-0 text-warn" : "shrink-0 text-ink-muted"}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <span className="w-[13px] shrink-0" aria-hidden="true" />
+                      <Icon
+                        name="file"
+                        width="15"
+                        height="15"
+                        className={row.changed ? "shrink-0 text-warn" : "shrink-0 text-ink-muted"}
+                      />
+                    </>
+                  )}
+                  <span className="truncate font-mono text-xs">{row.name}</span>
+                  {row.changed && (
+                    <span
+                      className="ml-auto size-1.5 shrink-0 rounded-full bg-warn"
+                      aria-label="已变化"
+                    />
+                  )}
+                </button>
+              </li>
+            ))}
+          </ul>
+          {listing.truncated && (
+            <p className="px-2 pt-3 text-xs text-ink-muted">文件较多，仅扫描并过滤前 2,000 项</p>
+          )}
+        </div>
       </div>
 
       <div className="flex min-h-0 flex-col border-l border-line bg-paper/50">

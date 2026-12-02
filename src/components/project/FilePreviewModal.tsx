@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api";
+import { splitCodeLines } from "../../lib/fileTree";
 import { useModalLayer } from "../../lib/modalStack";
 import type { FilePreview } from "../../types";
 import { Icon } from "../ui/Icon";
@@ -26,6 +27,7 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [externalError, setExternalError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   useModalLayer(dialogRef, onClose);
@@ -36,6 +38,7 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
     setLoading(true);
     setError(null);
     setExternalError(null);
+    setCopied(false);
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
     api
       .readProjectFile(projectId, path)
@@ -61,6 +64,14 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
   function openExternal() {
     setExternalError(null);
     api.openFile(projectId, path).catch((failure) => setExternalError(String(failure)));
+  }
+
+  function copyContent() {
+    if (!preview?.content || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(preview.content).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    });
   }
 
   return (
@@ -96,6 +107,11 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
             )}
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            {preview && (
+              <Button className="px-2.5 py-1 text-xs" onClick={copyContent}>
+                {copied ? "已复制" : "复制全文"}
+              </Button>
+            )}
             <Button className="px-2.5 py-1 text-xs" onClick={openExternal}>
               用默认程序打开
             </Button>
@@ -136,9 +152,23 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
                 onOpenFile={onSelectPath}
               />
             ) : (
-              <pre className="studio-md-pre m-0 max-h-none text-xs leading-6">
-                <code>{preview.content}</code>
-              </pre>
+              <div className="overflow-x-auto rounded-lg border border-line bg-surface-subtle/80 py-2.5 font-mono text-xs leading-6">
+                <table className="w-full border-collapse">
+                  <tbody>
+                    {splitCodeLines(preview.content).map((line, index) => (
+                      <tr key={index} className="hover:bg-paper/70">
+                        <td
+                          aria-hidden="true"
+                          className="w-11 select-none border-r border-line/70 px-2.5 text-right tabular-nums text-ink-muted/75"
+                        >
+                          {index + 1}
+                        </td>
+                        <td className="whitespace-pre px-3 text-ink">{line || " "}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )
           )}
         </div>

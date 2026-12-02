@@ -216,7 +216,7 @@ export default function ProjectWizard() {
       const project = await api.createProject({
         name: name.trim(),
         description: description.trim(),
-        folderPath,
+        folderPath: folderPath.trim(),
         rules,
         agents,
       });
@@ -243,18 +243,8 @@ export default function ProjectWizard() {
           {STEPS.map((item, i) => {
             const done = i < step;
             const active = i === step;
-            return (
-              <li
-                key={item.title}
-                aria-current={active ? "step" : undefined}
-                className={`flex items-center gap-3 rounded-xl border px-4 py-3 ${
-                  active
-                    ? "border-accent bg-surface text-ink shadow-[0_1px_2px_rgba(24,25,23,0.04)]"
-                    : done
-                      ? "border-accent-border bg-accent-soft/50 text-ink"
-                      : "border-line bg-surface/60 text-ink-muted"
-                }`}
-              >
+            const inner = (
+              <>
                 <span
                   className={`grid size-6 shrink-0 place-items-center rounded-full text-xs font-medium tabular-nums ${
                     active
@@ -266,10 +256,40 @@ export default function ProjectWizard() {
                 >
                   {done ? <Icon name="check" width="13" height="13" /> : i + 1}
                 </span>
-                <span className="min-w-0">
+                <span className="min-w-0 text-left">
                   <span className="block truncate text-[13px] font-medium">{item.title}</span>
                   <span className="block truncate text-[11px] text-ink-muted">{item.note}</span>
                 </span>
+              </>
+            );
+            return (
+              <li
+                key={item.title}
+                aria-current={active ? "step" : undefined}
+                className={`rounded-xl border ${
+                  active
+                    ? "border-accent bg-surface text-ink shadow-[0_1px_2px_rgba(24,25,23,0.04)]"
+                    : done
+                      ? "border-accent-border bg-accent-soft/50 text-ink hover:border-accent"
+                      : "border-line bg-surface/60 text-ink-muted"
+                }`}
+              >
+                {done ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      setAdding(false);
+                      setEditingIndex(null);
+                      setStep(i);
+                    }}
+                    className="flex w-full items-center gap-3 px-4 py-3 text-left"
+                  >
+                    {inner}
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-3 px-4 py-3">{inner}</div>
+                )}
               </li>
             );
           })}
@@ -320,14 +340,14 @@ export default function ProjectWizard() {
                   onChange={(e) => setName(e.target.value)}
                 />
               </Field>
-              <Field label="项目文件夹" hint="团队成员将在这个本地文件夹里读取资料和写入交付物">
+              <Field label="项目文件夹" hint="可直接粘贴本地绝对路径或点击右侧选择已有目录">
                 <div className="flex gap-2">
                   <input
                     className={`${inputClass} font-mono text-xs`}
                     aria-label="项目文件夹"
-                    readOnly
                     value={folderPath}
-                    placeholder="点击右侧按钮选择目录"
+                    onChange={(e) => setFolderPath(e.target.value)}
+                    placeholder="粘贴本地目录绝对路径，或点击右侧选择…"
                   />
                   <Button onClick={pickFolder}>
                     <Icon name="folder" width="15" height="15" />选择…

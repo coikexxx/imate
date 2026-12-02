@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ancestors, visibleRows } from "./fileTree";
+import { ancestors, splitCodeLines, visibleRows } from "./fileTree";
 
 const entries = [
   { path: "docs", name: "docs", isDir: true },
@@ -28,5 +28,20 @@ describe("文件树行", () => {
     const closed = visibleRows(entries, new Set(["docs"]), changed);
     expect(closed.find((row) => row.path === "docs")?.changed).toBe(true);
     expect(closed.find((row) => row.path === "src")?.changed).toBe(false);
+  });
+
+  it("按关键字不区分大小写过滤路径，自动展开命中的上级目录", () => {
+    const rows = visibleRows(entries, new Set(["docs", "docs/深层"]), [], "说明");
+    expect(rows.map((row) => row.path)).toEqual(["docs", "docs/深层", "docs/深层/说明.md"]);
+    expect(rows[0].collapsed).toBe(false);
+
+    const caseInsensitive = visibleRows(entries, new Set(), [], "MAIN.RS");
+    expect(caseInsensitive.map((row) => row.path)).toEqual(["src", "src/main.rs"]);
+  });
+
+  it("代码预览按行切分，兼容 CRLF 且不把文件末尾换行多算成空行", () => {
+    expect(splitCodeLines("fn a() {}\nfn b() {}\n")).toEqual(["fn a() {}", "fn b() {}"]);
+    expect(splitCodeLines("line1\r\nline2")).toEqual(["line1", "line2"]);
+    expect(splitCodeLines("")).toEqual([""]);
   });
 });
