@@ -297,43 +297,46 @@ export function RulesPanel({
       <div className="flex min-h-0 flex-col">
         {selected !== null ? (
           <>
-            <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
-              <span className="truncate font-mono text-xs font-medium text-ink" title={selected}>
-                .imates/rules/{selected}
-              </span>
-              {dirty && (
-                <span className="shrink-0 rounded bg-warn-soft px-1.5 py-0.5 text-[11px] font-medium text-warn">
-                  未保存
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-line px-4 py-2.5">
+              <div className="flex min-w-[160px] flex-1 items-center gap-2">
+                <span className="truncate font-mono text-xs font-medium text-ink" title={selected}>
+                  .imates/rules/{selected}
                 </span>
-              )}
-              <span className="flex-1" />
-              <Button
-                className={compactButton}
-                disabled={loadingLessons || !saved}
-                title="从最近一次团队协作的返工、门禁打回与中途补充中提炼待审规章条款（0 Token）"
-                onClick={loadLessons}
-              >
-                {loadingLessons ? "提炼中…" : "从协作沉淀"}
-              </Button>
-              <Button
-                className={compactButton}
-                disabled={!assistantReady || !saved}
-                title={!assistantReady ? "没有已安装且已接入的 CLI" : "只重写当前选中规章"}
-                onClick={() => setDraftOpen(true)}
-              >
-                AI 重写
-              </Button>
-              <Button className={compactButton} variant="danger" onClick={remove}>
-                删除
-              </Button>
-              <Button
-                className={compactButton}
-                variant="primary"
-                disabled={!dirty}
-                onClick={save}
-              >
-                {assistantDraftPending ? "确认并保存草稿" : "保存"}
-              </Button>
+                {dirty && (
+                  <span className="shrink-0 rounded bg-warn-soft px-1.5 py-0.5 text-[11px] font-medium text-warn">
+                    未保存
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  className={compactButton}
+                  disabled={loadingLessons || !saved}
+                  title="从最近一次团队协作的返工、门禁打回与中途补充中提炼待审规章条款（0 Token）"
+                  onClick={loadLessons}
+                >
+                  {loadingLessons ? "提炼中…" : "从协作沉淀"}
+                </Button>
+                <Button
+                  className={compactButton}
+                  disabled={!assistantReady || !saved}
+                  title={!assistantReady ? "没有已安装且已接入的 CLI" : "只重写当前选中规章"}
+                  onClick={() => setDraftOpen(true)}
+                >
+                  AI 重写
+                </Button>
+                <Button className={compactButton} variant="danger" onClick={remove}>
+                  删除
+                </Button>
+                <Button
+                  className={compactButton}
+                  variant="primary"
+                  disabled={!dirty}
+                  onClick={save}
+                >
+                  {assistantDraftPending ? "确认并保存草稿" : "保存"}
+                </Button>
+              </div>
             </div>
 
             <div className="flex min-h-0 flex-1 flex-col gap-2 p-4">
@@ -367,7 +370,7 @@ export function RulesPanel({
               {lessonNotice && (
                 <div className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface-subtle px-3 py-1.5 text-xs text-ink-secondary">
                   <span>{lessonNotice}</span>
-                  <button type="button" className="text-ink-muted hover:text-ink" onClick={() => setLessonNotice(null)}>
+                  <button type="button" className="shrink-0 text-ink-muted hover:text-ink" onClick={() => setLessonNotice(null)}>
                     关闭
                   </button>
                 </div>
@@ -413,14 +416,6 @@ export function RulesPanel({
           initialDraft={[{ filename: saved.filename, content: draft }]}
           acceptLabel="确认并应用到编辑器"
           onGenerate={api.draftRules}
-          onRewrite={(feedback, draftId, currentText) =>
-            api.draftRules({
-              ...context({ memberName: null, role: null, targetFilename: saved.filename }),
-              draftId,
-              currentText,
-              feedback,
-            })
-          }
           onAccept={(value) => {
             if (!Array.isArray(value) || value.length !== 1 || value[0].filename !== saved.filename) {
               throw new Error("只允许应用当前选中的同名规章，请保留一份文件并使用原文件名");

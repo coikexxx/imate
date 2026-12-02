@@ -1,4 +1,5 @@
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import { useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useModalLayer } from "../../lib/modalStack";
 import { Icon } from "./Icon";
 
 export const inputClass =
@@ -63,13 +64,18 @@ export function Modal({
   bodyClassName?: string;
   children: ReactNode;
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalLayer(dialogRef, onClose);
+
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-ink/40 p-6 backdrop-blur-[1px]">
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className={`flex max-h-full w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_20px_48px_rgba(24,25,23,0.18)]`}
+        className={`flex max-h-full w-full ${maxWidthClass} flex-col overflow-hidden rounded-2xl border border-line bg-surface outline-none shadow-[0_20px_48px_rgba(24,25,23,0.18)]`}
       >
         <div className="flex shrink-0 items-center justify-between border-b border-line px-5 py-3.5">
           <h2 className="text-[15px] font-medium text-ink">{title}</h2>

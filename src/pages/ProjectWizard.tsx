@@ -546,14 +546,6 @@ export default function ProjectWizard() {
             context={draftContext({ memberName: null, role: null, targetFilename: null })}
             initialDraft={rules}
             onGenerate={api.draftRules}
-            onRewrite={(feedback, draftId, currentText) =>
-              api.draftRules({
-                ...draftContext({ memberName: null, role: null, targetFilename: null }),
-                draftId,
-                currentText,
-                feedback,
-              })
-            }
             onAccept={(draft) => {
               if (Array.isArray(draft)) setRules(draft);
             }}

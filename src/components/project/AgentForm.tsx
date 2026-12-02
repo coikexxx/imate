@@ -316,17 +316,6 @@ export function AgentForm({
           }}
           initialDraft={persona}
           onGenerate={api.draftPersona}
-          onRewrite={(feedback, draftId, currentText) =>
-            api.draftPersona({
-              ...draftContext,
-              memberName: name.trim() || null,
-              role: role.trim() || null,
-              targetFilename: null,
-              draftId,
-              currentText,
-              feedback,
-            })
-          }
           onAccept={(draft) => {
             if (typeof draft === "string") setPersona(draft);
           }}

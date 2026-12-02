@@ -23,7 +23,6 @@ interface Props {
   initialDraft: RuleDoc[] | string;
   acceptLabel?: string;
   onGenerate: (input: DraftInput) => Promise<DraftResponse>;
-  onRewrite?: (feedback: string, draftId: string, currentText: string) => Promise<DraftResponse>;
   onAccept: (draft: RuleDoc[] | string) => void | Promise<void>;
   onCancel: () => void;
 }

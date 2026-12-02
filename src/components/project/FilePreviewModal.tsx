@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api";
+import { useModalLayer } from "../../lib/modalStack";
 import type { FilePreview } from "../../types";
 import { Icon } from "../ui/Icon";
 import { Button } from "../ui/ui";
@@ -26,6 +27,8 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
   const [error, setError] = useState<string | null>(null);
   const [externalError, setExternalError] = useState<string | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalLayer(dialogRef, onClose);
 
   useEffect(() => {
     let disposed = false;
@@ -55,14 +58,6 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
     };
   }, [projectId, path]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
   function openExternal() {
     setExternalError(null);
     api.openFile(projectId, path).catch((failure) => setExternalError(String(failure)));
@@ -71,14 +66,18 @@ export function FilePreviewModal({ projectId, folderPath, path, onSelectPath, on
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[1px]"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`预览文件 ${path}`}
       onClick={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-xl">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`预览文件 ${path}`}
+        className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-line bg-surface outline-none shadow-xl"
+      >
         <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-subtle/60 px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
             <Icon name="file" width="15" height="15" className="shrink-0 text-accent" />

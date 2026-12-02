@@ -85,10 +85,10 @@ export function ProjectUsagePanel({ projectId, clis, refreshTick }: Props) {
             <table className="w-full text-[13px]">
               <thead>
                 <tr className="border-b border-line bg-paper/70 text-left text-xs text-ink-secondary">
-                  <th scope="col" className="px-3.5 py-2.5 font-medium">成员</th>
-                  <th scope="col" className="px-3 py-2.5 font-medium">回合覆盖</th>
+                  <th scope="col" className="whitespace-nowrap px-3.5 py-2.5 font-medium">成员</th>
+                  <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium">回合覆盖</th>
                   {USAGE_FIELDS.map((field) => (
-                    <th key={field.key} scope="col" className="px-3.5 py-2.5 text-right font-medium">
+                    <th key={field.key} scope="col" className="whitespace-nowrap px-3.5 py-2.5 text-right font-medium">
                       {field.label}
                     </th>
                   ))}
@@ -132,11 +132,11 @@ function UsageRow({
   const coverage = describeCoverage(summary);
   return (
     <tr className={`align-top ${emphasize ? "bg-surface-subtle/60 font-medium" : "hover:bg-paper/50"}`}>
-      <th scope="row" className="px-3.5 py-2.5 text-left">
+      <th scope="row" className="min-w-[120px] whitespace-nowrap px-3.5 py-2.5 text-left">
         <span className="block text-ink">{name}</span>
         <span className="block text-xs font-normal text-ink-muted">{detail}</span>
       </th>
-      <td className={`px-3 py-2.5 text-xs ${coverage.insufficient ? "text-warn" : "text-ink-secondary"}`}>
+      <td className={`whitespace-nowrap px-3 py-2.5 text-xs ${coverage.insufficient ? "text-warn" : "text-ink-secondary"}`}>
         {coverage.text}
       </td>
       {USAGE_FIELDS.map((field) => {
@@ -144,12 +144,12 @@ function UsageRow({
         return (
           <td
             key={field.key}
-            className={`px-3.5 py-2.5 text-right font-mono tabular-nums ${
+            className={`whitespace-nowrap px-3.5 py-2.5 text-right font-mono tabular-nums ${
               cell.coverage === "none" ? "font-normal text-ink-muted" : "text-ink"
             }`}
           >
             <span className="block">{cell.text}</span>
-            {cell.note && <span className="mt-0.5 block font-sans text-[11px] font-normal text-warn">{cell.note}</span>}
+            {cell.note && <span className="mt-0.5 block whitespace-nowrap font-sans text-[11px] font-normal text-warn">{cell.note}</span>}
           </td>
         );
       })}

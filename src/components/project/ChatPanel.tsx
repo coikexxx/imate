@@ -612,7 +612,9 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
                 <span>受阻时自动提权</span>
                 <Tips label="关于受阻时自动提权">
                   <p>执行模式自动运行工具，写入范围取决于 CLI 配置，可能超出项目目录。</p>
-                  <p className="mt-1">开启自动提权后，受阻任务会用最高权限重跑一次并恢复原档位；仅对之后新建的指令生效。</p>
+                  <p className="mt-1">
+                    开启自动提权后，受阻任务会切换最高权限重跑，且同指令内该成员后续任务与返工继续沿用最高权限，指令结束后恢复原档位；开关仅在新建指令时快照生效。
+                  </p>
                 </Tips>
               </span>
             </div>
