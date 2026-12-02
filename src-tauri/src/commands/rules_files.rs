@@ -78,6 +78,45 @@ pub fn read_project_file(state: State<'_, AppState>, project_id: String, path: S
 }
 
 #[tauri::command]
+pub fn read_project_file_diff(state: State<'_, AppState>, project_id: String, path: String) -> AppResult<crate::files::FileDiff> {
+    let folder = project_folder(&state, &project_id)?;
+    crate::files::read_file_diff(Path::new(&folder), &path)
+}
+
+#[tauri::command]
+pub fn revert_project_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    path: String,
+) -> AppResult<()> {
+    let folder = {
+        let runtime = state.runtime_lock()?;
+        runtime.ensure_project_idle(&project_id)?;
+        let conn = lock(&state)?;
+        let project = projects::get(&conn, &project_id)?;
+        if matches!(project.status.as_str(), "discussing" | "executing") {
+            return Err(AppError::Invalid("团队正在协作执行，请停止或等待当前轮次结束后再还原文件".into()));
+        }
+        project.folder_path
+    };
+    crate::files::revert_file(Path::new(&folder), &path)?;
+    let changed = state.watch.remove_changed(&project_id, &path);
+    emit_events(
+        &app,
+        vec![(
+            "files:changed",
+            serde_json::json!({
+                "projectId": project_id,
+                "paths": [path],
+                "changed": changed,
+            }),
+        )],
+    );
+    Ok(())
+}
+
+#[tauri::command]
 pub fn suggest_rule_lessons(state: State<'_, AppState>, project_id: String) -> AppResult<crate::orchestrator::lessons::RuleLessonReport> {
     let conn = lock(&state)?;
     crate::orchestrator::lessons::extract_project_lessons(&conn, &project_id)

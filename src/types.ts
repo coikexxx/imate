@@ -328,6 +328,16 @@ export interface FilePreview {
   isMarkdown: boolean;
 }
 
+export interface FileDiff {
+  path: string;
+  status: "not_git" | "clean" | "modified" | "untracked" | "binary" | string;
+  diff: string;
+  additions: number;
+  deletions: number;
+  truncated: boolean;
+  canRevert: boolean;
+}
+
 export interface RuleLesson {
   source: string;
   title: string;

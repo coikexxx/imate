@@ -451,6 +451,7 @@ export default function Project() {
             projectId={id}
             folderPath={project.folderPath}
             path={previewFile}
+            projectBusy={Boolean(activeRunId) || effectiveStatus === "discussing" || effectiveStatus === "executing"}
             onSelectPath={setPreviewFile}
             onClose={() => setPreviewFile(null)}
           />

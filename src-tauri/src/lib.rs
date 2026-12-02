@@ -82,6 +82,8 @@ pub fn run() {
             commands::list_files,
             commands::open_file,
             commands::read_project_file,
+            commands::read_project_file_diff,
+            commands::revert_project_file,
             commands::suggest_rule_lessons,
             commands::watch_project,
         ])

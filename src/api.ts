@@ -7,6 +7,7 @@ import type {
   Message,
   FileListing,
   FilePreview,
+  FileDiff,
   ProjectRuntime,
   ProjectUsage,
   SendMessageResponse,
@@ -91,6 +92,10 @@ export const api = {
   openFile: (projectId: string, path: string) => invoke<void>("open_file", { projectId, path }),
   readProjectFile: (projectId: string, path: string) =>
     invoke<FilePreview>("read_project_file", { projectId, path }),
+  readProjectFileDiff: (projectId: string, path: string) =>
+    invoke<FileDiff>("read_project_file_diff", { projectId, path }),
+  revertProjectFile: (projectId: string, path: string) =>
+    invoke<void>("revert_project_file", { projectId, path }),
   suggestRuleLessons: (projectId: string) =>
     invoke<RuleLessonReport>("suggest_rule_lessons", { projectId }),
   watchProject: (projectId: string) => invoke<string[]>("watch_project", { projectId }),

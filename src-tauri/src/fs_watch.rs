@@ -131,6 +131,18 @@ impl WatchHub {
             }
         }
     }
+
+    pub fn remove_changed(&self, project_id: &str, relative_path: &str) -> Vec<String> {
+        let normalized = relative_path.trim().replace('\\', "/");
+        let clean = normalized.trim_start_matches("./");
+        if let Ok(mut entries) = self.entries.lock() {
+            if let Some(entry) = entries.get_mut(project_id) {
+                entry.changed.remove(clean);
+                return entry.changed.iter().cloned().collect();
+            }
+        }
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
