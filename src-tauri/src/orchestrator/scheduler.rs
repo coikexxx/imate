@@ -87,8 +87,8 @@ pub(super) fn schedule_leader(conn: &Connection, instruction: &Instruction, stag
     if !correcting && !reserve(conn, instruction, 1)? {
         return Ok(Vec::new());
     }
-    let (prompt, bound) = compose_prompt(conn, instruction, &leader, stage, None, "", protocol_reason.as_deref())?;
-    let run_id = insert_run_with(conn, &leader, "discuss", &instruction.id, None, bound, false, correcting)?;
+    let (prompt, bound, rules_ver) = compose_prompt(conn, instruction, &leader, stage, None, "", protocol_reason.as_deref())?;
+    let run_id = insert_run_with(conn, &leader, "discuss", &instruction.id, None, bound, false, correcting, &rules_ver)?;
     set_project_status(conn, &instruction.project_id, "discussing")?;
     let mut turn = spec(run_id, leader.id, &instruction.id, None, "discuss", prompt, bound, false);
     turn.stage_label = stage_label_for(stage, false, None);
@@ -118,8 +118,8 @@ pub(super) fn schedule_discuss(conn: &Connection, instruction: &Instruction) -> 
     for agent_id in &agent_ids {
         let agent = roster.iter().find(|agent| agent.id == *agent_id).cloned()
             .ok_or_else(|| invalid(format!("成员 {agent_id} 不在花名册中")))?;
-        let (prompt, prompt_bound) = compose_prompt(conn, instruction, &agent, Stage::Discuss, None, &topic, None)?;
-        let run_id = insert_run(conn, &agent, "discuss", &instruction.id, None, prompt_bound, false)?;
+        let (prompt, prompt_bound, rules_ver) = compose_prompt(conn, instruction, &agent, Stage::Discuss, None, &topic, None)?;
+        let run_id = insert_run(conn, &agent, "discuss", &instruction.id, None, prompt_bound, false, &rules_ver)?;
         let mut turn = spec(run_id, agent.id, &instruction.id, None, "discuss", prompt, prompt_bound, false);
         turn.stage_label = stage_label_for(Stage::Discuss, peer_review, None);
         turn.lightweight_stage = true;
@@ -324,14 +324,14 @@ pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> 
         if crate::execution_permissions::isolated_elevation(&assignee.cli, assignee.execution_permission.as_deref(), "execute", elevated) {
             prompt_agent.session_id = None;
         }
-        let (mut prompt, bound) = compose_prompt(conn, instruction, &prompt_agent, Stage::Execute, Some(&task), "", None)?;
+        let (mut prompt, bound, rules_ver) = compose_prompt(conn, instruction, &prompt_agent, Stage::Execute, Some(&task), "", None)?;
         append_execute_suffix(
             &mut prompt,
             &task,
             rework_feedback.as_deref(),
             if elevated { Some(elevated_reason.as_deref().unwrap_or("权限不足")) } else { None },
         );
-        let run_id = insert_run(conn, &assignee, "execute", &instruction.id, Some(&task.id), bound, elevated)?;
+        let run_id = insert_run(conn, &assignee, "execute", &instruction.id, Some(&task.id), bound, elevated, &rules_ver)?;
         let mut turn = spec(run_id, assignee.id, &instruction.id, Some(task.id), "execute", prompt, bound, elevated);
         turn.stage_label = stage_label_for(Stage::Execute, false, Some(&task.title));
         turn.lightweight_stage = false;
@@ -387,7 +387,7 @@ pub(super) fn schedule_mention(conn: &Connection, instruction: &Instruction) -> 
     }
     let agent = agents::get(conn, &mention.agent_id)?;
     let (prompt, bound) = compose_mention(conn, instruction, &agent, &mention.content)?;
-    let run_id = insert_run(conn, &agent, "execute", &instruction.id, None, bound, false)?;
+    let run_id = insert_run(conn, &agent, "execute", &instruction.id, None, bound, false, "")?;
     stored.mention = Some(StoredMention { launched: true, ..mention });
     save_snapshot(conn, &instruction.id, &stored)?;
     set_project_status(conn, &instruction.project_id, "executing")?;
@@ -405,7 +405,7 @@ pub(super) fn compose_prompt(
     current: Option<&TaskRecord>,
     topic: &str,
     protocol_error: Option<&str>,
-) -> AppResult<(String, i64)> {
+) -> AppResult<(String, i64, String)> {
     let project = projects::get(conn, &instruction.project_id)?;
     let rules = rules::list(Path::new(&project.folder_path))?;
     let roster = agents::list(conn, &instruction.project_id)?;
@@ -439,7 +439,12 @@ pub(super) fn compose_prompt(
     let rules_version = rules_version(&rules);
     let roster_version = roster_version(&roster);
     let mode = if stage == Stage::Execute { "execute" } else { "discuss" };
-    let fresh = crate::store::runs::resumable_session(conn, agent, mode)?.is_none();
+    let resumable = crate::store::runs::resumable_session(conn, agent, mode)?;
+    let fresh = resumable.is_none();
+    let delivered_rules = match resumable {
+        Some(session_id) => super::state::delivered_rules_version(conn, &agent.id, session_id)?,
+        None => None,
+    };
     let rounds = instruction.discuss_rounds.max(0) as u32;
     let guard = instruction_limits(instruction)?;
     let stored_snap = load_snapshot(&instruction.context_snapshot_json)?;
@@ -475,6 +480,7 @@ pub(super) fn compose_prompt(
         intervention_note,
         recovery: fresh,
         fresh_session: fresh,
+        delivered_rules_version: delivered_rules.as_deref(),
         peer_review,
     };
     let prompt = match stage {
@@ -490,5 +496,5 @@ pub(super) fn compose_prompt(
 这是唯一一次重发机会。"
         ));
     }
-    Ok((prompt, bound))
+    Ok((prompt, bound, rules_version))
 }

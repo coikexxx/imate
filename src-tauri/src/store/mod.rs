@@ -14,7 +14,10 @@ use crate::error::AppResult;
 
 /// 打开（必要时创建）磁盘上的数据库并升级到最新结构。
 pub fn open(path: &Path) -> AppResult<Connection> {
-    init(Connection::open(path)?)
+    let conn = Connection::open(path)?;
+    let _ = conn.pragma_update(None, "journal_mode", "WAL");
+    let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+    init(conn)
 }
 
 /// 打开内存数据库，供测试使用。
@@ -25,6 +28,7 @@ pub fn open_in_memory() -> AppResult<Connection> {
 
 fn init(mut conn: Connection) -> AppResult<Connection> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
     migrations::migrate(&mut conn)?;
     Ok(conn)
 }

@@ -2333,5 +2333,99 @@ mod tests {
         let next_exec = assign_one(&conn, &project_id);
         assert!(!next_exec.elevated, "新指令必须恢复成员原权限档位");
     }
+
+    #[test]
+    fn fresh_turn_injects_rules_once_and_resumed_turn_skips_unchanged_rules_until_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::rules::save(
+            dir.path(),
+            "财务规范.md",
+            "# 财务规范\n\n红线：严禁使用浮点数存储金额_v1\n",
+        )
+        .unwrap();
+        let conn = open_in_memory().unwrap();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let project = projects::create(&conn, "账本", "计费重构", &folder).unwrap();
+        let _leader = agents::create(&conn, &project.id, &NewAgent {
+            name: "组长".into(),
+            role: "管理".into(),
+            persona: PERSONA.into(),
+            cli: "claude".into(),
+            model: None,
+            is_leader: true,
+            reasoning_effort: None,
+            execution_permission: None,
+        }).unwrap();
+        let _dev = agents::create(&conn, &project.id, &NewAgent {
+            name: "后端".into(),
+            role: "开发".into(),
+            persona: PERSONA.into(),
+            cli: "codex".into(),
+            model: None,
+            is_leader: false,
+            reasoning_effort: None,
+            execution_permission: None,
+        }).unwrap();
+
+        start_team(&conn, &project.id);
+        // 首回合（新会话）：规章正文与核心回合约束只应注入一次，不得双重拼接
+        let triage = advance(&conn, &project.id).unwrap().remove(0);
+        assert_eq!(
+            triage.prompt.matches("红线：严禁使用浮点数存储金额_v1").count(),
+            1,
+            "新会话首回合不应把同一份规章全文注入两遍"
+        );
+        assert_eq!(
+            triage.prompt.matches("本次调用只是你的一次发言").count(),
+            1,
+            "新会话首回合不应把回合约束注入两遍"
+        );
+        let discuss = fence("先讨论。", r#"{"action":"discuss","to":["后端"],"topic":"精度方案"}"#);
+        apply_outcome(&conn, &triage.run_id, &ok_text(&discuss)).unwrap();
+
+        let member_discuss = advance(&conn, &project.id).unwrap().remove(0);
+        assert_eq!(
+            member_discuss.prompt.matches("红线：严禁使用浮点数存储金额_v1").count(),
+            1
+        );
+        let mut member_ok = ok_text("同意用 i64 微美分");
+        member_ok.session_id = Some("dev-session".into());
+        apply_outcome(&conn, &member_discuss.run_id, &member_ok).unwrap();
+
+        // 组长第二回合（续接同一 session，且规章版本未变）：只发版本对账说明，不再重塞整套规章正文
+        let decide = advance(&conn, &project.id).unwrap().remove(0);
+        assert!(
+            !decide.prompt.contains("红线：严禁使用浮点数存储金额_v1"),
+            "续接会话且规章未变时不应每回合重复塞入完整规章正文"
+        );
+        assert!(decide.prompt.contains("与本会话已加载规章一致"));
+        let assign = fence(
+            "定稿派工。",
+            r#"{"action":"assign","decision":"使用 i64","tasks":[{"to":"后端","title":"实现扣费","detail":"写 deduct.rs"}]}"#,
+        );
+        apply_outcome(&conn, &decide.run_id, &ok_text(&assign)).unwrap();
+
+        // 成员执行回合（续接 dev-session，规章仍未变）：同样不重复展开规章全文
+        let exec = advance(&conn, &project.id).unwrap().remove(0);
+        assert!(!exec.prompt.contains("红线：严禁使用浮点数存储金额_v1"));
+        // 在验收前模拟磁盘规章发生更新（即使未经过应用内通知，版本号也已改变）
+        crate::rules::save(
+            dir.path(),
+            "财务规范.md",
+            "# 财务规范\n\n红线：严禁浮点数且必须记录税率精度_v2\n",
+        )
+        .unwrap();
+        let mut exec_ok = ok_text("已完成 deduct.rs");
+        exec_ok.session_id = Some("dev-session".into());
+        apply_outcome(&conn, &exec.run_id, &exec_ok).unwrap();
+
+        // 组长验收回合（规章版本已变）：必须重新注入新版规章全文
+        let review = advance(&conn, &project.id).unwrap().remove(0);
+        assert_eq!(
+            review.prompt.matches("红线：严禁浮点数且必须记录税率精度_v2").count(),
+            1,
+            "规章版本变化后，续接会话必须注入最新规章全文"
+        );
+    }
 }
 

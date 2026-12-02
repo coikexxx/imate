@@ -409,8 +409,17 @@ pub(super) fn persona_mark(persona: &str) -> String {
     format!("{}:{hash:016x}", persona.len())
 }
 
-pub(super) fn insert_run(conn: &Connection, agent: &Agent, mode: &str, instruction_id: &str, task_id: Option<&str>, bound: i64, elevated: bool) -> AppResult<String> {
-    insert_run_with(conn, agent, mode, instruction_id, task_id, bound, elevated, false)
+pub(super) fn insert_run(
+    conn: &Connection,
+    agent: &Agent,
+    mode: &str,
+    instruction_id: &str,
+    task_id: Option<&str>,
+    bound: i64,
+    elevated: bool,
+    rules_version: &str,
+) -> AppResult<String> {
+    insert_run_with(conn, agent, mode, instruction_id, task_id, bound, elevated, false, rules_version)
 }
 
 pub(super) fn insert_run_with(
@@ -422,8 +431,19 @@ pub(super) fn insert_run_with(
     bound: i64,
     elevated: bool,
     protocol_retry: bool,
+    rules_version: &str,
 ) -> AppResult<String> {
     let id = new_id();
+    let resumed_session = if crate::execution_permissions::isolated_elevation(
+        &agent.cli,
+        agent.execution_permission.as_deref(),
+        mode,
+        elevated,
+    ) {
+        None
+    } else {
+        crate::store::runs::resumable_session(conn, agent, mode)?
+    };
     // 不记录提示词本身，只记录回合结束时要用的事实快照。
     let command = serde_json::json!({
         "source": "orchestrator",
@@ -432,13 +452,35 @@ pub(super) fn insert_run_with(
         "personaMark": persona_mark(&agent.persona),
         "isLeader": agent.is_leader,
         "protocolRetry": protocol_retry,
+        "rulesVersion": rules_version,
     }).to_string();
     conn.execute(
-        "INSERT INTO runs (id, agent_id, mode, command, started_at, status, instruction_id, task_id, elevated) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8)",
-        params![id, agent.id, mode, command, now_ms(), instruction_id, task_id, elevated],
+        "INSERT INTO runs (id, agent_id, mode, command, session_id, started_at, status, instruction_id, task_id, elevated) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, ?8, ?9)",
+        params![id, agent.id, mode, command, resumed_session, now_ms(), instruction_id, task_id, elevated],
     )?;
     Ok(id)
+}
+
+pub(super) fn delivered_rules_version(
+    conn: &Connection,
+    agent_id: &str,
+    session_id: &str,
+) -> AppResult<Option<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT command FROM runs \
+         WHERE agent_id = ?1 AND session_id = ?2 AND status = 'ok' \
+         ORDER BY started_at DESC, rowid DESC",
+    )?;
+    let rows = stmt.query_map(params![agent_id, session_id], |row| row.get::<_, Option<String>>(0))?;
+    for row in rows {
+        let Some(raw) = row? else { continue };
+        let Ok(facts) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        if let Some(version) = facts["rulesVersion"].as_str().filter(|v| !v.is_empty()) {
+            return Ok(Some(version.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn finish_run(conn: &Connection, run_id: &str, outcome: &RunOutcome, status: &str) -> AppResult<()> {

@@ -72,6 +72,8 @@ pub struct TeamSnapshot<'a> {
     pub intervention_note: &'a str,
     pub recovery: bool,
     pub fresh_session: bool,
+    /// 当前会话最近一次成功回合已确认接收过的规章版本；一致时续接回合不重复展开全文。
+    pub delivered_rules_version: Option<&'a str>,
     /// 为 true 表示当前 Discuss 回合由组长在验收阶段发起，用于只读交叉审校产出。
     pub peer_review: bool,
 }
@@ -109,7 +111,16 @@ fn render(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
         "# 本轮快照\n消息上界：{}\n规章版本：{}\n花名册版本：{}",
         snapshot.message_bound, snapshot.rules_version, snapshot.roster_version
     ));
-    sections.push(frozen_rules(snapshot));
+    if !snapshot.fresh_session {
+        if snapshot.delivered_rules_version == Some(snapshot.rules_version) {
+            sections.push(format!(
+                "# 冻结的项目规章（版本 {}）\n与本会话已加载规章一致，沿用上文，不重复展开全文。",
+                snapshot.rules_version
+            ));
+        } else {
+            sections.push(frozen_rules(snapshot));
+        }
+    }
     sections.push(frozen_roster(snapshot));
     let unread = visible(snapshot.unread, snapshot.message_bound, &snapshot.agent.id);
     if !unread.is_empty() {
@@ -127,7 +138,9 @@ fn render(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
         }
     }
     sections.push(stage_body(stage, snapshot)?);
-    sections.push(CONSTRAINTS.to_string());
+    if !snapshot.fresh_session {
+        sections.push(CONSTRAINTS.to_string());
+    }
     Ok(sections.join("\n\n"))
 }
 
@@ -319,6 +332,7 @@ mod tests {
             discuss_round_limit: 3, rework_limit: 2,
             decision: Some("有效决议：用手写校验"), tasks, current_task: current,
             intervention_note: "用户补充了验收标准", recovery: false, fresh_session: false,
+            delivered_rules_version: None,
             peer_review: false,
         }
     }

@@ -86,25 +86,26 @@ pub fn rebuild_turn(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Ap
     finish_run_with(&tx, run_id, outcome, "failed", SESSION_REMEDY)?;
     agents::set_session(&tx, &agent.id, None)?;
     let agent = agents::get(&tx, &agent.id)?;
-    let (prompt, bound) = if run.mode == "execute" {
+    let (prompt, bound, rules_ver) = if run.mode == "execute" {
         match run.task_id.as_deref() {
             Some(task_id) => {
                 let task = instructions::get_task(&tx, task_id)?;
                 let snap = load_snapshot(&instruction.context_snapshot_json)?;
                 let rework_feedback = snap.active_rework_feedbacks.get(&task.id).map(String::as_str);
-                let (mut prompt, bound) = compose_prompt(&tx, &instruction, &agent, Stage::Execute, Some(&task), "", None)?;
+                let (mut prompt, bound, rules_ver) = compose_prompt(&tx, &instruction, &agent, Stage::Execute, Some(&task), "", None)?;
                 append_execute_suffix(
                     &mut prompt,
                     &task,
                     rework_feedback,
                     if run.elevated { Some(pre_remedy_denial.as_deref().unwrap_or("权限不足")) } else { None },
                 );
-                (prompt, bound)
+                (prompt, bound, rules_ver)
             }
             None => {
                 let content = load_snapshot(&instruction.context_snapshot_json)?.mention
                     .map(|mention| mention.content).ok_or_else(|| invalid("点名内容已经不在了"))?;
-                compose_mention(&tx, &instruction, &agent, &content)?
+                let (prompt, bound) = compose_mention(&tx, &instruction, &agent, &content)?;
+                (prompt, bound, String::new())
             }
         }
     } else if run.is_leader.unwrap_or(agent.is_leader) {
@@ -123,7 +124,7 @@ pub fn rebuild_turn(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Ap
         compose_prompt(&tx, &instruction, &agent, Stage::Discuss, None, &topic, None)?
     };
     // 同一逻辑回合只补救一次：会话重建后的回合不再触发协议重发。
-    let new_run = insert_run_with(&tx, &agent, &run.mode, &instruction.id, run.task_id.as_deref(), bound, run.elevated, true)?;
+    let new_run = insert_run_with(&tx, &agent, &run.mode, &instruction.id, run.task_id.as_deref(), bound, run.elevated, true, &rules_ver)?;
     tx.commit()?;
     let mut rebuilt = spec(new_run, agent.id, &instruction.id, run.task_id.clone(), &run.mode, prompt, bound, run.elevated);
     rebuilt.stage_label = if run.mode == "execute" {
