@@ -57,6 +57,31 @@ pub fn insert_running(
     get(conn, &id)
 }
 
+pub fn insert_draft_running(
+    conn: &Connection,
+    project_id: Option<&str>,
+    draft_folder: &str,
+    assistant_cli: &str,
+    command: &str,
+    session_id: Option<&str>,
+) -> AppResult<Run> {
+    let id = new_id();
+    let started_at = now_ms();
+    let valid_project_id = project_id
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty())
+        .filter(|pid| super::projects::get(conn, pid).is_ok());
+    let clean_folder = draft_folder.trim();
+    let folder_opt = (!clean_folder.is_empty()).then_some(clean_folder);
+    let cli_opt = (!assistant_cli.trim().is_empty()).then_some(assistant_cli.trim());
+    conn.execute(
+        "INSERT INTO runs (id, agent_id, project_id, draft_folder, assistant_cli, mode, command, session_id, started_at, status) \
+         VALUES (?1, NULL, ?2, ?3, ?4, 'discuss', ?5, ?6, ?7, 'running')",
+        params![id, valid_project_id, folder_opt, cli_opt, command, session_id, started_at],
+    )?;
+    get(conn, &id)
+}
+
 pub fn get(conn: &Connection, id: &str) -> AppResult<Run> {
     conn.query_row(
         &format!("SELECT {COLUMNS} FROM runs WHERE id = ?1"),
@@ -276,12 +301,21 @@ pub struct ProjectUsage {
     pub project_id: String,
     /// 按座位顺序列出当前全部成员，没有回合的成员也在内。
     pub members: Vec<MemberUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant: Option<UsageSummary>,
     pub total: UsageSummary,
 }
 
-/// 按成员与项目汇总 `runs.usage_json`。只看本项目成员的回合，起草回合没有成员，不属于任何项目。
+/// 按成员与项目汇总 `runs.usage_json`（含归属本项目或同目录的内置助理起草回合，消除幽灵账单）。
 pub fn project_usage(conn: &Connection, project_id: &str) -> AppResult<ProjectUsage> {
-    super::projects::get(conn, project_id)?;
+    let project = super::projects::get(conn, project_id)?;
+    let raw_folder = project.folder_path.trim().to_string();
+    let canon_folder = std::path::Path::new(&raw_folder)
+        .canonicalize()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| raw_folder.clone());
+
     let mut members: Vec<MemberUsage> = super::agents::list(conn, project_id)?
         .into_iter()
         .map(|agent| MemberUsage {
@@ -304,7 +338,26 @@ pub fn project_usage(conn: &Connection, project_id: &str) -> AppResult<ProjectUs
         member.summary.add(&status, usage.as_ref());
         total.add(&status, usage.as_ref());
     }
-    Ok(ProjectUsage { project_id: project_id.into(), members, total })
+
+    let mut draft_stmt = conn.prepare(
+        "SELECT status, usage_json FROM runs \
+         WHERE agent_id IS NULL AND status != 'running' \
+           AND (project_id = ?1 OR (project_id IS NULL AND draft_folder IS NOT NULL AND (draft_folder = ?2 OR draft_folder = ?3))) \
+         ORDER BY started_at, rowid",
+    )?;
+    let draft_rows = draft_stmt.query_map(params![project_id, raw_folder, canon_folder], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut assistant_summary = UsageSummary::default();
+    for row in draft_rows {
+        let (status, usage_json) = row?;
+        let usage = usage_json.as_deref().and_then(|raw| serde_json::from_str::<Usage>(raw).ok());
+        assistant_summary.add(&status, usage.as_ref());
+        total.add(&status, usage.as_ref());
+    }
+    let assistant = (assistant_summary.runs > 0).then_some(assistant_summary);
+
+    Ok(ProjectUsage { project_id: project_id.into(), members, assistant, total })
 }
 
 #[cfg(test)]
@@ -529,5 +582,42 @@ mod tests {
         assert_eq!(json["total"]["costUsd"], serde_json::json!({ "total": 0.5, "reported": 2 }));
         assert_eq!(json["members"][1]["agentId"], dev);
         assert_eq!(json["members"][1]["summary"]["cacheReadInputTokens"]["reported"], 0);
+    }
+
+    #[test]
+    fn project_usage_includes_linked_or_same_folder_assistant_drafts_without_mixing_unrelated_drafts() {
+        let conn = open_in_memory().unwrap();
+        let (first, members) = team(&conn, "甲", &["组长"]);
+        let (second, _) = team(&conn, "乙", &["组长"]);
+        finished(&conn, Some(&members[0]), "ok", Some(r#"{"inputTokens":100,"outputTokens":10,"costUsd":0.2}"#));
+
+        // 1. 向导阶段按目录起草（当时尚无 project_id，但目录属于项目甲）
+        let wizard_draft = insert_draft_running(&conn, None, "/tmp/甲", "claude", "claude -p", None).unwrap();
+        assert!(finish(&conn, &wizard_draft.id, "ok", Some(0), Some(r#"{"inputTokens":300,"outputTokens":40,"costUsd":0.3}"#), None).unwrap());
+
+        // 2. 项目内编辑规章直接绑定 project_id
+        let in_proj_draft = insert_draft_running(&conn, Some(&first), "/tmp/甲", "claude", "claude -p", None).unwrap();
+        assert!(finish(&conn, &in_proj_draft.id, "ok", Some(0), Some(r#"{"inputTokens":200,"outputTokens":25,"costUsd":0.15}"#), None).unwrap());
+
+        // 3. 已放弃的无关目录起草不串入项目甲或项目乙
+        let unrelated = insert_draft_running(&conn, None, "/tmp/已取消向导", "codex", "codex exec", None).unwrap();
+        assert!(finish(&conn, &unrelated.id, "ok", Some(0), Some(r#"{"inputTokens":9999,"costUsd":50.0}"#), None).unwrap());
+
+        let usage = project_usage(&conn, &first).unwrap();
+        let asst = usage.assistant.expect("存在归属本项目的助理运行，应返回 assistant 汇总");
+        assert_eq!((asst.runs, asst.ok_runs, asst.usage_runs), (2, 2, 2));
+        assert_eq!(asst.input_tokens, UsageTotal { total: 500, reported: 2 });
+        assert_eq!(asst.output_tokens, UsageTotal { total: 65, reported: 2 });
+        assert!((asst.cost_usd.total - 0.45).abs() < 1e-9);
+        assert_eq!(asst.cost_usd.reported, 2);
+
+        // 项目合计必须把成员 + 本项目内置助理一并纳入，消除幽灵账单
+        assert_eq!((usage.total.runs, usage.total.ok_runs, usage.total.usage_runs), (3, 3, 3));
+        assert_eq!(usage.total.input_tokens, UsageTotal { total: 600, reported: 3 });
+        assert!((usage.total.cost_usd.total - 0.65).abs() < 1e-9);
+
+        let second_usage = project_usage(&conn, &second).unwrap();
+        assert_eq!(second_usage.assistant, None);
+        assert_eq!(second_usage.total.runs, 0);
     }
 }

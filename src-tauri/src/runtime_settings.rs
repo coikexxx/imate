@@ -27,6 +27,8 @@ pub struct RuntimeLimits {
     pub execute_tool_seconds: u64,
     pub discuss_total_seconds: u64,
     pub execute_total_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_cents: Option<u32>,
 }
 
 impl Default for RuntimeLimits {
@@ -40,6 +42,7 @@ impl Default for RuntimeLimits {
             execute_tool_seconds: 1_800,
             discuss_total_seconds: 600,
             execute_total_seconds: 1_800,
+            max_cost_cents: None,
         }
     }
 }
@@ -48,6 +51,8 @@ impl RuntimeLimits {
     pub const MAX_DISCUSS_ROUNDS: u32 = 10;
     pub const MAX_REWORKS: u32 = 10;
     pub const MAX_TURNS: u32 = 300;
+    /// 单条指令已报告费用上限最多 $10,000.00（1,000,000 美分）。
+    pub const MAX_COST_CENTS: u32 = 1_000_000;
     /// 任何一项超时都不能超过一天。
     pub const MAX_SECONDS: u64 = 24 * 60 * 60;
 
@@ -61,6 +66,11 @@ impl RuntimeLimits {
         }
         if !(1..=Self::MAX_TURNS).contains(&self.turns_per_instruction) {
             return Err(invalid(format!("单条指令回合总数上限须在 1 到 {} 之间", Self::MAX_TURNS)));
+        }
+        if let Some(cents) = self.max_cost_cents {
+            if !(1..=Self::MAX_COST_CENTS).contains(&cents) {
+                return Err(invalid("单条指令已报告费用上限须在 $0.01 到 $10000.00 之间"));
+            }
         }
         let seconds = [
             ("模型空闲阈值", self.model_idle_seconds),
@@ -191,6 +201,7 @@ mod tests {
             discuss_rounds: 3, reworks_per_task: 2, turns_per_instruction: 30,
             model_idle_seconds: 300, discuss_tool_seconds: 600, execute_tool_seconds: 1_800,
             discuss_total_seconds: 600, execute_total_seconds: 1_800,
+            max_cost_cents: None,
         });
         assert_eq!(effective_limits(&conn), RuntimeLimits::default());
         assert_eq!(assistant_cli(&conn).unwrap(), None);
@@ -226,6 +237,8 @@ mod tests {
             ("执行工具阈值为 0", RuntimeLimits { execute_tool_seconds: 0, ..RuntimeLimits::default() }),
             ("讨论总时长为 0", RuntimeLimits { discuss_total_seconds: 0, ..RuntimeLimits::default() }),
             ("执行总时长超过一天", RuntimeLimits { execute_total_seconds: RuntimeLimits::MAX_SECONDS + 1, ..RuntimeLimits::default() }),
+            ("费用上限为 0 美分", RuntimeLimits { max_cost_cents: Some(0), ..RuntimeLimits::default() }),
+            ("费用上限超过最大值", RuntimeLimits { max_cost_cents: Some(RuntimeLimits::MAX_COST_CENTS + 1), ..RuntimeLimits::default() }),
         ];
         for (label, limits) in cases {
             let error = save(&conn, &RuntimeSettings { limits, ..base.clone() }).unwrap_err();

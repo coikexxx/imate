@@ -212,9 +212,54 @@ pub(super) fn latest_task_error(conn: &Connection, task_id: &str) -> AppResult<O
 
 
 
+pub(super) fn instruction_cost_exceeded(conn: &Connection, instruction: &Instruction) -> AppResult<Option<(f64, f64)>> {
+    let Some(limit_cents) = instruction_limits(instruction)?.max_cost_cents else {
+        return Ok(None);
+    };
+    let limit_usd = f64::from(limit_cents) / 100.0;
+    let mut stmt = conn.prepare("SELECT usage_json FROM runs WHERE instruction_id = ?1 AND usage_json IS NOT NULL")?;
+    let rows = stmt.query_map([&instruction.id], |row| row.get::<_, String>(0))?;
+    let mut spent_usd = 0.0f64;
+    for row in rows {
+        let raw = row?;
+        if let Ok(usage) = serde_json::from_str::<crate::adapters::Usage>(&raw) {
+            if let Some(cost) = usage.cost_usd.filter(|c| c.is_finite() && *c > 0.0) {
+                spent_usd += cost;
+            }
+        }
+    }
+    if spent_usd + 1e-9 >= limit_usd {
+        Ok(Some((spent_usd, limit_usd)))
+    } else {
+        Ok(None)
+    }
+}
+
 pub(super) fn reserve(conn: &Connection, instruction: &Instruction, needed: i64) -> AppResult<bool> {
     if needed <= 0 {
         return Err(invalid("预留回合数无效"));
+    }
+    if let Some((spent_usd, limit_usd)) = instruction_cost_exceeded(conn, instruction)? {
+        let now = now_ms();
+        let reason = format!("单条指令已报告费用已达 ${limit_usd:.2} 上限（累计 ${spent_usd:.2}）");
+        let paused = conn.execute(
+            "UPDATE instructions SET status = 'waiting_user', wait_reason = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'running'",
+            params![&reason, now, instruction.id],
+        )?;
+        if paused > 0 {
+            messages::insert(
+                conn,
+                &instruction.project_id,
+                "system",
+                None,
+                "system",
+                &format!(
+                    "{reason}，团队已自动熔断暂停。已完成的任务与文件保留；检查后放弃本条指令并发送新指令即可继续，新指令会读取系统设置 → 运行设置里的当前费用上限。"
+                ),
+            )?;
+        }
+        set_project_status(conn, &instruction.project_id, "waiting_user")?;
+        return Ok(false);
     }
     let limit = i64::from(instruction_limits(instruction)?.turns_per_instruction);
     if instruction.turn_count + needed > limit {

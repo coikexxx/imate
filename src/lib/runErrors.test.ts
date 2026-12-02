@@ -74,4 +74,11 @@ describe("回合终态文案", () => {
     const waitNotice = describeWaitReason("网络瞬时中断：ECONNRESET");
     expect(waitNotice).toMatchObject({ kind: "transient", title: "上游或网络瞬时故障" });
   });
+
+  it("识别单条指令费用上限熔断，说明调整上限只影响新指令", () => {
+    const notice = describeWaitReason("单条指令已报告费用已达 $0.50 上限（累计 $0.55）");
+    expect(notice?.kind).toBe("cost_limit");
+    expect(notice?.title).toBe("已达费用上限");
+    expect(notice?.next).toMatch(/放弃后发新指令/);
+  });
 });

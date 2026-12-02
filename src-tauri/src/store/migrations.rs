@@ -131,6 +131,10 @@ ALTER TABLE agents ADD COLUMN execution_permission TEXT;
 "#, r#"
 ALTER TABLE tasks ADD COLUMN deliverables_json TEXT;
 ALTER TABLE tasks ADD COLUMN verification_json TEXT;
+"#, r#"
+ALTER TABLE runs ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE CASCADE;
+ALTER TABLE runs ADD COLUMN draft_folder TEXT;
+ALTER TABLE runs ADD COLUMN assistant_cli TEXT;
 "#];
 
 /// 把数据库升级到最新版本。版本号记在 `PRAGMA user_version`。
@@ -316,5 +320,33 @@ mod tests {
         ).unwrap();
         assert_eq!(deliverables, None);
         assert_eq!(verification, None);
+    }
+
+    #[test]
+    fn v8_assistant_draft_usage_columns_preserve_existing_runs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for (i, sql) in MIGRATIONS[..7].iter().enumerate() {
+            conn.execute_batch(sql).unwrap();
+            if i + 1 == 2 {
+                backfill_name_keys(&conn).unwrap();
+            }
+            conn.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO runs (id, agent_id, mode, command, started_at, status) VALUES ('r1', NULL, 'discuss', '{}', 1, 'ok')",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 8);
+        let (pid, folder, cli): (Option<String>, Option<String>, Option<String>) = conn
+            .query_row("SELECT project_id, draft_folder, assistant_cli FROM runs WHERE id = 'r1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((pid, folder, cli), (None, None, None));
     }
 }

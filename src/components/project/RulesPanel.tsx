@@ -155,6 +155,7 @@ export function RulesPanel({
     extra: Pick<DraftInput, "memberName" | "role" | "targetFilename">,
   ): Omit<DraftInput, "draftId" | "currentText" | "feedback"> => ({
     ...extra,
+    projectId,
     folderPath: project.folderPath,
     projectName: project.name,
     description: project.description,

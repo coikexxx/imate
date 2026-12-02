@@ -415,6 +415,7 @@ export default function Project() {
               draftContext={
                 detail.folderExists && assistantReady
                   ? {
+                      projectId: id,
                       folderPath: project.folderPath,
                       projectName: project.name,
                       description: project.description,

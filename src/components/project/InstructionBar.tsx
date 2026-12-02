@@ -58,7 +58,7 @@ export function InstructionBar({
     );
   }
 
-  if (wait?.kind === "turn_limit") {
+  if (wait?.kind === "turn_limit" || wait?.kind === "cost_limit") {
     return (
       <div className="border-t border-warn-border bg-warn-soft/70 px-4 py-3">
         <div className="space-y-2.5">

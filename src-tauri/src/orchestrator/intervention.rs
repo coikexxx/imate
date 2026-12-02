@@ -172,6 +172,11 @@ pub fn authorize_blocked_task(conn: &Connection, task_id: &str) -> AppResult<Ins
     if instruction.turn_count >= limit {
         return Err(invalid(format!("已达到 {limit} 回合上限，授权重跑也不会开始；请放弃后发送新指令")));
     }
+    if let Some((spent_usd, limit_usd)) = instruction_cost_exceeded(conn, &instruction)? {
+        return Err(invalid(format!(
+            "单条指令已报告费用已达 ${limit_usd:.2} 上限（累计 ${spent_usd:.2}），授权重跑不会增加预算；请放弃后发送新指令"
+        )));
+    }
     let tx = conn.unchecked_transaction()?;
     let reason = latest_task_error(&tx, &task.id)?.unwrap_or_else(|| "权限不足".into());
     let reason = reason
@@ -481,6 +486,11 @@ pub(super) fn retry_instruction(conn: &Connection, instruction: &Instruction) ->
     if instruction.turn_count >= limit {
         return Err(invalid(format!("已达到 {limit} 回合上限，不能靠重试清零")));
     }
+    if let Some((spent_usd, limit_usd)) = instruction_cost_exceeded(conn, instruction)? {
+        return Err(invalid(format!(
+            "单条指令已报告费用已达 ${limit_usd:.2} 上限（累计 ${spent_usd:.2}），不能靠重试清零"
+        )));
+    }
     if matches!(instruction.phase.as_str(), "execute" | "direct") {
         return Err(invalid("执行阶段不能重试，请补充或放弃"));
     }
@@ -500,6 +510,11 @@ pub(super) fn supplement_instruction(conn: &Connection, instruction: &Instructio
     let limit = i64::from(instruction_limits(instruction)?.turns_per_instruction);
     if instruction.turn_count >= limit {
         return Err(invalid(format!("已达到 {limit} 回合上限，补充也不会增加额度；请放弃后发送新指令")));
+    }
+    if let Some((spent_usd, limit_usd)) = instruction_cost_exceeded(conn, instruction)? {
+        return Err(invalid(format!(
+            "单条指令已报告费用已达 ${limit_usd:.2} 上限（累计 ${spent_usd:.2}），补充不会增加预算；请放弃后发送新指令"
+        )));
     }
     let note = note.trim();
     if note.is_empty() {

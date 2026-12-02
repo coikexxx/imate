@@ -10,7 +10,8 @@ export type RunNoticeKind =
   | "transient"
   | "failed"
   | "cleanup"
-  | "turn_limit";
+  | "turn_limit"
+  | "cost_limit";
 
 export interface RunNotice {
   kind: RunNoticeKind;
@@ -35,6 +36,7 @@ const NEXT = {
   failed: "可以重试，或补充说明后继续；执行阶段已改的文件不会自动撤销。",
   cleanup: "请先在终端或任务管理器里确认该目录相关的残留 CLI 进程已停止，再点击解除阻塞。",
   turn_limit: "本条指令的回合额度已用尽，重试或补充都不会增加额度。请先检查已完成的任务和文件，放弃后发新指令；新指令会读取系统设置 → 运行设置里的当前上限。",
+  cost_limit: "本条指令已报告费用已达上限，重试或补充都不会增加预算。请先检查已完成的任务和文件，放弃后发新指令；新指令会读取系统设置 → 运行设置里的当前上限。",
 };
 
 function classifyFailure(error: string | null): RunNoticeKind {
@@ -48,6 +50,7 @@ function classifyFailure(error: string | null): RunNoticeKind {
 const TITLES: Record<RunNoticeKind, string> = {
   stopped: "已停止", timeout: "回合超时", cli_unavailable: "CLI 不可用", blocked: "权限受阻",
   transient: "上游或网络瞬时故障", failed: "回合失败", cleanup: "等待清理", turn_limit: "已达回合上限",
+  cost_limit: "已达费用上限",
 };
 
 function notice(kind: RunNoticeKind, detail: string | null): RunNotice {
@@ -72,6 +75,7 @@ export function describeCleanup(folderPath: string): RunNotice {
 export function describeWaitReason(reason: string | null | undefined): RunNotice | null {
   if (!reason) return null;
   if (/回合上限/.test(reason)) return notice("turn_limit", reason);
+  if (/费用.*上限/.test(reason)) return notice("cost_limit", reason);
   if (/^已停止/.test(reason)) return notice("stopped", reason);
   if (/超时|超过时限|超过总时长|长时间没有输出/.test(reason)) return notice("timeout", reason);
   return notice(classifyFailure(reason), reason);

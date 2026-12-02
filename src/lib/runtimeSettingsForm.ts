@@ -12,8 +12,12 @@ export interface LimitsForm {
   executeTotalMinutes: string;
 }
 
-/** 空字符串表示助理按安装顺序自动选择。 */
-export interface SettingsForm { assistantCli: string; limits: LimitsForm }
+/** 空字符串表示助理按安装顺序自动选择；maxCostUsd 留空表示不设单条指令费用熔断上限。 */
+export interface SettingsForm {
+  assistantCli: string;
+  maxCostUsd: string;
+  limits: LimitsForm;
+}
 
 export interface LimitField {
   key: keyof LimitsForm;
@@ -46,11 +50,17 @@ export const LIMIT_FIELDS: LimitField[] = [
   { key: "executeTotalMinutes", label: "执行回合总时长", unit: "分钟", hint: `有输出也不能超过；团队回合按新指令冻结，点名与起草按下一次启动生效`, min: 1 / 60, max: MAX_MINUTES, integer: false },
 ];
 
-const SECONDS_KEYS: Record<keyof LimitsForm, keyof RuntimeLimits> = {
+const SECONDS_KEYS: Record<keyof LimitsForm, keyof Omit<RuntimeLimits, "maxCostCents">> = {
   discussRounds: "discussRounds", reworksPerTask: "reworksPerTask", turnsPerInstruction: "turnsPerInstruction",
   modelIdleMinutes: "modelIdleSeconds", discussToolMinutes: "discussToolSeconds", executeToolMinutes: "executeToolSeconds",
   discussTotalMinutes: "discussTotalSeconds", executeTotalMinutes: "executeTotalSeconds",
 };
+
+function centsToUsdText(cents: number | null | undefined): string {
+  if (cents == null) return "";
+  const usd = cents / 100;
+  return Number.isInteger(usd) ? String(usd) : String(Math.round(usd * 100) / 100);
+}
 
 function minutesText(seconds: number): string {
   const minutes = seconds / 60;
@@ -63,7 +73,11 @@ export function toForm(settings: RuntimeSettings): SettingsForm {
     const value = settings.limits[SECONDS_KEYS[field.key]];
     limits[field.key] = field.integer ? String(value) : minutesText(value);
   }
-  return { assistantCli: settings.assistantCli ?? "", limits };
+  return {
+    assistantCli: settings.assistantCli ?? "",
+    maxCostUsd: centsToUsdText(settings.limits.maxCostCents),
+    limits,
+  };
 }
 
 /** 解析一个字段；返回换算后的后端值（整回合或整秒），或一句指出字段的错误。 */
@@ -83,21 +97,41 @@ function parseField(field: LimitField, raw: string): { ok: true; value: number }
 }
 
 export function fromForm(form: SettingsForm): { ok: true; settings: RuntimeSettings } | { ok: false; error: string } {
-  const limits = { ...DEFAULT_LIMITS };
+  const limits: RuntimeLimits = { ...DEFAULT_LIMITS };
   for (const field of LIMIT_FIELDS) {
     const parsed = parseField(field, form.limits[field.key]);
     if (!parsed.ok) return parsed;
     limits[SECONDS_KEYS[field.key]] = parsed.value;
   }
+  const costText = (form.maxCostUsd ?? "").trim();
+  if (costText !== "") {
+    if (!/^\d+(?:\.\d{1,2})?$/.test(costText)) {
+      return { ok: false, error: "单条指令已报告费用上限须填写最多两位小数的美元金额（0.01 到 10000），或留空表示不限制" };
+    }
+    const usd = Number(costText);
+    const cents = Math.round(usd * 100);
+    if (!Number.isFinite(usd) || cents < 1 || cents > 1_000_000) {
+      return { ok: false, error: "单条指令已报告费用上限须在 $0.01 到 $10000.00 之间，或留空表示不限制" };
+    }
+    limits.maxCostCents = cents;
+  }
   const assistant = form.assistantCli.trim();
   return { ok: true, settings: { assistantCli: assistant || null, limits } };
+}
+
+function normalizeSettings(settings: RuntimeSettings): RuntimeSettings {
+  const { maxCostCents, ...rest } = settings.limits;
+  return {
+    assistantCli: settings.assistantCli ?? null,
+    limits: maxCostCents != null ? { ...rest, maxCostCents } : rest,
+  };
 }
 
 /** 草稿是否与已保存值不同。无法解析的草稿当作已修改。 */
 export function isDirty(saved: RuntimeSettings, form: SettingsForm): boolean {
   const parsed = fromForm(form);
   if (!parsed.ok) return true;
-  return JSON.stringify(parsed.settings) !== JSON.stringify({ assistantCli: saved.assistantCli ?? null, limits: saved.limits });
+  return JSON.stringify(normalizeSettings(parsed.settings)) !== JSON.stringify(normalizeSettings(saved));
 }
 
 /** 后端自动选择的顺序。 */

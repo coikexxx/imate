@@ -2427,5 +2427,60 @@ mod tests {
             "规章版本变化后，续接会话必须注入最新规章全文"
         );
     }
+
+    #[test]
+    fn instruction_pauses_at_reported_cost_limit_and_refuses_retry_supplement_or_elevation() {
+        let (conn, project_id, _) = setup(&["开发"]);
+        crate::runtime_settings::save(
+            &conn,
+            &crate::runtime_settings::RuntimeSettings {
+                assistant_cli: None,
+                limits: crate::runtime_settings::RuntimeLimits {
+                    max_cost_cents: Some(50), // $0.50 上限
+                    ..crate::runtime_settings::RuntimeLimits::default()
+                },
+            },
+        )
+        .unwrap();
+
+        start_team(&conn, &project_id);
+        let triage = advance(&conn, &project_id).unwrap().remove(0);
+        let assign = fence(
+            "派工。",
+            r#"{"action":"assign","decision":"拆分两步","tasks":[{"to":"开发","title":"第一步","detail":"实现"},{"to":"开发","title":"第二步","detail":"验证"}]}"#,
+        );
+        let mut triage_ok = ok_text(&assign);
+        triage_ok.usage = Some(crate::adapters::Usage {
+            input_tokens: Some(10_000),
+            output_tokens: Some(500),
+            cost_usd: Some(0.30),
+            ..Default::default()
+        });
+        apply_outcome(&conn, &triage.run_id, &triage_ok).unwrap();
+
+        // 累计 $0.30 < $0.50，第一步正常启动
+        let step1 = advance(&conn, &project_id).unwrap().remove(0);
+        let mut step1_ok = ok_text("第一步已完成");
+        step1_ok.usage = Some(crate::adapters::Usage {
+            input_tokens: Some(12_000),
+            output_tokens: Some(800),
+            cost_usd: Some(0.25),
+            ..Default::default()
+        });
+        apply_outcome(&conn, &step1.run_id, &step1_ok).unwrap();
+
+        // 累计已报告费用 $0.55 >= $0.50：下一步调度立即熔断转为 waiting_user
+        assert!(advance(&conn, &project_id).unwrap().is_empty(), "达到费用上限后不应继续派生新回合");
+        let paused = instructions::active_instruction(&conn, &project_id).unwrap().expect("指令应处于等待用户状态");
+        assert_eq!(paused.status, "waiting_user");
+        assert!(paused.wait_reason.as_deref().unwrap_or("").contains("费用"), "{paused:?}");
+
+        // 重试与补充均须明确拒绝，防止死循环
+        assert!(super::intervention::resume_instruction(&conn, &paused.id, "retry", None).is_err());
+        assert!(super::intervention::resume_instruction(&conn, &paused.id, "supplement", Some("继续跑完")).is_err());
+        // 放弃正常放行
+        let abandoned = super::intervention::resume_instruction(&conn, &paused.id, "abandon", None).unwrap();
+        assert_eq!(abandoned.status, "abandoned");
+    }
 }
 

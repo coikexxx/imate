@@ -106,4 +106,24 @@ describe("运行设置表单", () => {
     // 加载失败或仍在加载时，编辑类动作不改变状态。
     expect(panelReducer(initialPanel, { type: "edit", form: draft })).toEqual(initialPanel);
   });
+
+  it("可选单条指令费用上限支持美元与美分换算，留空表示不限制，拒绝非正数与越界值", () => {
+    const blank = toForm(saved);
+    expect(blank.maxCostUsd).toBe("");
+    expect(fromForm(blank)).toEqual({ ok: true, settings: saved });
+
+    const withCost = { ...blank, maxCostUsd: "2.5" };
+    const parsed = fromForm(withCost);
+    expect(parsed).toEqual({
+      ok: true,
+      settings: { assistantCli: null, limits: { ...saved.limits, maxCostCents: 250 } },
+    });
+    expect(toForm({ assistantCli: null, limits: { ...saved.limits, maxCostCents: 250 } }).maxCostUsd).toBe("2.5");
+    expect(toForm({ assistantCli: null, limits: { ...saved.limits, maxCostCents: 200 } }).maxCostUsd).toBe("2");
+
+    for (const bad of ["0", "-1", "abc", "0.001", "10001"]) {
+      const res = fromForm({ ...blank, maxCostUsd: bad });
+      expect(res.ok, bad).toBe(false);
+    }
+  });
 });

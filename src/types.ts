@@ -65,6 +65,7 @@ export interface RuntimeLimits {
   executeToolSeconds: number;
   discussTotalSeconds: number;
   executeTotalSeconds: number;
+  maxCostCents?: number | null;
 }
 /** 系统设置里的运行设置；assistantCli 为空表示内置助理自动选择 */
 export interface RuntimeSettings { assistantCli: string | null; limits: RuntimeLimits }
@@ -83,7 +84,12 @@ export interface UsageSummary {
   costUsd: UsageTotal;
 }
 export interface MemberUsage { agentId: string; name: string; cli: string; isLeader: boolean; summary: UsageSummary }
-export interface ProjectUsage { projectId: string; members: MemberUsage[]; total: UsageSummary }
+export interface ProjectUsage {
+  projectId: string;
+  members: MemberUsage[];
+  assistant?: UsageSummary | null;
+  total: UsageSummary;
+}
 
 export type ProjectStatus = "idle" | "discussing" | "executing" | "waiting_user";
 
@@ -298,6 +304,7 @@ export interface ProjectEventMap {
 export interface DraftMember { name: string; role: string; persona: string }
 export interface DraftInput {
   draftId: string;
+  projectId?: string | null;
   folderPath: string;
   projectName: string;
   description: string;

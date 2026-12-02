@@ -154,6 +154,26 @@ export function RuntimeSettingsPanel() {
               <span className="block text-xs leading-5 text-ink-muted">{field.hint}</span>
             </label>
           ))}
+          <label className="block space-y-1.5 md:col-span-2">
+            <span className="block text-[13px] font-medium text-ink-secondary">单条指令已报告费用上限（可选）</span>
+            <span className="flex items-center gap-2">
+              <input
+                className={`${inputClass} tabular-nums`}
+                inputMode="decimal"
+                aria-label="单条指令已报告费用上限（可选）"
+                placeholder="不限制，例如 2.00"
+                disabled={saving}
+                value={form.maxCostUsd}
+                onChange={(event) => edit({ maxCostUsd: event.target.value })}
+              />
+              <span className="shrink-0 rounded-md bg-surface-subtle px-2 py-1 text-xs text-ink-secondary">
+                USD
+              </span>
+            </span>
+            <span className="block text-xs leading-5 text-ink-muted">
+              留空表示不限制，支持 0.01 到 10000 美元；仅按各 CLI 回合结束后已报告的美元费用在下一回合前熔断（不估算未报告费用、不中断进行中回合）；新指令开始时冻结
+            </span>
+          </label>
         </div>
       </section>
 
@@ -168,7 +188,10 @@ export function RuntimeSettingsPanel() {
         </p>
       )}
       <div className="flex flex-wrap justify-end gap-2 border-t border-line pt-4">
-        <Button disabled={saving} onClick={() => edit({ limits: toForm({ assistantCli: null, limits: DEFAULT_LIMITS }).limits })}>
+        <Button
+          disabled={saving}
+          onClick={() => edit({ maxCostUsd: "", limits: toForm({ assistantCli: null, limits: DEFAULT_LIMITS }).limits })}
+        >
           恢复护栏默认值
         </Button>
         <Button variant="primary" disabled={saving || !dirty} onClick={() => void save()}>

@@ -21,6 +21,8 @@ pub struct DraftMember { pub name: String, pub role: String, pub persona: String
 #[serde(rename_all = "camelCase")]
 pub struct DraftInput {
     pub draft_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub folder_path: String,
     pub project_name: String,
     pub description: String,
@@ -287,8 +289,15 @@ impl AppState {
             let spec = adapter.build_command(&request);
             let command = serde_json::to_string(&serde_json::json!({"program":spec.program,"args":spec.args}))
                 .map_err(|e| invalid(format!("命令记录失败：{e}")))?;
-            let run = crate::store::runs::insert_running(&tx, None, "discuss", &command, session_id.as_deref())?;
-            commands::save_owner(&tx, &self.new_owner(&run.id, None, Some(&input.draft_id), &folder))?;
+            let run = crate::store::runs::insert_draft_running(
+                &tx,
+                input.project_id.as_deref(),
+                &folder.to_string_lossy(),
+                &cli.info.id,
+                &command,
+                session_id.as_deref(),
+            )?;
+            commands::save_owner(&tx, &self.new_owner(&run.id, input.project_id.as_deref(), Some(&input.draft_id), &folder))?;
             tx.commit()?;
             Ok::<_, AppError>(run.id)
         })();
@@ -456,7 +465,7 @@ mod tests {
 
     const PERSONA: &str = "## 定位\n测试负责人\n## 职责\n测试功能\n## 边界\n不改业务\n## 工作风格\n严谨";
     fn input(folder: &Path) -> DraftInput {
-        DraftInput { draft_id: "草稿甲".into(), folder_path: folder.to_string_lossy().into(), project_name: "演示项目".into(),
+        DraftInput { draft_id: "草稿甲".into(), project_id: None, folder_path: folder.to_string_lossy().into(), project_name: "演示项目".into(),
             description: "项目目标".into(), rules: vec![RuleDoc { filename: "协作规范.md".into(), content: "现有规章".into() }],
             members: vec![DraftMember { name: "已有成员".into(), role: "设计".into(), persona: PERSONA.into() }],
             member_name: Some("测试".into()), role: Some("质量负责人".into()), current_text: Some("用户已编辑的草稿".into()),

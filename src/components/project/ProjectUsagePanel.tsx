@@ -97,7 +97,13 @@ export function ProjectUsagePanel({ projectId, clis, refreshTick }: Props) {
               <tbody className="divide-y divide-line">
                 <UsageRow
                   name="项目合计"
-                  detail={loading ? "正在刷新…" : `${usage.members.length} 名成员`}
+                  detail={
+                    loading
+                      ? "正在刷新…"
+                      : usage.assistant && usage.assistant.runs > 0
+                        ? `${usage.members.length} 名成员 + 内置助理`
+                        : `${usage.members.length} 名成员`
+                  }
                   summary={usage.total}
                   emphasize
                 />
@@ -109,6 +115,13 @@ export function ProjectUsagePanel({ projectId, clis, refreshTick }: Props) {
                     summary={member.summary}
                   />
                 ))}
+                {usage.assistant && usage.assistant.runs > 0 && (
+                  <UsageRow
+                    name="内置起草助理"
+                    detail="规章与人设起草"
+                    summary={usage.assistant}
+                  />
+                )}
               </tbody>
             </table>
           </div>
