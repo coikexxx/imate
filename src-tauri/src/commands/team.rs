@@ -26,6 +26,38 @@ pub(super) enum AcceptedMessage {
 
 pub(super) enum StepResult { Outcome(crate::runner::RunOutcome), NotStarted(String) }
 
+/// 并发启动同一波次的全部回合，按实际完成先后顺序即时回调（消除慢成员造成的队头阻塞），
+/// 同时由内层 `JoinHandle` 捕获单任务的 panic 并归属回对应的原始规格。
+pub(super) async fn collect_wave_as_completed<Spec, Out, RunFn, Fut, ApplyFn>(
+    batch: Vec<Spec>,
+    mut run_item: RunFn,
+    mut on_completed: ApplyFn,
+) where
+    Spec: Clone + Send + 'static,
+    Out: Send + 'static,
+    RunFn: FnMut(Spec) -> Fut,
+    Fut: std::future::Future<Output = Out> + Send + 'static,
+    ApplyFn: FnMut(Spec, Result<Out, String>),
+{
+    if batch.is_empty() {
+        return;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Spec, Result<Out, String>)>();
+    for spec in batch {
+        let tx = tx.clone();
+        let original = spec.clone();
+        let fut = run_item(spec);
+        tauri::async_runtime::spawn(async move {
+            let res = tauri::async_runtime::spawn(fut).await.map_err(|err| err.to_string());
+            let _ = tx.send((original, res));
+        });
+    }
+    drop(tx);
+    while let Some((original, res)) = rx.recv().await {
+        on_completed(original, res);
+    }
+}
+
 pub(super) fn unstarted_team_terminal(conn: &Connection, run_id: &str, reason: String) -> (String, Option<String>) {
     match runs::get(conn, run_id) {
         Ok(run) if run.status != "running" => (run.status, run.error.or(Some(reason))),
@@ -119,85 +151,106 @@ pub(super) async fn drive_team(app: tauri::AppHandle, project_id: String, mut pe
             for spec in &batch { emit_unstarted_team_terminal(&app, &project_id, spec, "指令已停止".into()); }
             break;
         }
-        // 同一批（并行讨论）一起启动。执行和组长回合每批只有一个。
-        let handles: Vec<_> = batch.iter().cloned().map(|spec| {
-            let (app, project_id, hold, cancellation) = (app.clone(), project_id.clone(), hold.clone(), cancellation.clone());
-            tauri::async_runtime::spawn(async move { run_with_rebuild(&app, &project_id, spec, &hold, cancellation).await })
-        }).collect();
-        // 结果按批内顺序依次落库，消息顺序可预期。有回合出问题也要等完其余的。
+        // 同一批（并行讨论/审校/执行）同时启动；谁先完成谁先做产物核验、落库并推送界面事件，消除慢任务队头阻塞。
+        // 波次收口由 orchestrator 在 running_count == 0 时统一推进；有回合出问题仍等完同批其余在跑进程再退出。
         let mut halted = false;
         let mut unstarted = Vec::new();
-        for (handle, original) in handles.into_iter().zip(batch.iter()) {
-            match handle.await {
-                Ok((spec, StepResult::Outcome(outcome))) => {
-                    let state = app.state::<AppState>();
-                    // 客观产物核验（含可选命令）必须在持有数据库锁之外执行，避免阻塞事件和界面查询。
-                    let verification = if spec.mode == "execute" && outcome.status == "ok" && outcome.cleanup_complete && !*cancellation.borrow() {
-                        let target = spec.task_id.as_deref().and_then(|task_id| {
-                            let conn = state.db_lock().ok()?;
-                            let task = crate::store::instructions::get_task(&conn, task_id).ok()?;
-                            let project = projects::get(&conn, &project_id).ok()?;
-                            let allow_command = agents::get(&conn, &spec.agent_id)
-                                .map(|agent| {
-                                    crate::execution_permissions::allows_host_check_command(
-                                        &agent.cli,
-                                        agent.execution_permission.as_deref(),
-                                        spec.elevated,
-                                    )
+        collect_wave_as_completed(
+            batch,
+            |spec| {
+                let (app, project_id, hold, cancellation) = (app.clone(), project_id.clone(), hold.clone(), cancellation.clone());
+                async move {
+                    let (spec, step) = run_with_rebuild(&app, &project_id, spec, &hold, cancellation.clone()).await;
+                    let verification = match &step {
+                        StepResult::Outcome(outcome)
+                            if spec.mode == "execute"
+                                && outcome.status == "ok"
+                                && outcome.cleanup_complete
+                                && !*cancellation.borrow() =>
+                        {
+                            let state = app.state::<AppState>();
+                            let target = spec.task_id.as_deref().and_then(|task_id| {
+                                let conn = state.db_lock().ok()?;
+                                let task = crate::store::instructions::get_task(&conn, task_id).ok()?;
+                                let project = projects::get(&conn, &project_id).ok()?;
+                                let allow_command = agents::get(&conn, &spec.agent_id)
+                                    .map(|agent| {
+                                        crate::execution_permissions::allows_host_check_command(
+                                            &agent.cli,
+                                            agent.execution_permission.as_deref(),
+                                            spec.elevated,
+                                        )
+                                    })
+                                    .unwrap_or(false);
+                                Some((PathBuf::from(project.folder_path), task, allow_command))
+                            });
+                            if let Some((folder, task, allow_command)) = target {
+                                let cancel_rx = cancellation.clone();
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    use crate::orchestrator::verifier::{DeliverableVerifier, TaskVerifier};
+                                    let verifier = DeliverableVerifier {
+                                        allow_command,
+                                        path_env: crate::cli_registry::effective_shell_path(),
+                                        ..DeliverableVerifier::default()
+                                    };
+                                    verifier.verify_cancellable(&folder, &task, Some(&cancel_rx)).ok().flatten()
                                 })
-                                .unwrap_or(false);
-                            Some((PathBuf::from(project.folder_path), task, allow_command))
-                        });
-                        if let Some((folder, task, allow_command)) = target {
-                            let cancel_rx = cancellation.clone();
-                            tauri::async_runtime::spawn_blocking(move || {
-                                use crate::orchestrator::verifier::{DeliverableVerifier, TaskVerifier};
-                                let verifier = DeliverableVerifier {
-                                    allow_command,
-                                    path_env: crate::cli_registry::effective_shell_path(),
-                                    ..DeliverableVerifier::default()
-                                };
-                                verifier.verify_cancellable(&folder, &task, Some(&cancel_rx)).ok().flatten()
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                        } else {
-                            None
+                                .await
+                                .ok()
+                                .flatten()
+                            } else {
+                                None
+                            }
                         }
-                    } else {
-                        None
+                        _ => None,
                     };
-                    let Ok(conn) = state.db_lock() else { halted = true; continue };
-                    let floor = max_message_id(&conn, &project_id).unwrap_or(0);
-                    let applied = apply_team_outcome_with_verification(&conn, &spec.run_id, &outcome, verification);
-                    let saved = runs::get(&conn, &spec.run_id).ok();
-                    emit_messages_after(&app, &conn, &project_id, &spec, floor);
-                    drop(conn);
-                    let error = saved.as_ref().and_then(|run| run.error.clone()).or_else(|| match &applied {
-                        Ok(()) => outcome.error.clone(),
-                        Err(failure) => Some(failure.to_string()),
-                    });
-                    let status = saved.as_ref().filter(|run| run.status != "running").map(|run| run.status.as_str())
-                        .unwrap_or_else(|| finished_status(&outcome.status, applied.is_ok()));
-                    emit_run_finished(&app, &project_id, &spec, status, error);
-                    if applied.is_err() { halted = true; }
+                    (spec, step, verification)
                 }
-                Ok((spec, StepResult::NotStarted(reason))) => {
-                    unstarted.push((spec, reason));
-                    halted = true;
-                }
-                Err(_) => {
-                    let reason = "运行任务异常退出，请人工检查残留进程";
-                    if let Ok(conn) = app.state::<AppState>().db_lock() {
-                        let _ = crate::orchestrator::fail_launch(&conn, &original.run_id, reason);
-                        let _ = wait_instruction(&conn, &project_id, reason);
+            },
+            |original, join_result| {
+                match join_result {
+                    Ok((spec, StepResult::Outcome(outcome), verification)) => {
+                        let state = app.state::<AppState>();
+                        let Ok(conn) = state.db_lock() else {
+                            halted = true;
+                            return;
+                        };
+                        let floor = max_message_id(&conn, &project_id).unwrap_or(0);
+                        let applied = apply_team_outcome_with_verification(&conn, &spec.run_id, &outcome, verification);
+                        let saved = runs::get(&conn, &spec.run_id).ok();
+                        emit_messages_after(&app, &conn, &project_id, &spec, floor);
+                        drop(conn);
+                        let error = saved.as_ref().and_then(|run| run.error.clone()).or_else(|| match &applied {
+                            Ok(()) => outcome.error.clone(),
+                            Err(failure) => Some(failure.to_string()),
+                        });
+                        let status = saved
+                            .as_ref()
+                            .filter(|run| run.status != "running")
+                            .map(|run| run.status.as_str())
+                            .unwrap_or_else(|| finished_status(&outcome.status, applied.is_ok()));
+                        emit_run_finished(&app, &project_id, &spec, status, error);
+                        if applied.is_err() {
+                            halted = true;
+                        }
                     }
-                    emit_unstarted_team_terminal(&app, &project_id, original, reason.into());
-                    halted = true;
+                    Ok((spec, StepResult::NotStarted(reason), _)) => {
+                        unstarted.push((spec, reason));
+                        halted = true;
+                    }
+                    Err(_) => {
+                        let reason = "运行任务异常退出，请人工检查残留进程";
+                        if let Ok(conn) = app.state::<AppState>().db_lock() {
+                            let _ = crate::orchestrator::fail_launch(&conn, &original.run_id, reason);
+                            let _ = wait_instruction(&conn, &project_id, reason);
+                        }
+                        emit_unstarted_team_terminal(&app, &project_id, &original, reason.into());
+                        halted = true;
+                    }
                 }
-            }
-        }
+            },
+        )
+        .await;
         // 同批清理失败会在结果落库时一并取消其余回合，等这些终态确定后再发送。
         for (spec, reason) in unstarted {
             emit_unstarted_team_terminal(&app, &project_id, &spec, reason);
@@ -749,6 +802,151 @@ mod tests {
             .unwrap();
         assert_eq!(cancelled_runs, 2);
         assert_eq!(runs::resumable_session(&conn, &fe, "execute").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn wave_persists_fast_sibling_outcome_before_slow_sibling_finishes() {
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::{oneshot, Notify};
+
+        let conn = Arc::new(Mutex::new(open_in_memory().unwrap()));
+        let (inst_id, slow_run_id, fast_run_id, slow_task_id, fast_task_id) = {
+            let guard = conn.lock().unwrap();
+            let project = projects::create(&guard, "无队头阻塞", "", "/tmp/no-hol").unwrap();
+            let make = |name: &str, leader: bool| {
+                agents::create(&guard, &project.id, &agents::NewAgent {
+                    name: name.into(),
+                    role: name.into(),
+                    persona: "## 定位\n角色\n## 职责\n执行\n## 边界\n不越界\n## 工作风格\n简洁".into(),
+                    cli: "codex".into(),
+                    model: None,
+                    is_leader: leader,
+                    reasoning_effort: None,
+                    execution_permission: None,
+                })
+                .unwrap()
+            };
+            let leader = make("组长", true);
+            let slow_agent = make("慢成员", false);
+            let fast_agent = make("快成员", false);
+            let src = messages::insert(&guard, &project.id, "user", None, "instruction", "并行不阻塞").unwrap();
+            let inst = instructions::insert_instruction(&guard, &project.id, src.id, "team", None, "execute").unwrap();
+            let batch = instructions::insert_batch(
+                &guard,
+                &inst.id,
+                Some(&leader.id),
+                "并行两项",
+                &[
+                    instructions::NewTask {
+                        assignee_agent_id: slow_agent.id.clone(),
+                        title: "慢任务".into(),
+                        detail: "写 slow.md".into(),
+                        replaces_task_id: None,
+                        deliverables: Some(instructions::TaskDeliverables {
+                            files: vec!["slow.md".into()],
+                            ..Default::default()
+                        }),
+                    },
+                    instructions::NewTask {
+                        assignee_agent_id: fast_agent.id.clone(),
+                        title: "快任务".into(),
+                        detail: "写 fast.md".into(),
+                        replaces_task_id: None,
+                        deliverables: Some(instructions::TaskDeliverables {
+                            files: vec!["fast.md".into()],
+                            ..Default::default()
+                        }),
+                    },
+                ],
+            )
+            .unwrap();
+            let specs = crate::orchestrator::advance(&guard, &project.id).unwrap();
+            assert_eq!(specs.len(), 2);
+            (
+                inst.id,
+                specs[0].run_id.clone(),
+                specs[1].run_id.clone(),
+                batch.tasks[0].id.clone(),
+                batch.tasks[1].id.clone(),
+            )
+        };
+
+        let release_slow = Arc::new(Notify::new());
+        let release_slow_worker = release_slow.clone();
+        let (fast_done_tx, fast_done_rx) = oneshot::channel::<()>();
+        let fast_done_tx = Arc::new(Mutex::new(Some(fast_done_tx)));
+
+        let batch = vec![
+            (slow_run_id.clone(), true),
+            (fast_run_id.clone(), false),
+        ];
+        let conn_apply = conn.clone();
+        let fast_run_check = fast_run_id.clone();
+
+        let driver = tokio::spawn(async move {
+            collect_wave_as_completed(
+                batch,
+                move |(run_id, is_slow)| {
+                    let notify = release_slow_worker.clone();
+                    async move {
+                        if is_slow {
+                            notify.notified().await;
+                        }
+                        let outcome = crate::runner::RunOutcome {
+                            status: "ok".into(),
+                            final_text: if is_slow { "慢任务完成".into() } else { "快任务完成".into() },
+                            partial_text: String::new(),
+                            session_id: Some(format!("sess-{run_id}")),
+                            exit_code: Some(0),
+                            error: None,
+                            denial: None,
+                            usage: Default::default(),
+                            cleanup_complete: true,
+                            tool_seen: true,
+                        };
+                        (run_id, outcome)
+                    }
+                },
+                move |(_orig_run_id, _), result| {
+                    let (run_id, outcome) = result.unwrap();
+                    {
+                        let guard = conn_apply.lock().unwrap();
+                        apply_team_outcome(&guard, &run_id, &outcome).unwrap();
+                    }
+                    if run_id == fast_run_check {
+                        if let Some(tx) = fast_done_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                },
+            )
+            .await;
+        });
+
+        // 慢任务 batch[0] 仍未结束时，快任务 batch[1] 必须在 300ms 内先行落库完成！
+        tokio::time::timeout(Duration::from_millis(300), fast_done_rx)
+            .await
+            .expect("快任务被排在前面的慢任务队头阻塞，未能先行落库")
+            .unwrap();
+
+        {
+            let guard = conn.lock().unwrap();
+            let fast_task = instructions::get_task(&guard, &fast_task_id).unwrap();
+            let slow_task = instructions::get_task(&guard, &slow_task_id).unwrap();
+            let inst = instructions::get(&guard, &inst_id).unwrap();
+            assert_eq!(fast_task.status, "done");
+            assert_eq!(slow_task.status, "running");
+            assert_eq!(inst.phase, "execute");
+        }
+
+        release_slow.notify_one();
+        driver.await.unwrap();
+
+        let guard = conn.lock().unwrap();
+        let slow_task = instructions::get_task(&guard, &slow_task_id).unwrap();
+        let inst = instructions::get(&guard, &inst_id).unwrap();
+        assert_eq!(slow_task.status, "done");
+        assert_eq!(inst.phase, "review");
     }
 }
 

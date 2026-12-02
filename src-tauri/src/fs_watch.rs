@@ -1,5 +1,6 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -11,12 +12,126 @@ use crate::error::{AppError, AppResult};
 const DEBOUNCE: Duration = Duration::from_millis(300);
 /// 单批最多合并的原始事件数，持续写入时也能及时上报。
 const MAX_RAW: usize = 4096;
+/// 单个项目最多注册的非递归监听目录数，防止极端超深目录耗尽系统句柄。
+const MAX_WATCHED_DIRS: usize = 4096;
 
 /// 一次上报：改动的文件（相对路径）和规章目录是否有变化。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WatchBatch {
     pub paths: Vec<String>,
     pub rules_touched: bool,
+}
+
+/// 判断相对目录是否应当挂载非递归监听：
+/// 放行项目根目录、`.imates` 与 `.imates/rules`（用于感知外部规章改动），跳过 `node_modules`、`target`、`.git` 等忽略子树。
+fn should_watch_rel_dir(rel: &str) -> bool {
+    if rel.is_empty() || rel == ".imates" || rel == ".imates/rules" || rel.starts_with(".imates/rules/") {
+        return true;
+    }
+    !rel.split('/').any(crate::files::is_ignored)
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_dir() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// 从 `start` 起按广度优先收集尚未注册的非忽略目录，批量挂载 `NonRecursive` 监听；
+/// 若 `collect_existing_files` 为真（运行期新建目录），在监听提交后再补扫一次目录内已落盘文件，消除“建目录+写文件”微秒竞态。
+fn attach_non_recursive_dirs(
+    root: &Path,
+    starts: &[PathBuf],
+    watcher: &mut RecommendedWatcher,
+    watched_dirs: &mut BTreeSet<PathBuf>,
+    watched_count: &AtomicUsize,
+    require_root: bool,
+    collect_existing_files: bool,
+    discovered_files: &mut Vec<PathBuf>,
+) -> AppResult<()> {
+    let mut pending_starts: Vec<PathBuf> = starts.to_vec();
+    loop {
+        let mut queue: VecDeque<PathBuf> = pending_starts.into_iter().collect();
+        let mut to_add = Vec::new();
+        while let Some(dir) = queue.pop_front() {
+            if watched_dirs.len() + to_add.len() >= MAX_WATCHED_DIRS {
+                break;
+            }
+            if !is_real_dir(&dir) {
+                continue;
+            }
+            let rel = if dir == root {
+                String::new()
+            } else {
+                let Some(key) = crate::files::relative_key(root, &dir) else { continue };
+                key
+            };
+            if !should_watch_rel_dir(&rel) {
+                continue;
+            }
+            if watched_dirs.contains(&dir) || to_add.contains(&dir) {
+                continue;
+            }
+            to_add.push(dir.clone());
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if let Ok(ft) = entry.file_type() {
+                        if !ft.is_symlink() && ft.is_dir() {
+                            queue.push_back(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+        if to_add.is_empty() {
+            break;
+        }
+        let mut batch = watcher.paths_mut();
+        let mut added_now = Vec::with_capacity(to_add.len());
+        for dir in to_add {
+            match batch.add(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    watched_dirs.insert(dir.clone());
+                    added_now.push(dir);
+                }
+                Err(error) if require_root && dir == root => {
+                    return Err(AppError::Invalid(format!("无法监听项目文件夹：{error}")));
+                }
+                Err(_) => {}
+            }
+        }
+        batch
+            .commit()
+            .map_err(|error| AppError::Invalid(format!("无法提交项目目录监听：{error}")))?;
+        watched_count.store(watched_dirs.len(), Ordering::Relaxed);
+
+        if !collect_existing_files || added_now.is_empty() {
+            break;
+        }
+        let mut next_round = Vec::new();
+        for dir in &added_now {
+            let Ok(entries) = std::fs::read_dir(dir) else { continue };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if ft.is_dir() {
+                    if !watched_dirs.contains(&path) {
+                        next_round.push(path);
+                    }
+                } else {
+                    discovered_files.push(path);
+                }
+            }
+        }
+        if next_round.is_empty() {
+            break;
+        }
+        pending_starts = next_round;
+    }
+    Ok(())
 }
 
 /// 把原始路径归成相对路径，去重排序，并丢掉忽略目录。监听不判断是谁改的。
@@ -32,6 +147,10 @@ pub fn classify(folder: &Path, raw: &[PathBuf]) -> WatchBatch {
         if key.split('/').any(crate::files::is_ignored) {
             continue;
         }
+        // 目录本身的创建/元数据事件不加入变更文件列表，仅用于触发子目录动态挂载监听。
+        if is_real_dir(path) {
+            continue;
+        }
         paths.insert(key);
     }
     WatchBatch { paths: paths.into_iter().collect(), rules_touched }
@@ -39,7 +158,9 @@ pub fn classify(folder: &Path, raw: &[PathBuf]) -> WatchBatch {
 
 struct Entry {
     folder: PathBuf,
-    _watcher: RecommendedWatcher,
+    _watcher: Arc<Mutex<RecommendedWatcher>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    watched_count: Arc<AtomicUsize>,
     changed: BTreeSet<String>,
 }
 
@@ -72,22 +193,58 @@ impl WatchHub {
             }
         })
         .map_err(|error| AppError::Invalid(format!("无法监听项目文件夹：{error}")))?;
-        watcher
-            .watch(&folder, RecursiveMode::Recursive)
-            .map_err(|error| AppError::Invalid(format!("无法监听项目文件夹：{error}")))?;
+        let mut watched_dirs = BTreeSet::new();
+        let watched_count = Arc::new(AtomicUsize::new(0));
+        let mut initial_unused = Vec::new();
+        attach_non_recursive_dirs(
+            &folder,
+            std::slice::from_ref(&folder),
+            &mut watcher,
+            &mut watched_dirs,
+            &watched_count,
+            true,
+            false,
+            &mut initial_unused,
+        )?;
+        let watcher = Arc::new(Mutex::new(watcher));
+        let weak_watcher = Arc::downgrade(&watcher);
+        let worker_count = watched_count.clone();
         let shared = self.entries.clone();
         let id = project_id.to_string();
         let root = folder.clone();
         std::thread::Builder::new()
             .name("imates-fs-watch".into())
             .spawn(move || {
-                // 监听器被移除后发送端关闭，循环自然结束。
+                // Entry 移除后强引用归零，底层 watcher 释放并关闭发送端，循环自然结束。
                 while let Ok(first) = rx.recv() {
                     let mut raw = vec![first];
                     while raw.len() < MAX_RAW {
                         match rx.recv_timeout(DEBOUNCE) {
                             Ok(next) => raw.push(next),
                             Err(_) => break,
+                        }
+                    }
+                    let candidate_dirs: Vec<PathBuf> = raw
+                        .iter()
+                        .filter(|p| !watched_dirs.contains(*p) && is_real_dir(p))
+                        .cloned()
+                        .collect();
+                    if !candidate_dirs.is_empty() {
+                        if let Some(strong) = weak_watcher.upgrade() {
+                            if let Ok(mut guard) = strong.lock() {
+                                let mut discovered = Vec::new();
+                                let _ = attach_non_recursive_dirs(
+                                    &root,
+                                    &candidate_dirs,
+                                    &mut guard,
+                                    &mut watched_dirs,
+                                    &worker_count,
+                                    false,
+                                    true,
+                                    &mut discovered,
+                                );
+                                raw.extend(discovered);
+                            }
                         }
                     }
                     let batch = classify(&root, &raw);
@@ -106,7 +263,10 @@ impl WatchHub {
             })
             .map_err(|error| AppError::Invalid(format!("无法启动文件监听线程：{error}")))?;
         // 线程要拿到同一把锁才能记录，所以一定晚于这次插入。
-        entries.insert(project_id.to_string(), Entry { folder, _watcher: watcher, changed: BTreeSet::new() });
+        entries.insert(
+            project_id.to_string(),
+            Entry { folder, _watcher: watcher, watched_count, changed: BTreeSet::new() },
+        );
         Ok(true)
     }
 
@@ -142,6 +302,15 @@ impl WatchHub {
             }
         }
         Vec::new()
+    }
+
+    #[cfg(test)]
+    pub fn watched_dir_count(&self, project_id: &str) -> usize {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|entries| entries.get(project_id).map(|entry| entry.watched_count.load(Ordering::Relaxed)))
+            .unwrap_or(0)
     }
 }
 
@@ -206,5 +375,38 @@ mod tests {
         hub.remove("甲");
         assert!(hub.changed("甲").is_empty());
         assert!(hub.ensure("乙", &dir.path().join("不存在"), |_| {}).is_err());
+    }
+
+    #[test]
+    fn hub_skips_ignored_subtrees_and_dynamically_watches_new_subdirectories() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/pkg_a/deep")).unwrap();
+        std::fs::write(dir.path().join("node_modules/pkg_a/deep/index.js"), "module.exports = 1;").unwrap();
+        std::fs::create_dir_all(dir.path().join("target/debug/deps")).unwrap();
+        std::fs::write(dir.path().join("target/debug/deps/a.d"), "dep").unwrap();
+        std::fs::create_dir_all(dir.path().join(".git/objects/aa")).unwrap();
+        std::fs::write(dir.path().join(".git/objects/aa/bb"), "blob").unwrap();
+        std::fs::create_dir_all(dir.path().join("src/existing")).unwrap();
+        std::fs::write(dir.path().join("src/existing/lib.rs"), "pub fn a() {}").unwrap();
+
+        let hub = WatchHub::default();
+        let (tx, rx) = mpsc::channel();
+        assert!(hub.ensure("精简监听", dir.path(), move |batch| {
+            let _ = tx.send(batch);
+        }).unwrap());
+
+        // 只监听根目录、src、src/existing，完全不向 OS 注册 node_modules / target / .git 子树。
+        assert_eq!(hub.watched_dir_count("精简监听"), 3);
+
+        // 动态创建忽略目录与业务子目录：忽略目录不挂监听，新建多级业务目录自动挂监听并捕获文件写入。
+        std::fs::create_dir_all(dir.path().join("node_modules/pkg_b/nested")).unwrap();
+        std::fs::write(dir.path().join("node_modules/pkg_b/nested/main.js"), "console.log(1);").unwrap();
+        std::fs::create_dir_all(dir.path().join("src/new_mod/sub")).unwrap();
+        std::fs::write(dir.path().join("src/new_mod/sub/mod.rs"), "pub mod sub;").unwrap();
+
+        let seen = wait_for(&rx, |batch| batch.paths.iter().any(|p| p == "src/new_mod/sub/mod.rs"));
+        assert!(seen.paths.iter().any(|p| p == "src/new_mod/sub/mod.rs"));
+        assert!(!seen.paths.iter().any(|p| p.starts_with("node_modules/")));
+        assert_eq!(hub.watched_dir_count("精简监听"), 5);
     }
 }
