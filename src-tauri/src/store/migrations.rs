@@ -135,6 +135,13 @@ ALTER TABLE tasks ADD COLUMN verification_json TEXT;
 ALTER TABLE runs ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE CASCADE;
 ALTER TABLE runs ADD COLUMN draft_folder TEXT;
 ALTER TABLE runs ADD COLUMN assistant_cli TEXT;
+"#, r#"
+CREATE INDEX IF NOT EXISTS runs_by_instruction_status ON runs(instruction_id, status);
+CREATE INDEX IF NOT EXISTS runs_by_agent_started ON runs(agent_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS runs_by_project ON runs(project_id);
+CREATE INDEX IF NOT EXISTS runs_by_draft_folder ON runs(draft_folder);
+CREATE INDEX IF NOT EXISTS tasks_by_instruction_order ON tasks(instruction_id, order_index);
+CREATE INDEX IF NOT EXISTS instructions_by_project_created ON instructions(project_id, created_at DESC);
 "#];
 
 /// 把数据库升级到最新版本。版本号记在 `PRAGMA user_version`。
@@ -341,12 +348,40 @@ mod tests {
 
         migrate(&mut conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, MIGRATIONS.len() as i64);
         let (pid, folder, cli): (Option<String>, Option<String>, Option<String>) = conn
             .query_row("SELECT project_id, draft_folder, assistant_cli FROM runs WHERE id = 'r1'", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .unwrap();
         assert_eq!((pid, folder, cli), (None, None, None));
+    }
+
+    #[test]
+    fn v9_hot_path_indexes_eliminate_full_table_scans() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate(&mut conn).unwrap();
+
+        let plan_of = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|x| x.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let run_inst_plan = plan_of("SELECT COUNT(*) FROM runs WHERE instruction_id = 'i1' AND status = 'running'");
+        assert!(run_inst_plan.contains("INDEX"), "runs(instruction_id, status) 仍为全表扫描: {run_inst_plan}");
+
+        let run_agent_plan = plan_of("SELECT session_id FROM runs WHERE agent_id = 'a1' AND mode = 'execute' ORDER BY started_at DESC LIMIT 1");
+        assert!(run_agent_plan.contains("INDEX"), "runs(agent_id, started_at) 仍为全表扫描: {run_agent_plan}");
+
+        let task_inst_plan = plan_of("SELECT id FROM tasks WHERE instruction_id = 'i1' ORDER BY order_index");
+        assert!(task_inst_plan.contains("INDEX"), "tasks(instruction_id, order_index) 仍为全表扫描: {task_inst_plan}");
+
+        let inst_proj_plan = plan_of("SELECT id FROM instructions WHERE project_id = 'p1' AND status = 'running' ORDER BY created_at DESC LIMIT 1");
+        assert!(inst_proj_plan.contains("INDEX"), "instructions(project_id, created_at) 仍为全表扫描: {inst_proj_plan}");
     }
 }
