@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
 import { api } from "../../api";
 import { errorHint } from "../../lib/errorHint";
-import { mentionCandidates, parseMention, shouldSendOnEnter } from "../../lib/mentions";
+import { insertMentionAtCursor, mentionCandidates, parseMention, shouldSendOnEnter } from "../../lib/mentions";
 import { formatWorkspacePaths } from "../../lib/messageFormat";
 import { modelNote } from "../../lib/modelNote";
 import { describeCleanup, describeRunFinished } from "../../lib/runErrors";
@@ -161,8 +161,17 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
 
   useEffect(() => {
     if (mention) {
-      setInput(`@${mention} `);
-      textarea.current?.focus();
+      const el = textarea.current;
+      const start = el?.selectionStart ?? null;
+      const end = el?.selectionEnd ?? null;
+      setInput((prev) => {
+        const next = insertMentionAtCursor(prev, mention, start ?? prev.length, end ?? prev.length, false);
+        queueMicrotask(() => {
+          textarea.current?.focus();
+          textarea.current?.setSelectionRange(next.cursor, next.cursor);
+        });
+        return next.text;
+      });
       onMentionUsed?.();
     }
   }, [mention, onMentionUsed]);
@@ -221,7 +230,7 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
     );
   }
 
-  const candidates = mentionCandidates(input, agents, projectId);
+  const candidates = mentionCandidates(input, agents, projectId, textarea.current?.selectionStart ?? input.length);
 
   async function send() {
     if (!canSend(projectStore.getState())) return;
@@ -556,9 +565,21 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
               <Button
                 key={agent.id}
                 className="min-h-7 px-2.5 py-1 text-xs"
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={() => {
-                  setInput(`@${agent.name} `);
-                  textarea.current?.focus();
+                  const el = textarea.current;
+                  const next = insertMentionAtCursor(
+                    input,
+                    agent.name,
+                    el?.selectionStart ?? input.length,
+                    el?.selectionEnd ?? input.length,
+                    true,
+                  );
+                  setInput(next.text);
+                  queueMicrotask(() => {
+                    textarea.current?.focus();
+                    textarea.current?.setSelectionRange(next.cursor, next.cursor);
+                  });
                 }}
               >
                 @{agent.name}

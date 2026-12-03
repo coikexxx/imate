@@ -7,6 +7,11 @@ use crate::store::{messages, projects};
 use crate::store::messages::Message;
 use crate::prompts::{build_turn_prompt, TurnPromptSnapshot};
 
+fn is_mention_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c, '，' | ',' | '、' | '：' | ':' | '；' | ';' | '。' | '！' | '!' | '？' | '?')
+}
+
 pub fn resolve_recipient<'a>(
     text: &'a str,
     agents: &'a [crate::store::agents::Agent],
@@ -14,10 +19,14 @@ pub fn resolve_recipient<'a>(
     use crate::error::AppError;
     let text = text.trim();
     if text.is_empty() { return Err(AppError::Invalid("消息不能为空".into())); }
-    if let Some(mention) = text.strip_prefix('@') {
+    if let Some(mention) = text.strip_prefix('@').or_else(|| text.strip_prefix('＠')) {
         let mut matches = Vec::new();
-        for end in mention.char_indices().filter(|(_, c)| c.is_whitespace())
-            .map(|(i, _)| i).chain(std::iter::once(mention.len())) {
+        for end in mention
+            .char_indices()
+            .filter(|(_, c)| is_mention_delimiter(*c))
+            .map(|(i, _)| i)
+            .chain(std::iter::once(mention.len()))
+        {
             let key = mention[..end].trim().to_lowercase();
             let found: Vec<_> = agents.iter()
                 .filter(|agent| agent.name.trim().to_lowercase() == key).collect();
@@ -25,7 +34,8 @@ pub fn resolve_recipient<'a>(
                 return Err(AppError::Invalid("成员名归一后有冲突，请先修改名称".into()));
             }
             if let Some(agent) = found.first() {
-                matches.push((*agent, mention[end..].trim(), end));
+                let rest = mention[end..].trim_start_matches(is_mention_delimiter).trim();
+                matches.push((*agent, rest, end));
             }
         }
         matches.sort_by_key(|(_, _, end)| std::cmp::Reverse(*end));
@@ -33,6 +43,11 @@ pub fn resolve_recipient<'a>(
             return Err(AppError::Invalid("未找到被点名的成员，请从成员列表选择".into()));
         };
         if prompt.is_empty() { return Err(AppError::Invalid("点名后请填写消息内容".into())); }
+        if extract_inline_mentions(text, agents).len() >= 2 {
+            let leader = agents.iter().find(|a| a.is_leader)
+                .ok_or_else(|| AppError::Invalid("项目没有组长，请先配置成员".into()))?;
+            return Ok((leader, text));
+        }
         return Ok((agent, prompt));
     }
     let leader = agents.iter().find(|agent| agent.is_leader)
@@ -94,7 +109,7 @@ pub fn extract_inline_mentions<'a>(text: &str, agents: &'a [Agent]) -> Vec<&'a A
 /// 若在一条消息中编排了多个 `@角色`，交由组长负责制统一拆解调度。
 pub fn is_single_direct_mention(text: &str, agents: &[Agent]) -> bool {
     let trimmed = text.trim();
-    if !trimmed.starts_with('@') {
+    if !trimmed.starts_with('@') && !trimmed.starts_with('＠') {
         return false;
     }
     extract_inline_mentions(trimmed, agents).len() <= 1
@@ -281,6 +296,15 @@ mod tests {
         assert_eq!(agent.name, "Dev Ops"); assert_eq!(prompt, "修复构建");
         let (agent, _) = resolve_recipient("@王五 写测试", &roster).unwrap();
         assert_eq!(agent.name, "王五");
+        let (agent, prompt) = resolve_recipient("@王五，核对账本精度", &roster).unwrap();
+        assert_eq!(agent.name, "王五"); assert_eq!(prompt, "核对账本精度");
+        let (agent, prompt) = resolve_recipient("＠Dev Ops：修复流水线", &roster).unwrap();
+        assert_eq!(agent.name, "Dev Ops"); assert_eq!(prompt, "修复流水线");
+        assert!(is_single_direct_mention("＠Dev Ops：修复流水线", &roster));
+        let (multi_target, multi_prompt) = resolve_recipient("@王五，再让 @Dev Ops 一起审一下", &roster).unwrap();
+        assert!(multi_target.is_leader);
+        assert_eq!(multi_prompt, "@王五，再让 @Dev Ops 一起审一下");
+        assert!(!is_single_direct_mention("@王五，再让 @Dev Ops 一起审一下", &roster));
     }
     #[test]
     fn rejects_empty_unknown_mention_and_partial_name_boundary() {

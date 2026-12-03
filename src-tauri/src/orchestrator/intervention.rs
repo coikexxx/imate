@@ -19,7 +19,7 @@ pub fn queue_user_text(conn: &Connection, project_id: &str, content: &str) -> Ap
     let (agent, _) = crate::chat::resolve_recipient(content, &roster)?;
     let text = content.trim();
     let message = messages::insert(conn, project_id, "user", None, "chat", text)?;
-    if text.starts_with('@') {
+    if crate::chat::is_single_direct_mention(text, &roster) {
         instructions::enqueue_input(conn, &active.id, message.id, "direct", Some(&agent.id))?;
     } else {
         instructions::enqueue_input(conn, &active.id, message.id, "supplement", None)?;
