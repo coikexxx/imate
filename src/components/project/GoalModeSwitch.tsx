@@ -62,7 +62,7 @@ export function GoalModeSwitch({ projectId, disabled = false }: Props) {
         <div
           id={tipId}
           role="tooltip"
-          className="pointer-events-none invisible absolute bottom-full left-0 z-20 mb-2 w-72 rounded-xl border border-line bg-surface p-3 text-left text-xs leading-5 text-ink-secondary shadow-md group-focus-within:visible group-hover:visible"
+          className="pointer-events-none invisible absolute bottom-full right-0 z-20 mb-2 w-72 rounded-xl border border-line bg-surface p-3 text-left text-xs leading-5 text-ink-secondary shadow-md group-focus-within:visible group-hover:visible"
         >
           <p>
             开启后类似 CLI 的 <code>/goal</code> 模式：组长在路线取舍、协作模式选择（独立出方案 / 顾问 / 审查）时不再弹出选项确认卡阻断流程，而是自动采纳推荐方案一鼓作气推进到底。

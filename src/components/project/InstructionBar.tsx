@@ -1,5 +1,6 @@
 import { errorHint } from "../../lib/errorHint";
 import { formatChosenOption, instructionBarState } from "../../lib/instructionActions";
+import { shouldSendOnEnter } from "../../lib/mentions";
 import { describeWaitReason } from "../../lib/runErrors";
 import { activeInstructionBanner } from "../../lib/verification";
 import type { Instruction, TaskItem } from "../../types";
@@ -68,8 +69,8 @@ export function InstructionBar({
   const pendingQuestion = instruction?.status === "waiting_user" ? instruction.pendingQuestion : null;
   if (pendingQuestion && pendingQuestion.options.length > 0) {
     return (
-      <div className="border-t border-accent-border bg-accent-soft/35 px-4 py-3">
-        <div className="space-y-2.5">
+      <div className="border-t border-accent-border bg-accent-soft/35 px-4 py-2.5">
+        <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-medium leading-5 text-ink">
               <span className="mr-2 inline-flex items-center rounded bg-accent px-1.5 py-0.5 text-[11px] font-medium text-white">
@@ -85,13 +86,13 @@ export function InstructionBar({
                 type="button"
                 disabled={busy || cleanupRequired}
                 onClick={() => onChooseOption?.(formatChosenOption(opt))}
-                className="flex flex-col items-start gap-0.5 rounded-xl border border-line bg-surface px-3 py-2 text-left transition hover:border-accent hover:bg-paper disabled:cursor-not-allowed disabled:opacity-60"
+                className="flex flex-col items-start gap-0.5 rounded-xl border border-line bg-surface px-3 py-1.5 text-left transition hover:border-accent hover:bg-paper disabled:cursor-not-allowed disabled:opacity-60"
               >
-                <span className="flex w-full items-center gap-1.5 text-xs font-medium text-ink">
-                  <span className="font-mono text-[11px] text-ink-muted">{idx + 1}.</span>
-                  <span className="truncate">{opt.label}</span>
+                <span className="flex w-full items-start gap-1.5 text-xs font-medium leading-4 text-ink">
+                  <span className="shrink-0 font-mono text-[11px] text-ink-muted">{idx + 1}.</span>
+                  <span className="min-w-0 flex-1 break-words">{opt.label}</span>
                   {opt.recommended && (
-                    <span className="ml-auto shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                    <span className="ml-auto shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent">
                       推荐
                     </span>
                   )}
@@ -104,17 +105,33 @@ export function InstructionBar({
           </div>
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
             <input
-              className={`${inputClass} flex-1`}
+              className={`${inputClass} min-h-8 flex-1 py-1`}
               aria-label="补充内容"
-              placeholder="或者直接输入自定义方案要求交给组长…"
+              placeholder="或者直接输入自定义方案要求（Enter 发送）…"
               value={supplement}
               disabled={busy}
               onChange={(event) => onSupplementChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (
+                  shouldSendOnEnter({
+                    key: event.key,
+                    shiftKey: event.shiftKey,
+                    isComposing: event.nativeEvent.isComposing,
+                    keyCode: event.nativeEvent.keyCode,
+                  }) &&
+                  !busy &&
+                  !cleanupRequired &&
+                  actions.submitSupplement
+                ) {
+                  event.preventDefault();
+                  onSupplement();
+                }
+              }}
             />
-            <Button variant="primary" disabled={busy || cleanupRequired || !actions.submitSupplement} onClick={onSupplement}>
+            <Button variant="primary" className="min-h-8 px-3 py-1 text-xs" disabled={busy || cleanupRequired || !actions.submitSupplement} onClick={onSupplement}>
               发送自定义要求
             </Button>
-            <Button variant="danger" disabled={busy} onClick={onAbandon}>
+            <Button variant="danger" className="min-h-8 px-3 py-1 text-xs" disabled={busy} onClick={onAbandon}>
               放弃
             </Button>
           </div>
@@ -180,10 +197,26 @@ export function InstructionBar({
             <input
               className={`${inputClass} flex-1`}
               aria-label="补充内容"
-              placeholder="补充后续要求，交给组长继续研判"
+              placeholder="补充后续要求，交给组长继续研判（Enter 发送）"
               value={supplement}
               disabled={busy}
               onChange={(event) => onSupplementChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (
+                  shouldSendOnEnter({
+                    key: event.key,
+                    shiftKey: event.shiftKey,
+                    isComposing: event.nativeEvent.isComposing,
+                    keyCode: event.nativeEvent.keyCode,
+                  }) &&
+                  !busy &&
+                  !cleanupRequired &&
+                  actions.submitSupplement
+                ) {
+                  event.preventDefault();
+                  onSupplement();
+                }
+              }}
             />
             <Button variant="primary" disabled={busy || cleanupRequired || !actions.submitSupplement} onClick={onSupplement}>
               补充

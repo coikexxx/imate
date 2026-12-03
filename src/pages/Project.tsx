@@ -96,6 +96,10 @@ export default function Project() {
     setError(null);
     setEditing(null);
     setRulesVisited(false);
+    setTab("chat");
+    setTeamTab("trajectory");
+    setPreviewFile(null);
+    setMention(undefined);
     api.getProject(id)
       .then((next) => { if (!disposed) setDetail(next); })
       .catch((e) => { if (!disposed) setError(String(e)); });
@@ -142,7 +146,15 @@ export default function Project() {
       )
         return;
       event.preventDefault();
-      if (!event.repeat) window.location.reload();
+      if (!event.repeat) {
+        reload().catch((e) => setError(String(e)));
+        setUsageTick((n) => n + 1);
+        projectStore.setState((current) => ({
+          filesTick: current.filesTick + 1,
+          rulesTick: current.rulesTick + 1,
+        }));
+        window.dispatchEvent(new CustomEvent("imates:soft-refresh", { detail: { projectId: id } }));
+      }
     }
     window.addEventListener("keydown", refreshProjectPage);
     return () => window.removeEventListener("keydown", refreshProjectPage);

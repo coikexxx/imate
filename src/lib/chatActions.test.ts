@@ -217,3 +217,44 @@ describe("回合额度用尽时的操作", () => {
     expect(api.resumeInstruction).toHaveBeenCalledExactlyOnceWith(instruction.id, "abandon", null);
   });
 });
+
+describe("待确认选项栏回车提交与主输入框折叠防误触", () => {
+  it("待确认选项自定义输入框支持按 Enter 直接提交补充要求，且不截断长选项标题", () => {
+    hooks.index = 0;
+    const askInst: Instruction = {
+      ...instruction,
+      status: "waiting_user",
+      waitReason: "待确认选项：请选择方案",
+      pendingQuestion: {
+        question: "请选择方案：",
+        options: [
+          { label: "盲出双套独立方案 (independent) 后合并", description: "背靠背提案", recommended: true },
+          { label: "组长先出初稿 + 合规顾问挑刺 (advisor)", description: "省 Token", recommended: false },
+        ],
+      },
+    };
+    hooks.values = new Map<number, unknown>([
+      [4, true],
+      [5, "waiting_user"],
+      [6, askInst],
+      [7, "采用混合审评口径"],
+    ]);
+    projectStore.setState({ tasks: [], cleanupRequired: [], activeRunId: null });
+    const tree = ChatPanel({ projectId: "project", agents: [agent], folderExists: true });
+    // 主输入框在 waiting_user 态应被折叠门控包裹，避免直接裸露双输入框误触
+    expect(() => find(tree, (el) => el.props["aria-label"] === "消息内容")).toThrow();
+
+    const barEl = find(tree, (element) => element.type === InstructionBar);
+    const barView = InstructionBar(barEl.props as unknown as Parameters<typeof InstructionBar>[0]);
+    const customInput = find(barView, (el) => el.props["aria-label"] === "补充内容");
+    const preventDefault = vi.fn();
+    (customInput.props.onKeyDown as (event: unknown) => void)({
+      key: "Enter",
+      shiftKey: false,
+      preventDefault,
+      nativeEvent: { isComposing: false, keyCode: 13 },
+    });
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(api.resumeInstruction).toHaveBeenCalledExactlyOnceWith(instruction.id, "supplement", "采用混合审评口径");
+  });
+});

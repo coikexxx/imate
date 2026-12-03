@@ -58,6 +58,39 @@ function kindBadge(kind: string, round: number | null): { text: string; classNam
   return null;
 }
 
+function WaitingComposerFold({ renderComposer }: { renderComposer: () => ReactNode }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!expanded) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-surface-subtle/60 px-4 py-2 text-xs text-ink-muted">
+        <span>当前指令正等待你的确认或补充，优先在上方栏操作</span>
+        <button
+          type="button"
+          onClick={() => setExpanded(true)}
+          className="shrink-0 font-medium text-ink-secondary underline-offset-2 hover:text-ink hover:underline"
+        >
+          另发新指令（将放弃当前指令）
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div>
+      <div className="flex items-center justify-between border-t border-line bg-surface-subtle/60 px-4 py-1.5 text-[11px] text-warn">
+        <span>注意：在下方发送新指令会自动放弃上方正在等待确认的指令</span>
+        <button
+          type="button"
+          onClick={() => setExpanded(false)}
+          className="shrink-0 font-medium text-ink-secondary underline-offset-2 hover:text-ink hover:underline"
+        >
+          收起新指令框
+        </button>
+      </div>
+      {renderComposer()}
+    </div>
+  );
+}
+
 interface Props {
   projectId: string;
   agents: Agent[];
@@ -158,6 +191,17 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
       subscription.dispose();
     };
   }, [projectId, onFinished]);
+
+  useEffect(() => {
+    function onSoftRefresh(event: Event) {
+      const custom = event as CustomEvent<{ projectId?: string }>;
+      if (!custom.detail?.projectId || custom.detail.projectId === projectId) {
+        void refreshTeam();
+      }
+    }
+    window.addEventListener("imates:soft-refresh", onSoftRefresh);
+    return () => window.removeEventListener("imates:soft-refresh", onSoftRefresh);
+  });
 
   useEffect(() => {
     if (mention) {
@@ -394,6 +438,115 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
     !stopping &&
     (Boolean(state.activeRunId) || canQueue || projectStatus === "discussing" || projectStatus === "executing");
 
+  const isWaitingUser =
+    projectMatches && projectStatus === "waiting_user" && instruction?.status === "waiting_user";
+
+  const renderComposer = () => (
+    <div className="studio-composer">
+      {candidates.length > 0 && (
+        <div className="mb-2 flex flex-wrap gap-1.5">
+          {candidates.map((agent) => (
+            <Button
+              key={agent.id}
+              className="min-h-7 px-2.5 py-1 text-xs"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                const el = textarea.current;
+                const next = insertMentionAtCursor(
+                  input,
+                  agent.name,
+                  el?.selectionStart ?? input.length,
+                  el?.selectionEnd ?? input.length,
+                  true,
+                );
+                setInput(next.text);
+                queueMicrotask(() => {
+                  textarea.current?.focus();
+                  textarea.current?.setSelectionRange(next.cursor, next.cursor);
+                });
+              }}
+            >
+              @{agent.name}
+            </Button>
+          ))}
+        </div>
+      )}
+
+      <div className="studio-composer-box">
+        <textarea
+          ref={textarea}
+          className="block min-h-[60px] w-full min-w-0 resize-none rounded-t-[11px] bg-transparent px-3.5 pt-3 pb-2.5 text-sm leading-5 text-ink outline-none placeholder:text-ink-muted focus:outline-none focus-visible:outline-none disabled:cursor-not-allowed disabled:text-ink-muted"
+          rows={2}
+          aria-label="消息内容"
+          placeholder="给组长下发任务，或输入 @成员 直接点名"
+          value={input}
+          disabled={!folderExists}
+          onChange={(event) => setInput(event.target.value)}
+          onKeyDown={(event) => {
+            if (
+              shouldSendOnEnter({
+                key: event.key,
+                shiftKey: event.shiftKey,
+                isComposing: event.nativeEvent.isComposing,
+                keyCode: event.nativeEvent.keyCode,
+              })
+            ) {
+              event.preventDefault();
+              void send();
+            }
+          }}
+        />
+
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-ink-muted">
+            <span>
+              <kbd className="rounded border border-line-strong bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] text-ink-secondary">
+                Enter
+              </kbd>{" "}
+              发送<span className="hidden xl:inline"> · Shift+Enter 换行</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <Switch
+                checked={allowElevated}
+                disabled={!folderExists}
+                label="受阻时自动提权"
+                onChange={(next) => void toggleElevation(next)}
+              />
+              <span>受阻时自动提权</span>
+              <Tips label="关于受阻时自动提权">
+                <p>执行模式自动运行工具，写入范围取决于 CLI 配置，可能超出项目目录。</p>
+                <p className="mt-1">
+                  开启自动提权后，受阻任务会切换最高权限重跑，且同指令内该成员后续任务与返工继续沿用最高权限，指令结束后恢复原档位；开关仅在新建指令时快照生效。
+                </p>
+              </Tips>
+            </span>
+            <GoalModeSwitch projectId={projectId} disabled={!folderExists} />
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              variant="danger"
+              className="min-h-8 px-3 py-1 text-xs"
+              disabled={!canStop}
+              onClick={stop}
+            >
+              {stopping ? "正在停止…" : "停止"}
+            </Button>
+            <Button variant="primary" className="min-h-8 px-3.5 py-1 text-xs" disabled={!canSend(state)} onClick={send}>
+              发送指令<Icon name="arrow" width="14" height="14" />
+            </Button>
+          </div>
+        </div>
+      </div>
+
+      {canQueue && (
+        <p className="mt-1.5 px-1 text-[11px] text-ink-muted">
+          团队运行中发送的补充或点名会进入队列，在当前回合或讨论轮结束后处理
+        </p>
+      )}
+    </div>
+  );
+
   const sender = (id: string | null, type: string) =>
     type === "user" ? "你" : type === "system" ? "系统" : agents.find((a) => a.id === id)?.name ?? "成员";
 
@@ -558,109 +711,11 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
         />
       )}
 
-      <div className="studio-composer">
-        {candidates.length > 0 && (
-          <div className="mb-2 flex flex-wrap gap-1.5">
-            {candidates.map((agent) => (
-              <Button
-                key={agent.id}
-                className="min-h-7 px-2.5 py-1 text-xs"
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => {
-                  const el = textarea.current;
-                  const next = insertMentionAtCursor(
-                    input,
-                    agent.name,
-                    el?.selectionStart ?? input.length,
-                    el?.selectionEnd ?? input.length,
-                    true,
-                  );
-                  setInput(next.text);
-                  queueMicrotask(() => {
-                    textarea.current?.focus();
-                    textarea.current?.setSelectionRange(next.cursor, next.cursor);
-                  });
-                }}
-              >
-                @{agent.name}
-              </Button>
-            ))}
-          </div>
-        )}
-
-        <div className="studio-composer-box">
-          <textarea
-            ref={textarea}
-            className="block min-h-[60px] w-full min-w-0 resize-none rounded-t-[11px] bg-transparent px-3.5 pt-3 pb-2.5 text-sm leading-5 text-ink outline-none placeholder:text-ink-muted focus:outline-none focus-visible:outline-none disabled:cursor-not-allowed disabled:text-ink-muted"
-            rows={2}
-            aria-label="消息内容"
-            placeholder="给组长下发任务，或输入 @成员 直接点名"
-            value={input}
-            disabled={!folderExists}
-            onChange={(event) => setInput(event.target.value)}
-            onKeyDown={(event) => {
-              if (
-                shouldSendOnEnter({
-                  key: event.key,
-                  shiftKey: event.shiftKey,
-                  isComposing: event.nativeEvent.isComposing,
-                  keyCode: event.nativeEvent.keyCode,
-                })
-              ) {
-                event.preventDefault();
-                void send();
-              }
-            }}
-          />
-
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line/70 px-3 py-2">
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-ink-muted">
-              <span>
-                <kbd className="rounded border border-line-strong bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] text-ink-secondary">
-                  Enter
-                </kbd>{" "}
-                发送<span className="hidden xl:inline"> · Shift+Enter 换行</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <Switch
-                  checked={allowElevated}
-                  disabled={!folderExists}
-                  label="受阻时自动提权"
-                  onChange={(next) => void toggleElevation(next)}
-                />
-                <span>受阻时自动提权</span>
-                <Tips label="关于受阻时自动提权">
-                  <p>执行模式自动运行工具，写入范围取决于 CLI 配置，可能超出项目目录。</p>
-                  <p className="mt-1">
-                    开启自动提权后，受阻任务会切换最高权限重跑，且同指令内该成员后续任务与返工继续沿用最高权限，指令结束后恢复原档位；开关仅在新建指令时快照生效。
-                  </p>
-                </Tips>
-              </span>
-              <GoalModeSwitch projectId={projectId} disabled={!folderExists} />
-            </div>
-
-            <div className="flex shrink-0 items-center gap-2">
-              <Button
-                variant="danger"
-                className="min-h-8 px-3 py-1 text-xs"
-                disabled={!canStop}
-                onClick={stop}
-              >
-                {stopping ? "正在停止…" : "停止"}
-              </Button>
-              <Button variant="primary" className="min-h-8 px-3.5 py-1 text-xs" disabled={!canSend(state)} onClick={send}>
-                发送指令<Icon name="arrow" width="14" height="14" />
-              </Button>
-            </div>
-          </div>
-        </div>
-
-        {canQueue && (
-          <p className="mt-1.5 px-1 text-[11px] text-ink-muted">
-            团队运行中发送的补充或点名会进入队列，在当前回合或讨论轮结束后处理
-          </p>
-        )}
-      </div>
+      {isWaitingUser ? (
+        <WaitingComposerFold key={instruction?.id ?? "waiting"} renderComposer={renderComposer} />
+      ) : (
+        renderComposer()
+      )}
     </section>
   );
 }
