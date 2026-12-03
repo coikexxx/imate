@@ -47,7 +47,8 @@ export const api = {
   listenAssistantEvent: (receive: (payload: AssistantDelta) => void) =>
     listen<AssistantDelta>("assistant:delta", (event) => receive(event.payload)),
   listClis: () => invoke<CliInfo[]>("list_clis"),
-  listCliConfigs: () => invoke<CliConfig[]>("list_cli_configs"),
+  listCliConfigs: (forceRefresh = false) =>
+    invoke<CliConfig[]>("list_cli_configs", forceRefresh ? { forceRefresh: true } : {}),
   saveCliConfig: (id: string, config: CliConfigInput) => invoke<CliConfig>("save_cli_config", { id, config }),
   listCliModels: (id: string, fromProvider = false) => invoke<CliModelCatalog>("list_cli_models", { id, fromProvider }),
   listMessages: (projectId: string, beforeId: number | null = null, limit = 50) =>

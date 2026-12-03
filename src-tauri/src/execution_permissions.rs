@@ -5,13 +5,13 @@ use serde::Serialize;
 use crate::adapters::RunMode;
 use crate::error::{AppError, AppResult};
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct PermissionOption {
     pub id: &'static str,
     pub label: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionProfile {
     pub default_execute: &'static str,

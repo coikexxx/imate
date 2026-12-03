@@ -92,10 +92,19 @@ export default function Project() {
     api.getProject(id)
       .then((next) => { if (!disposed) setDetail(next); })
       .catch((e) => { if (!disposed) setError(String(e)); });
-    api.listClis().then((list) => { if (!disposed) setClis(list); });
-    api.listCliConfigs()
-      .then((configs) => { if (!disposed) setClosedClis(closedCliIds(configs)); })
-      .catch(() => { if (!disposed) setClosedClis(new Set()); });
+    api
+      .listCliConfigs()
+      .then((configs) => {
+        if (disposed) return;
+        setClis(configs.filter((c) => c.supported));
+        setClosedClis(closedCliIds(configs));
+      })
+      .catch(() => {
+        if (!disposed) setClosedClis(new Set());
+        api.listClis().then((list) => {
+          if (!disposed) setClis(list);
+        });
+      });
     api.listPersonaTemplates().then((list) => { if (!disposed) setTemplates(list); });
     return () => {
       disposed = true;
@@ -103,6 +112,7 @@ export default function Project() {
   }, [id]);
 
   useEffect(() => {
+    if (!detail?.project.folderPath) return;
     let disposed = false;
     api
       .watchProject(id)

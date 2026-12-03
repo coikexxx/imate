@@ -37,6 +37,12 @@ pub fn run() {
             let conn = store::open(&data_dir.join("imates.db"))?;
             cli_config::load_path_overrides(&conn);
             app.manage(commands::AppState::new(conn, data_dir)?);
+            // 启动后异步并行预热本机 CLI 版本快照，不阻塞首屏窗口创建。
+            let _ = std::thread::Builder::new()
+                .name("imates-cli-warmup".into())
+                .spawn(|| {
+                    let _ = cli_registry::detect_all();
+                });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

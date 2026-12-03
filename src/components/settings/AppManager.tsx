@@ -15,16 +15,16 @@ export function AppManager() {
   const [openId, setOpenId] = useState<string | null>(null);
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(new Set());
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceRefresh = false) => {
     try {
-      setConfigs(await api.listCliConfigs());
+      setConfigs(await api.listCliConfigs(forceRefresh));
       setError(null);
     } catch (failure) {
       setError(String(failure));
     }
   }, []);
   useEffect(() => {
-    void load();
+    void load(false);
   }, [load]);
 
   function replace(saved: CliConfig) {
@@ -65,7 +65,7 @@ export function AppManager() {
             {error}
           </p>
         )}
-        <CliDetail config={opened} onBack={closeDetail} onSaved={replace} onRefresh={load} />
+        <CliDetail config={opened} onBack={closeDetail} onSaved={replace} onRefresh={() => load(true)} />
       </>
     );
   }

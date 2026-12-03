@@ -108,11 +108,13 @@ export default function ProjectWizard() {
     Promise.all([
       api.listRuleTemplates(),
       api.listPersonaTemplates(),
-      api.listClis(),
-      // 应用管理里关闭的 CLI 不能当助理；读不到时当作没有关闭的
-      api.listCliConfigs().catch(() => []),
+      // 单次读取应用配置即可同时获得已接入 CLI 列表、执行权限与关闭状态；失败时回退 listClis
+      api
+        .listCliConfigs()
+        .then((configs) => ({ cliList: configs.filter((c) => c.supported) as CliInfo[], configs }))
+        .catch(async () => ({ cliList: await api.listClis(), configs: [] as Awaited<ReturnType<typeof api.listCliConfigs>> })),
     ])
-      .then(([ruleTpls, personaTpls, cliList, configs]) => {
+      .then(([ruleTpls, personaTpls, { cliList, configs }]) => {
         if (disposed) return;
         const closed = closedCliIds(configs);
         setRuleTemplates(ruleTpls);

@@ -344,6 +344,8 @@ pub struct CliConfigView {
     pub default_model: Option<String>,
     /// `auto` 自动读取，`builtin` 内置候选加手填，`none` 暂不支持。
     pub models_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_permissions: Option<&'static crate::execution_permissions::PermissionProfile>,
 }
 
 fn view(info: cli_registry::CliInfo, config: CliConfig) -> CliConfigView {
@@ -352,10 +354,12 @@ fn view(info: cli_registry::CliInfo, config: CliConfig) -> CliConfigView {
         "claude" | "codex" => "builtin",
         _ => "none",
     };
+    let execution_permissions = crate::execution_permissions::profile(&info.id);
     CliConfigView {
         id: info.id, label: info.label, installed: info.installed, supported: info.supported, path: info.path, version: info.version,
         enabled: config.enabled, custom_path: config.custom_path, models: config.models, default_model: config.default_model,
         models_source: models_source.into(),
+        execution_permissions,
     }
 }
 
@@ -377,13 +381,21 @@ pub fn placeholder_views() -> Vec<CliConfigView> {
     PLACEHOLDER_CLIS.iter().map(|(id, label)| CliConfigView {
         id: (*id).into(), label: (*label).into(), installed: false, supported: false, path: None, version: None,
         enabled: false, custom_path: None, models: vec![], default_model: None, models_source: "none".into(),
+        execution_permissions: None,
     }).collect()
 }
 
 /// 探测要逐个启动 CLI 取版本号，放到后台线程。已接入的在前，暂未支持的占位排在最后。
 #[tauri::command(async)]
-pub fn list_cli_configs(state: tauri::State<'_, crate::commands::AppState>) -> AppResult<Vec<CliConfigView>> {
-    let infos = cli_registry::detect_all();
+pub fn list_cli_configs(
+    state: tauri::State<'_, crate::commands::AppState>,
+    force_refresh: Option<bool>,
+) -> AppResult<Vec<CliConfigView>> {
+    let infos = if force_refresh == Some(true) {
+        cli_registry::detect_all_fresh()
+    } else {
+        cli_registry::detect_all()
+    };
     let conn = state.db_lock()?;
     let mut views = infos.into_iter().map(|info| { let config = load(&conn, &info.id)?; Ok(view(info, config)) }).collect::<AppResult<Vec<_>>>()?;
     views.extend(placeholder_views());
