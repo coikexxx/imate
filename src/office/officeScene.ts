@@ -172,18 +172,19 @@ export function stepActor(actor: OfficeActor, deltaSeconds: number, motion: bool
     actor.idleSeconds = 0;
     return;
   }
-  const dt = Math.min(0.1, Math.max(0, deltaSeconds));
+  const rawDt = Math.max(0, Number.isFinite(deltaSeconds) ? deltaSeconds : 0);
   if (actor.path.length === 0) {
     if (actor.status === "idle") {
-      actor.idleSeconds += dt;
+      actor.idleSeconds += Math.min(30, rawDt);
       // 八个休息点一人一个，前四位在咖啡图书角、后四位在露台花园。
       const rest = REST_SEATS[actor.seatIndex];
-      if (rest && actor.idleSeconds > 8 + (hashOf(actor.id) % 10)) {
+      if (rest && actor.idleSeconds > idleWanderThreshold(actor.id)) {
         routeActor(actor, actor.destination === "desk" ? rest : actor.home, actor.destination === "desk" ? "rest" : "desk");
       }
     }
     return;
   }
+  const dt = Math.min(0.1, rawDt);
   let distance = dt * 80;
   while (distance > 0 && actor.path.length > 0) {
     const next = actor.path[0];
@@ -212,6 +213,46 @@ export function stepActor(actor: OfficeActor, deltaSeconds: number, motion: bool
           ? MEETING_SEATS[actor.seatIndex].facing
           : REST_SEATS[actor.seatIndex].facing;
   }
+}
+
+function idleWanderThreshold(id: string): number {
+  return 8 + (hashOf(id) % 10);
+}
+
+export interface SceneSchedule {
+  mode: "static" | "raf" | "tick" | "wander";
+  delayMs: number;
+}
+
+/**
+ * 按当前角色动态决定下一帧调度方式，消除静止待命时的 60Hz rAF 空转：
+ * - 有人寻路移动：走 ~30fps rAF 插值；
+ * - 全员原地但有人 working / thinking / talking：按 250ms（4Hz）离散帧定时重绘；
+ * - 全员静止待命：零 rAF 休眠至下一次空闲散步触发时刻；
+ * - 无角色或开启减少动态效果：完全静态，仅在状态或交互变化时按需单帧重绘。
+ */
+export function computeSceneSchedule(actors: Iterable<OfficeActor>, motion: boolean): SceneSchedule {
+  if (!motion) return { mode: "static", delayMs: 0 };
+  let hasActivePose = false;
+  let minWanderSeconds = Number.POSITIVE_INFINITY;
+  for (const actor of actors) {
+    if (actor.path.length > 0) {
+      return { mode: "raf", delayMs: 33 };
+    }
+    if (actor.status === "working" || actor.status === "thinking" || actor.status === "talking") {
+      hasActivePose = true;
+    } else if (actor.status === "idle" && REST_SEATS[actor.seatIndex]) {
+      const remaining = idleWanderThreshold(actor.id) - actor.idleSeconds + 0.05;
+      if (remaining < minWanderSeconds) minWanderSeconds = remaining;
+    }
+  }
+  if (hasActivePose) {
+    return { mode: "tick", delayMs: 250 };
+  }
+  if (Number.isFinite(minWanderSeconds)) {
+    return { mode: "wander", delayMs: Math.max(250, Math.ceil(minWanderSeconds * 1000)) };
+  }
+  return { mode: "static", delayMs: 0 };
 }
 
 /** 保留既有动作帧节奏查询接口。 */

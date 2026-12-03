@@ -6,6 +6,7 @@ import {
   ROOM_HEIGHT,
   ROOM_WIDTH,
   STATUS_TEXT,
+  computeSceneSchedule,
   getOfficeViewport,
   getRegionCamera,
   stepActor,
@@ -49,6 +50,7 @@ function OfficeView({
   const hits = useRef<ActorHit[]>([]);
   const hovered = useRef<string | null>(null);
   const drag = useRef<{ pointer: number; x: number; y: number; center: Position } | null>(null);
+  const wakeRef = useRef<(() => void) | null>(null);
   const [zoom, setZoom] = useState(1);
   const [regionId, setRegionId] = useState<RegionId | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -71,48 +73,41 @@ function OfficeView({
     let height = 1;
     let pixelRatio = 1;
     let last = 0;
-    let request = 0;
+    let rafId = 0;
+    let timerId = 0;
     const actors = simulation.actors;
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const resize = () => {
-      width = Math.max(1, wrap.clientWidth);
-      height = Math.max(1, wrap.clientHeight);
-      pixelRatio = Math.min(2, window.devicePixelRatio || 1);
-      node.width = Math.round(width * pixelRatio);
-      node.height = Math.round(height * pixelRatio);
-    };
-    const observer = new ResizeObserver(resize);
-    observer.observe(wrap);
-    resize();
-    setLoading(true);
-    setError(false);
-    loadOfficeSceneAssets()
-      .then((loaded) => {
-        if (disposed) return;
-        assets = loaded;
-        setLoading(false);
-      })
-      .catch(() => {
-        if (!disposed) {
-          setLoading(false);
-          setError(true);
-        }
-      });
 
-    const draw = (now: number) => {
-      request = window.requestAnimationFrame(draw);
-      if (!assets || latest.current.paused || document.hidden) {
+    const cancelScheduled = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (timerId) {
+        window.clearTimeout(timerId);
+        timerId = 0;
+      }
+    };
+
+    const renderNow = (now: number, throttle30Fps: boolean) => {
+      rafId = 0;
+      timerId = 0;
+      if (disposed || !assets || latest.current.paused || document.hidden) {
         last = now;
+        cancelScheduled();
         return;
       }
-      if (last && now - last < 1000 / 30) return;
+      if (throttle30Fps && last && now - last < 1000 / 30) {
+        rafId = window.requestAnimationFrame((ts) => renderNow(ts, true));
+        return;
+      }
       const nextRatio = Math.min(2, window.devicePixelRatio || 1);
-      if (nextRatio !== pixelRatio) resize();
-      const delta = last ? Math.min(0.1, (now - last) / 1000) : 0;
+      if (nextRatio !== pixelRatio) resizeOnly();
+      const rawDelta = last ? Math.max(0, (now - last) / 1000) : 0;
       last = now;
-      simulation.elapsed += delta;
+      simulation.elapsed += Math.min(0.25, rawDelta);
       syncActors(actors, latest.current.agents, latest.current.statuses);
-      for (const actor of actors.values()) stepActor(actor, delta, !reduced.matches);
+      for (const actor of actors.values()) stepActor(actor, rawDelta, !reduced.matches);
       const viewport = getOfficeViewport(width, height, camera.current.zoom, camera.current.center);
       camera.current.center = viewport.center;
       hits.current = drawOfficeScene(ctx, {
@@ -127,14 +122,67 @@ function OfficeView({
         hoveredId: hovered.current,
         motion: !reduced.matches,
       });
+
+      const plan = computeSceneSchedule(actors.values(), !reduced.matches);
+      if (plan.mode === "raf") {
+        rafId = window.requestAnimationFrame((ts) => renderNow(ts, true));
+      } else if (plan.mode === "tick" || plan.mode === "wander") {
+        timerId = window.setTimeout(() => renderNow(performance.now(), false), plan.delayMs);
+      }
     };
-    request = window.requestAnimationFrame(draw);
+
+    const wake = () => {
+      if (disposed || !assets || latest.current.paused || document.hidden) return;
+      cancelScheduled();
+      rafId = window.requestAnimationFrame((ts) => renderNow(ts, false));
+    };
+    wakeRef.current = wake;
+
+    const resizeOnly = () => {
+      width = Math.max(1, wrap.clientWidth);
+      height = Math.max(1, wrap.clientHeight);
+      pixelRatio = Math.min(2, window.devicePixelRatio || 1);
+      node.width = Math.round(width * pixelRatio);
+      node.height = Math.round(height * pixelRatio);
+    };
+    const resize = () => {
+      resizeOnly();
+      wake();
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(wrap);
+    resizeOnly();
+    document.addEventListener("visibilitychange", wake);
+    reduced.addEventListener("change", wake);
+    setLoading(true);
+    setError(false);
+    loadOfficeSceneAssets()
+      .then((loaded) => {
+        if (disposed) return;
+        assets = loaded;
+        setLoading(false);
+        wake();
+      })
+      .catch(() => {
+        if (!disposed) {
+          setLoading(false);
+          setError(true);
+        }
+      });
+
     return () => {
       disposed = true;
+      wakeRef.current = null;
       observer.disconnect();
-      window.cancelAnimationFrame(request);
+      document.removeEventListener("visibilitychange", wake);
+      reduced.removeEventListener("change", wake);
+      cancelScheduled();
     };
   }, [attempt, simulation]);
+
+  useEffect(() => {
+    wakeRef.current?.();
+  }, [agents, statuses, paused]);
 
   function changeZoom(next: number) {
     const value = Math.min(8, Math.max(1, next));
@@ -142,6 +190,7 @@ function OfficeView({
     if (value === 1) camera.current.center = { x: ROOM_WIDTH / 2, y: ROOM_HEIGHT / 2 };
     setZoom(value);
     setRegionId(null);
+    wakeRef.current?.();
   }
 
   function focusRegion(region: OfficeRegion) {
@@ -150,6 +199,7 @@ function OfficeView({
     camera.current = next;
     setZoom(next.zoom);
     setRegionId(region.id);
+    wakeRef.current?.();
   }
 
   function move(event: PointerEvent<HTMLCanvasElement>) {
@@ -162,12 +212,17 @@ function OfficeView({
         x: drag.current.center.x - (event.clientX - drag.current.x) / view.scale,
         y: drag.current.center.y - (event.clientY - drag.current.y) / view.scale,
       };
+      wakeRef.current?.();
       return;
     }
-    hovered.current =
+    const nextHover =
       [...hits.current]
         .reverse()
         .find((hit) => x >= hit.x && x <= hit.x + hit.width && y >= hit.y && y <= hit.y + hit.height)?.id ?? null;
+    if (nextHover !== hovered.current) {
+      hovered.current = nextHover;
+      wakeRef.current?.();
+    }
   }
 
   function onWheel(event: WheelEvent<HTMLCanvasElement>) {
@@ -281,7 +336,10 @@ function OfficeView({
             drag.current = null;
           }}
           onPointerLeave={() => {
-            hovered.current = null;
+            if (hovered.current !== null) {
+              hovered.current = null;
+              wakeRef.current?.();
+            }
           }}
         />
         {loading && (

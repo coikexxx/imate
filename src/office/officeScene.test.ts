@@ -5,6 +5,7 @@ import {
   ROOM_WIDTH,
   WORK_SEATS,
   cellPoint,
+  computeSceneSchedule,
   createActor,
   findRoomPath,
   getOfficeViewport,
@@ -183,5 +184,23 @@ describe("等轴测沙盘相机", () => {
         expect(view.offsetY + bottom * view.scale).toBeLessThanOrEqual(height + 1);
       }
     }
+  });
+
+  it("按角色状态决定帧调度：全员静止待命零rAF休眠、工位工作按250ms离散帧、移动中才开rAF", () => {
+    expect(computeSceneSchedule([], true)).toEqual({ mode: "static", delayMs: 0 });
+
+    const idleActor = createActor("leader", 0);
+    const idlePlan = computeSceneSchedule([idleActor], true);
+    expect(idlePlan.mode).toBe("wander");
+    expect(idlePlan.delayMs).toBeGreaterThanOrEqual(8000);
+    expect(computeSceneSchedule([idleActor], false)).toEqual({ mode: "static", delayMs: 0 });
+
+    const workingActor = createActor("dev", 1);
+    workingActor.status = "working";
+    expect(computeSceneSchedule([idleActor, workingActor], true)).toEqual({ mode: "tick", delayMs: 250 });
+
+    const walkingActor = createActor("walker", 2);
+    walkingActor.path = [{ col: 10, row: 10 }];
+    expect(computeSceneSchedule([workingActor, walkingActor], true)).toEqual({ mode: "raf", delayMs: 33 });
   });
 });
