@@ -1,4 +1,4 @@
-import { Fragment, useState } from "react";
+import { Fragment, memo, useState } from "react";
 import {
   parseInline,
   parseMarkdownBlocks,
@@ -158,7 +158,7 @@ function CodeFenceBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-export function MessageContent({ text, folderPath, basePath, onOpenFile }: Props) {
+export const MessageContent = memo(function MessageContent({ text, folderPath, basePath, onOpenFile }: Props) {
   const normalized = formatWorkspacePaths(text, folderPath);
   const blocks = parseMarkdownBlocks(normalized);
 
@@ -230,4 +230,4 @@ export function MessageContent({ text, folderPath, basePath, onOpenFile }: Props
       })}
     </div>
   );
-}
+});

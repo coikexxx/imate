@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { describeLiveRun, formatElapsed, type LiveRunActivity } from "../../lib/liveActivity";
 import { shirtColor } from "../../office/layout";
 import type { Agent } from "../../types";
@@ -9,7 +9,7 @@ interface Props {
 }
 
 /** 实时执行动态卡：展示正在运行成员的阶段、脱敏当前动作、最近微轨迹与秒表耗时；结束后自动收起。 */
-export function LiveActivityStrip({ activities, agents }: Props) {
+export const LiveActivityStrip = memo(function LiveActivityStrip({ activities, agents }: Props) {
   const [now, setNow] = useState(() => Date.now());
   const activeCount = activities.length;
 
@@ -56,4 +56,4 @@ export function LiveActivityStrip({ activities, agents }: Props) {
       })}
     </section>
   );
-}
+});
