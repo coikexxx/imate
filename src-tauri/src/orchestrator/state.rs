@@ -548,6 +548,9 @@ pub(super) fn insert_run_full(
     } else {
         crate::store::runs::resumable_session(conn, agent, mode)?
     };
+    let current_roster_ver = agents::list(conn, &agent.project_id)
+        .map(|list| roster_version(&list))
+        .unwrap_or_default();
     // 不记录提示词本身，只记录回合结束时要用的事实快照。
     let command = serde_json::json!({
         "source": "orchestrator",
@@ -558,34 +561,60 @@ pub(super) fn insert_run_full(
         "protocolRetry": protocol_retry,
         "isolatedSession": isolated_session,
         "rulesVersion": rules_version,
+        "rosterVersion": current_roster_ver,
     }).to_string();
     conn.execute(
-        "INSERT INTO runs (id, agent_id, mode, command, session_id, started_at, status, instruction_id, task_id, elevated) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, ?8, ?9)",
-        params![id, agent.id, mode, command, resumed_session, now_ms(), instruction_id, task_id, elevated],
+        "INSERT INTO runs (id, agent_id, project_id, agent_name, agent_cli, mode, command, session_id, started_at, status, instruction_id, task_id, elevated) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'running', ?10, ?11, ?12)",
+        params![
+            id,
+            agent.id,
+            agent.project_id,
+            agent.name,
+            agent.cli,
+            mode,
+            command,
+            resumable_or_none(resumed_session),
+            now_ms(),
+            instruction_id,
+            task_id,
+            elevated
+        ],
     )?;
     Ok(id)
 }
 
-pub(super) fn delivered_rules_version(
+fn resumable_or_none(resumed: Option<&str>) -> Option<&str> {
+    resumed
+}
+
+pub(super) fn delivered_session_versions(
     conn: &Connection,
     agent_id: &str,
     session_id: &str,
-) -> AppResult<Option<String>> {
+) -> AppResult<(Option<String>, Option<String>)> {
     let mut stmt = conn.prepare(
         "SELECT command FROM runs \
          WHERE agent_id = ?1 AND session_id = ?2 AND status = 'ok' \
          ORDER BY started_at DESC, rowid DESC",
     )?;
     let rows = stmt.query_map(params![agent_id, session_id], |row| row.get::<_, Option<String>>(0))?;
+    let mut rules_ver = None;
+    let mut roster_ver = None;
     for row in rows {
         let Some(raw) = row? else { continue };
         let Ok(facts) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
-        if let Some(version) = facts["rulesVersion"].as_str().filter(|v| !v.is_empty()) {
-            return Ok(Some(version.to_string()));
+        if rules_ver.is_none() {
+            rules_ver = facts["rulesVersion"].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+        }
+        if roster_ver.is_none() {
+            roster_ver = facts["rosterVersion"].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+        }
+        if rules_ver.is_some() && roster_ver.is_some() {
+            break;
         }
     }
-    Ok(None)
+    Ok((rules_ver, roster_ver))
 }
 
 pub(super) fn finish_run(conn: &Connection, run_id: &str, outcome: &RunOutcome, status: &str) -> AppResult<()> {

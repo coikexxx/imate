@@ -49,10 +49,17 @@ pub fn insert_running(
     session_id: Option<&str>,
 ) -> AppResult<Run> {
     let id = new_id();
+    let agent_meta = agent_id
+        .and_then(|aid| super::agents::get(conn, aid).ok())
+        .map(|a| (a.project_id, a.name, a.cli));
+    let (project_id, agent_name, agent_cli) = match &agent_meta {
+        Some((pid, name, cli)) => (Some(pid.as_str()), Some(name.as_str()), Some(cli.as_str())),
+        None => (None, None, None),
+    };
     conn.execute(
-        "INSERT INTO runs (id, agent_id, mode, command, session_id, started_at, status) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running')",
-        params![id, agent_id, mode, command, session_id, now_ms()],
+        "INSERT INTO runs (id, agent_id, project_id, agent_name, agent_cli, mode, command, session_id, started_at, status) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'running')",
+        params![id, agent_id, project_id, agent_name, agent_cli, mode, command, session_id, now_ms()],
     )?;
     get(conn, &id)
 }
@@ -339,9 +346,46 @@ pub fn project_usage(conn: &Connection, project_id: &str) -> AppResult<ProjectUs
         total.add(&status, usage.as_ref());
     }
 
+    // 已被移除的成员历史运行记录（agent_id 置空，但保留了 project_id 与 agent_name/agent_cli 快照）：
+    // 继续计入项目总账并附在成员明细末尾，杜绝删人抹账。
+    let mut removed_stmt = conn.prepare(
+        "SELECT COALESCE(agent_name, '已移除成员'), COALESCE(agent_cli, 'unknown'), status, usage_json \
+         FROM runs \
+         WHERE agent_id IS NULL AND agent_name IS NOT NULL AND project_id = ?1 AND status != 'running' \
+         ORDER BY started_at, rowid",
+    )?;
+    let removed_rows = removed_stmt.query_map([project_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    for row in removed_rows {
+        let (name, cli, status, usage_json) = row?;
+        let key_id = format!("removed:{name}:{cli}");
+        let display_name = format!("{name}（已移除）");
+        let pos = if let Some(idx) = members.iter().position(|m| m.agent_id == key_id) {
+            idx
+        } else {
+            members.push(MemberUsage {
+                agent_id: key_id,
+                name: display_name,
+                cli,
+                is_leader: false,
+                summary: UsageSummary::default(),
+            });
+            members.len() - 1
+        };
+        let usage = usage_json.as_deref().and_then(|raw| serde_json::from_str::<Usage>(raw).ok());
+        members[pos].summary.add(&status, usage.as_ref());
+        total.add(&status, usage.as_ref());
+    }
+
     let mut draft_stmt = conn.prepare(
         "SELECT status, usage_json FROM runs \
-         WHERE agent_id IS NULL AND status != 'running' \
+         WHERE agent_id IS NULL AND agent_name IS NULL AND status != 'running' \
            AND (project_id = ?1 OR (project_id IS NULL AND draft_folder IS NOT NULL AND (draft_folder = ?2 OR draft_folder = ?3))) \
          ORDER BY started_at, rowid",
     )?;
@@ -619,5 +663,21 @@ mod tests {
         let second_usage = project_usage(&conn, &second).unwrap();
         assert_eq!(second_usage.assistant, None);
         assert_eq!(second_usage.total.runs, 0);
+    }
+
+    #[test]
+    fn deleting_member_preserves_historical_project_spend_and_lists_removed_member() {
+        let conn = open_in_memory().unwrap();
+        let (proj, members) = team(&conn, "防抹账测试", &["组长", "临时外包"]);
+        finished(&conn, Some(&members[0]), "ok", Some(r#"{"inputTokens":100,"outputTokens":20,"costUsd":0.25}"#));
+        finished(&conn, Some(&members[1]), "ok", Some(r#"{"inputTokens":800,"outputTokens":90,"costUsd":1.75}"#));
+
+        agents::delete(&conn, &members[1]).unwrap();
+
+        let usage = project_usage(&conn, &proj).unwrap();
+        assert_eq!(usage.total.runs, 2, "删除成员后历史运行记录不得级联消失");
+        assert_eq!(usage.total.input_tokens, UsageTotal { total: 900, reported: 2 });
+        assert!((usage.total.cost_usd.total - 2.0).abs() < 1e-9);
+        assert!(usage.members.iter().any(|m| m.name.contains("临时外包") && m.name.contains("已移除")));
     }
 }

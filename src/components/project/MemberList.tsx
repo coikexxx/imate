@@ -1,4 +1,5 @@
 import { isReadonlyPermission } from "../../lib/instructionActions";
+import { formatCompactTokens } from "../../lib/usage";
 import { MAX_AGENTS } from "../../lib/wizard";
 import { shirtColor } from "../../office/layout";
 import type { Agent, AgentStatus, CliInfo } from "../../types";
@@ -68,6 +69,9 @@ export function MemberList({ agents, clis, onAdd, onEdit, statuses = {}, onMenti
                   </span>
                   <span className="mt-0.5 block truncate text-[11px] text-ink-muted">
                     {agent.isLeader && agent.role === "组长" ? labelOf(agent.cli) : `${agent.role} · ${labelOf(agent.cli)}`}
+                    {formatCompactTokens(agent.sessionContextTokens)
+                      ? ` · 上下文 ${formatCompactTokens(agent.sessionContextTokens)}`
+                      : ""}
                   </span>
                 </span>
               </button>

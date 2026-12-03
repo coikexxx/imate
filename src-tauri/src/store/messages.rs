@@ -232,8 +232,11 @@ mod tests {
                 assert_eq!(json["modelInfo"]["runStatus"], status);
             }
         }
-        // 删除成员会级联删除运行，消息仍可读；没有运行状态时保持未知。
+        // 迁移 v10 起删除成员不再级联抹除历史运行记录，消息与运行模型状态均保留；仅当运行记录本身不存在时保持未知。
         conn.execute("DELETE FROM agents WHERE id=?1", [&agent_id]).unwrap();
+        let kept = serde_json::to_value(get(&conn, message.id).unwrap()).unwrap();
+        assert_eq!(kept["modelInfo"]["runStatus"], "interrupted");
+        conn.execute("DELETE FROM runs WHERE id=?1", [&run.id]).unwrap();
         let json = serde_json::to_value(get(&conn, message.id).unwrap()).unwrap();
         assert_eq!(json["modelInfo"]["runStatus"], serde_json::Value::Null);
     }

@@ -70,3 +70,16 @@ pub fn delete_agent(state: State<'_, AppState>, id: String) -> AppResult<()> {
     Ok(())
 }
 
+#[tauri::command]
+pub fn reset_agent_session(state: State<'_, AppState>, id: String) -> AppResult<Agent> {
+    let runtime = state.runtime_lock()?;
+    let conn = lock(&state)?;
+    let existing = agents::get(&conn, &id)?;
+    runtime.ensure_project_idle(&existing.project_id)?;
+    let tx = conn.unchecked_transaction()?;
+    agents::set_session(&tx, &id, None)?;
+    projects::touch(&tx, &existing.project_id)?;
+    tx.commit()?;
+    agents::get(&conn, &id)
+}
+

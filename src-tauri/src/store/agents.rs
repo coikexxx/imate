@@ -30,6 +30,8 @@ pub struct Agent {
     pub last_seen_message_id: Option<i64>,
     pub seat_index: i64,
     pub created_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_context_tokens: Option<u64>,
 }
 
 /// 新建和编辑成员共用的输入。
@@ -68,7 +70,32 @@ fn from_row(row: &Row) -> rusqlite::Result<Agent> {
         created_at: row.get(12)?,
         reasoning_effort: row.get(13)?,
         execution_permission: row.get(14)?,
+        session_context_tokens: None,
     })
+}
+
+fn compute_session_context_tokens(conn: &Connection, agent_id: &str, session_id: Option<&str>) -> Option<u64> {
+    let sid = session_id?.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT usage_json FROM runs WHERE agent_id = ?1 AND session_id = ?2 AND usage_json IS NOT NULL \
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            params![agent_id, sid],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    let val = serde_json::from_str::<serde_json::Value>(raw.as_deref()?).ok()?;
+    let input = val.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let cache_read = val.get("cacheReadInputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let cache_create = val.get("cacheCreationInputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    let sum = input.saturating_add(cache_read).saturating_add(cache_create);
+    (sum > 0).then_some(sum)
 }
 
 /// 校验并整理输入，返回（名字，角色，模型，推理强度）。
@@ -99,13 +126,16 @@ fn normalize(input: &NewAgent) -> AppResult<(&str, &str, Option<&str>, Option<St
 }
 
 pub fn get(conn: &Connection, id: &str) -> AppResult<Agent> {
-    conn.query_row(
-        &format!("SELECT {COLUMNS} FROM agents WHERE id = ?1"),
-        [id],
-        from_row,
-    )
-    .optional()?
-    .ok_or_else(|| AppError::NotFound(format!("成员 {id}")))
+    let mut agent = conn
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM agents WHERE id = ?1"),
+            [id],
+            from_row,
+        )
+        .optional()?
+        .ok_or_else(|| AppError::NotFound(format!("成员 {id}")))?;
+    agent.session_context_tokens = compute_session_context_tokens(conn, &agent.id, agent.session_id.as_deref());
+    Ok(agent)
 }
 
 pub fn list(conn: &Connection, project_id: &str) -> AppResult<Vec<Agent>> {
@@ -115,7 +145,9 @@ pub fn list(conn: &Connection, project_id: &str) -> AppResult<Vec<Agent>> {
     let rows = stmt.query_map([project_id], from_row)?;
     let mut agents = Vec::new();
     for row in rows {
-        agents.push(row?);
+        let mut agent = row?;
+        agent.session_context_tokens = compute_session_context_tokens(conn, &agent.id, agent.session_id.as_deref());
+        agents.push(agent);
     }
     Ok(agents)
 }
@@ -267,6 +299,11 @@ pub fn delete(conn: &Connection, id: &str) -> AppResult<()> {
             "不能删除组长；请先把另一位成员设为组长".into(),
         ));
     }
+    conn.execute(
+        "UPDATE runs SET project_id = COALESCE(project_id, ?1), agent_name = COALESCE(agent_name, ?2), agent_cli = COALESCE(agent_cli, ?3) \
+         WHERE agent_id = ?4",
+        params![agent.project_id, agent.name, agent.cli, id],
+    )?;
     conn.execute("DELETE FROM agents WHERE id = ?1", [id])?;
     projects::touch(conn, &agent.project_id)?;
     Ok(())

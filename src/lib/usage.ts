@@ -1,7 +1,7 @@
 import type { ProjectUsage, UsageSummary, UsageTotal } from "../types";
 
-/** 用量区域的口径说明，与后端 `UsageSummary` 的注释一致。 */
-export const USAGE_NOTE = "只汇总 CLI 回报并保存在回合记录里的用量，不读 CLI 日志；输入、缓存读取、缓存写入分列，不重复计入。不设费用硬上限，也不按 token 估算未报告的费用。";
+/** 用量区域的口径说明，与后端 `UsageSummary` 及可选单指令费用熔断护栏一致。 */
+export const USAGE_NOTE = "只汇总 CLI 回报并保存在回合记录里的用量（含已移除成员与内置助理），不读 CLI 日志；输入、缓存读取、缓存写入分列，不重复计入。可在运行设置配置可选的单条指令已报告费用熔断上限，不按 token 估算未报告的费用。";
 
 export interface UsageField { key: keyof Omit<UsageSummary, "runs" | "okRuns" | "usageRuns">; label: string; kind: "tokens" | "usd" }
 
@@ -15,6 +15,13 @@ export const USAGE_FIELDS: UsageField[] = [
 
 export function formatTokens(value: number): string {
   return Math.round(value).toLocaleString("en-US");
+}
+
+export function formatCompactTokens(value: number | null | undefined): string | null {
+  if (value == null || !Number.isFinite(value) || value <= 0) return null;
+  if (value >= 1_000_000) return `${(Math.round(value / 100_000) / 10).toFixed(1)}M`;
+  if (value >= 1_000) return `${(Math.round(value / 100) / 10).toFixed(1)}k`;
+  return `${Math.round(value)}`;
 }
 
 /** 美元金额：至少两位小数，小于一分钱时保留到第二位有效数字，便于看清小额费用。 */

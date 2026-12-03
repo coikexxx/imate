@@ -142,6 +142,53 @@ CREATE INDEX IF NOT EXISTS runs_by_project ON runs(project_id);
 CREATE INDEX IF NOT EXISTS runs_by_draft_folder ON runs(draft_folder);
 CREATE INDEX IF NOT EXISTS tasks_by_instruction_order ON tasks(instruction_id, order_index);
 CREATE INDEX IF NOT EXISTS instructions_by_project_created ON instructions(project_id, created_at DESC);
+"#, r#"
+CREATE TABLE runs_v10 (
+    id                 TEXT PRIMARY KEY,
+    agent_id           TEXT REFERENCES agents(id) ON DELETE SET NULL,
+    mode               TEXT NOT NULL,
+    command            TEXT NOT NULL,
+    session_id         TEXT,
+    started_at         INTEGER NOT NULL,
+    ended_at           INTEGER,
+    exit_code          INTEGER,
+    status             TEXT NOT NULL DEFAULT 'running',
+    usage_json         TEXT,
+    error              TEXT,
+    instruction_id     TEXT REFERENCES instructions(id) ON DELETE SET NULL,
+    task_id            TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    requested_model    TEXT,
+    reported_model     TEXT,
+    elevated           INTEGER NOT NULL DEFAULT 0,
+    project_id         TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    draft_folder       TEXT,
+    assistant_cli      TEXT,
+    agent_name         TEXT,
+    agent_cli          TEXT
+);
+
+INSERT INTO runs_v10 (
+    id, agent_id, mode, command, session_id, started_at, ended_at, exit_code, status, usage_json, error,
+    instruction_id, task_id, requested_model, reported_model, elevated,
+    project_id, draft_folder, assistant_cli, agent_name, agent_cli
+)
+SELECT
+    r.id, r.agent_id, r.mode, r.command, r.session_id, r.started_at, r.ended_at, r.exit_code, r.status, r.usage_json, r.error,
+    r.instruction_id, r.task_id, r.requested_model, r.reported_model, COALESCE(r.elevated, 0),
+    COALESCE(r.project_id, (SELECT a.project_id FROM agents a WHERE a.id = r.agent_id)),
+    r.draft_folder,
+    r.assistant_cli,
+    (SELECT a.name FROM agents a WHERE a.id = r.agent_id),
+    (SELECT a.cli FROM agents a WHERE a.id = r.agent_id)
+FROM runs r;
+
+DROP TABLE runs;
+ALTER TABLE runs_v10 RENAME TO runs;
+
+CREATE INDEX IF NOT EXISTS runs_by_instruction_status ON runs(instruction_id, status);
+CREATE INDEX IF NOT EXISTS runs_by_agent_started ON runs(agent_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS runs_by_project ON runs(project_id);
+CREATE INDEX IF NOT EXISTS runs_by_draft_folder ON runs(draft_folder);
 "#];
 
 /// 把数据库升级到最新版本。版本号记在 `PRAGMA user_version`。

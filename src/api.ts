@@ -83,6 +83,7 @@ export const api = {
     invoke<Agent>("create_agent", { projectId, input }),
   updateAgent: (id: string, input: AgentInput) => invoke<Agent>("update_agent", { id, input }),
   deleteAgent: (id: string) => invoke<void>("delete_agent", { id }),
+  resetAgentSession: (id: string) => invoke<Agent>("reset_agent_session", { id }),
 
   listRules: (projectId: string) => invoke<RuleDoc[]>("list_rules", { projectId }),
   saveRule: (projectId: string, filename: string, content: string) =>

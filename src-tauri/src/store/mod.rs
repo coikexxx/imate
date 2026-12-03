@@ -77,8 +77,8 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        // 迁移 9 新增热路径覆盖索引。重复执行迁移后仍应是版本 9。
-        assert_eq!(version, 9);
+        // 迁移 10 将 runs.agent_id 改为 ON DELETE SET NULL 并快照成员信息。重复执行迁移后仍应是版本 10。
+        assert_eq!(version, 10);
     }
 
     #[test]

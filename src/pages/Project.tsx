@@ -11,6 +11,7 @@ import { Icon } from "../components/ui/Icon";
 import { Button, Modal } from "../components/ui/ui";
 import { closedCliIds } from "../lib/cliConfig";
 import { assistantAvailable } from "../lib/clis";
+import { formatCompactTokens } from "../lib/usage";
 import { projectStore } from "../stores/project";
 
 const AgentForm = lazy(() => import("../components/project/AgentForm").then((m) => ({ default: m.AgentForm })));
@@ -484,11 +485,40 @@ export default function Project() {
                 }
               />
             </Suspense>
-            {editingAgent && !editingAgent.isLeader && (
-              <div className="mt-4 border-t border-line pt-4">
-                <Button variant="danger" onClick={() => removeAgent(editingAgent)}>
-                  移除该成员
-                </Button>
+            {editingAgent && (editingAgent.sessionId || !editingAgent.isLeader) && (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+                {editingAgent.sessionId ? (
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface-subtle/60 px-3 py-2 text-xs text-ink-secondary">
+                    <span>
+                      当前活跃会话
+                      {formatCompactTokens(editingAgent.sessionContextTokens)
+                        ? ` · 最近上下文约 ${formatCompactTokens(editingAgent.sessionContextTokens)} Tokens`
+                        : " · 已建立上下文"}
+                    </span>
+                    <Button
+                      disabled={Boolean(activeRunId)}
+                      title={activeRunId ? "运行期间不可重置会话" : "归档当前 CLI 会话，下一回合自动携带恢复包轻装续接"}
+                      onClick={() => {
+                        api
+                          .resetAgentSession(editingAgent.id)
+                          .then(async (updated) => {
+                            await reload();
+                            setEditing({ kind: "edit", agent: updated });
+                          })
+                          .catch((e) => setError(String(e)));
+                      }}
+                    >
+                      重置会话
+                    </Button>
+                  </div>
+                ) : (
+                  <span />
+                )}
+                {!editingAgent.isLeader && (
+                  <Button variant="danger" onClick={() => removeAgent(editingAgent)}>
+                    移除该成员
+                  </Button>
+                )}
               </div>
             )}
           </Modal>

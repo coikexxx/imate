@@ -133,6 +133,8 @@ export interface Agent {
   lastSeenMessageId: number | null;
   seatIndex: number;
   createdAt: number;
+  /** 当前活跃会话最近一轮回报的输入侧上下文体积（input + cacheRead + cacheCreation） */
+  sessionContextTokens?: number | null;
 }
 
 /** 新建和编辑成员共用的输入 */

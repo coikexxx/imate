@@ -2380,8 +2380,14 @@ mod tests {
             1,
             "新会话首回合不应把回合约束注入两遍"
         );
-        let discuss = fence("先讨论。", r#"{"action":"discuss","to":["后端"],"topic":"精度方案"}"#);
-        apply_outcome(&conn, &triage.run_id, &ok_text(&discuss)).unwrap();
+        assert_eq!(
+            triage.prompt.matches("- 后端｜开发").count(),
+            1,
+            "新会话首回合不应把花名册注入两遍"
+        );
+        let mut discuss_ok = ok_text(&fence("先讨论。", r#"{"action":"discuss","to":["后端"],"topic":"精度方案"}"#));
+        discuss_ok.session_id = Some("leader-session".into());
+        apply_outcome(&conn, &triage.run_id, &discuss_ok).unwrap();
 
         let member_discuss = advance(&conn, &project.id).unwrap().remove(0);
         assert_eq!(
@@ -2392,13 +2398,23 @@ mod tests {
         member_ok.session_id = Some("dev-session".into());
         apply_outcome(&conn, &member_discuss.run_id, &member_ok).unwrap();
 
-        // 组长第二回合（续接同一 session，且规章版本未变）：只发版本对账说明，不再重塞整套规章正文
+        // 组长第二回合（续接同一 session，且规章与花名册版本均未变）：只发版本对账与精简协议，不再重塞整套规章与花名册正文
         let decide = advance(&conn, &project.id).unwrap().remove(0);
         assert!(
             !decide.prompt.contains("红线：严禁使用浮点数存储金额_v1"),
             "续接会话且规章未变时不应每回合重复塞入完整规章正文"
         );
         assert!(decide.prompt.contains("与本会话已加载规章一致"));
+        assert!(
+            !decide.prompt.contains("- 后端｜开发") && decide.prompt.contains("与本会话已加载花名册一致"),
+            "续接会话且花名册未变时不应重复展开成员清单：{}",
+            decide.prompt
+        );
+        assert!(
+            decide.prompt.contains("同会话精简提醒"),
+            "续接正常回合应使用精简协议提醒以降低重复 Token：{}",
+            decide.prompt
+        );
         let assign = fence(
             "定稿派工。",
             r#"{"action":"assign","decision":"使用 i64","tasks":[{"to":"后端","title":"实现扣费","detail":"写 deduct.rs"}]}"#,

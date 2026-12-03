@@ -14,6 +14,10 @@ const CONSTRAINTS: &str = "\
 严格遵循当前项目的人设角色与行业语境，不要套用与当前业务无关的全局研发流程术语；在发言与汇报中引用项目文件时只写相对路径（例如 docs/pricing.md），不要输出 file:// 或本机绝对路径。\n\
 不得修改 .imates/，尤其是 .imates/rules/；需要调整规章时在汇报中提出，由用户通过规章编辑入口处理。";
 
+const CONSTRAINTS_COMPACT: &str = "\
+# 回合约束（沿用本会话开场约定）\n\
+本次调用只作一次发言，说完即结束；以本回合要求为准；文件引用只写项目内相对路径，严禁修改 .imates/。";
+
 const PROTOCOL: &str = "\
 # 指令协议\n\
 回复末尾只能有一个闭合的 imates 代码块，之前的文字是发言。代码块内必须是合法 JSON 对象且必填 action 字段（reply / discuss / assign / rework / ask）。\n\
@@ -28,6 +32,16 @@ to 字段必须精确填写上方花名册中的成员显示名（如花名册�
 rework 可打回单个任务（task_id、feedback），也可使用 tasks: [{\"task_id\":\"...\",\"feedback\":\"...\"}] 一次并行打回多个互不冲突的任务。\n\
 replaces_task_id 只能引用本条指令内尚未被替代的 failed/cancelled 任务，同一批不能重复替代；跨指令重试请新建任务，不要填写 replaces_task_id。旧消息里的任务编号不代表本条指令的任务。\n\
 只有干预研判可以带 disposition：continue、end 或 replace。";
+
+const PROTOCOL_COMPACT: &str = "\
+# 指令协议（同会话精简提醒）\n\
+回复末尾只带一个闭合 imates JSON 代码块，必填 action（reply / discuss / ask / assign / rework）：\n\
+- reply: {\"action\":\"reply\",\"message\":\"...\"}\n\
+- discuss: {\"action\":\"discuss\",\"to\":[\"显示名\"],\"topic\":\"...\",\"mode\":\"independent|advisor|review\"}\n\
+- ask: {\"action\":\"ask\",\"question\":\"...\",\"options\":[{\"label\":\"...\",\"description\":\"...\",\"recommended\":true}]}（免确认模式禁用）\n\
+- assign: {\"action\":\"assign\",\"decision\":\"...\",\"tasks\":[{\"to\":\"精确花名册显示名\",\"title\":\"...\",\"detail\":\"...\"}]}（可选 replaces_task_id——跨指令重试请新建任务不要填，可选 deliverables）\n\
+- rework: {\"action\":\"rework\",\"task_id\":\"...\",\"feedback\":\"...\"} 或 tasks 数组批量打回\n\
+- 仅干预研判阶段允许附加 disposition（continue / end / replace）。";
 
 /// 组长或成员正在执行的阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +94,10 @@ pub struct TeamSnapshot<'a> {
     pub fresh_session: bool,
     /// 当前会话最近一次成功回合已确认接收过的规章版本；一致时续接回合不重复展开全文。
     pub delivered_rules_version: Option<&'a str>,
+    /// 当前会话最近一次成功回合已确认接收过的花名册版本；一致时续接回合不重复展开花名册与完整静态协议。
+    pub delivered_roster_version: Option<&'a str>,
+    /// 协议纠错重发回合强制附带完整指令协议说明。
+    pub force_full_protocol: bool,
     /// 为 true 表示当前 Discuss 回合由组长在验收阶段发起，用于只读交叉审校产出。
     pub peer_review: bool,
     /// 显式协作模式（`independent` / `advisor` / `review`）。
@@ -134,8 +152,15 @@ fn render(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
         } else {
             sections.push(frozen_rules(snapshot));
         }
+        if snapshot.delivered_roster_version == Some(snapshot.roster_version) {
+            sections.push(format!(
+                "# 冻结的花名册（版本 {}）\n与本会话已加载花名册一致，to 字段沿用上文成员显示名。",
+                snapshot.roster_version
+            ));
+        } else {
+            sections.push(frozen_roster(snapshot));
+        }
     }
-    sections.push(frozen_roster(snapshot));
     let unread = visible(snapshot.unread, snapshot.message_bound, &snapshot.agent.id);
     if !unread.is_empty() {
         sections.push(format!("# 自上次读取后新增的项目消息\n{}", format_messages(&unread, snapshot.roster)));
@@ -153,7 +178,8 @@ fn render(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
     }
     sections.push(stage_body(stage, snapshot)?);
     if !snapshot.fresh_session {
-        sections.push(CONSTRAINTS.to_string());
+        let compact = snapshot.delivered_roster_version.is_some() && !snapshot.force_full_protocol;
+        sections.push(if compact { CONSTRAINTS_COMPACT } else { CONSTRAINTS }.to_string());
     }
     Ok(sections.join("\n\n"))
 }
@@ -193,6 +219,14 @@ fn render_ask_resolution(ask_resolution: Option<&str>) -> String {
 fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
     let goal_hint = render_goal_lock(snapshot.goal_mode);
     let ask_note = render_ask_resolution(snapshot.ask_resolution);
+    let proto = if !snapshot.fresh_session
+        && snapshot.delivered_roster_version == Some(snapshot.roster_version)
+        && !snapshot.force_full_protocol
+    {
+        PROTOCOL_COMPACT
+    } else {
+        PROTOCOL
+    };
     let body = match stage {
         Stage::Triage => {
             let mention_hint = render_inline_mentions(snapshot.goal, snapshot.roster);
@@ -201,7 +235,7 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
 需要多视角碰撞大方案时，优先用 discuss 设 mode=\"independent\" 让多名成员盲出独立方案（系统会自动隔离你的初稿）；只需挑刺补漏时用 mode=\"advisor\"。\n\
 派工时每个任务的 detail 要写清要做什么、交付什么、怎样算完成，必要时附带 deliverables（files/requiredHeadings/criteria/checkCommand）供系统自动核验；\
 把互不冲突的不同文件任务分给不同成员并声明 deliverables.files 时，系统会自动并行执行以提速。\n\
-把活拆小：单个执行任务控制在十分钟左右，预计更久的拆成多个可独立验证的任务。快速给出简洁结论与合法指令块。\n\n{PROTOCOL}",
+把活拆小：单个执行任务控制在十分钟左右，预计更久的拆成多个可独立验证的任务。快速给出简洁结论与合法指令块。\n\n{proto}",
                 snapshot.goal.trim()
             )
         }
@@ -243,7 +277,7 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
             }
             text.push_str("\n派工时把活拆小：单个执行任务控制在十分钟左右，预计更久的拆成多个可独立验证的任务。\n");
             text.push_str("\n\n");
-            text.push_str(PROTOCOL);
+            text.push_str(proto);
             text
         }
         Stage::Execute => {
@@ -284,13 +318,13 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
             format!(
                 "# 组长验收\n对照项目规章、客观产物核验结果和各成员的边界检查。{goal_hint}{ask_note}\n{rework_rule}\n{review_discuss_rule}\n\
 状态 blocked 表示任务因权限受阻没有完成，不算完成；它需要用户授权后才能重跑。\n\
-需要新派工时同样把活拆小：单个执行任务控制在十分钟左右。\n{}\n\n{PROTOCOL}",
+需要新派工时同样把活拆小：单个执行任务控制在十分钟左右。\n{}\n\n{proto}",
                 format_tasks(snapshot.tasks)
             )
         }
         Stage::Intervention => format!(
             "# 干预研判\n{}\n本阶段只能使用 reply 加 continue、reply 加 end，或 assign 加 replace。其他组合都是协议错误。\n\
-不得清零已用的讨论轮数和总回合数。\n\n{PROTOCOL}",
+不得清零已用的讨论轮数和总回合数。\n\n{proto}",
             snapshot.intervention_note.trim()
         ),
     };
@@ -405,6 +439,8 @@ mod tests {
             decision: Some("有效决议：用手写校验"), tasks, current_task: current,
             intervention_note: "用户补充了验收标准", recovery: false, fresh_session: false,
             delivered_rules_version: None,
+            delivered_roster_version: None,
+            force_full_protocol: false,
             peer_review: false,
             collab_mode: None,
             peer_from_name: None,

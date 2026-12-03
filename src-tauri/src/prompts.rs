@@ -27,7 +27,7 @@ pub fn build_opening(project: &Project, rules: &[RuleDoc], agent: &Agent, roster
             text.push_str(&format!("\n## {}\n{}\n", rule.filename, rule.content.trim()));
         }
     }
-    text.push_str("\n# 项目花名册（仅供识别成员）\n");
+    text.push_str("\n# 项目花名册（仅供识别成员；to 字段请精确填写下列成员显示名）\n");
     for member in roster.iter().filter(|member| member.id != agent.id) {
         let location = section_body(&member.persona, "定位").unwrap_or_default();
         let boundary = section_body(&member.persona, "边界").unwrap_or_default();

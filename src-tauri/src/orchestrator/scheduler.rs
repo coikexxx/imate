@@ -511,9 +511,9 @@ pub(super) fn compose_prompt(
         crate::store::runs::resumable_session(conn, agent, mode)?
     };
     let fresh = is_independent || resumable.is_none();
-    let delivered_rules = match resumable {
-        Some(session_id) => super::state::delivered_rules_version(conn, &agent.id, session_id)?,
-        None => None,
+    let (delivered_rules, delivered_roster) = match resumable {
+        Some(session_id) => super::state::delivered_session_versions(conn, &agent.id, session_id)?,
+        None => (None, None),
     };
     let rounds = instruction.discuss_rounds.max(0) as u32;
     let guard = instruction_limits(instruction)?;
@@ -548,6 +548,8 @@ pub(super) fn compose_prompt(
         recovery: fresh && !is_independent,
         fresh_session: fresh,
         delivered_rules_version: delivered_rules.as_deref(),
+        delivered_roster_version: delivered_roster.as_deref(),
+        force_full_protocol: protocol_error.is_some(),
         peer_review,
         collab_mode,
         peer_from_name,

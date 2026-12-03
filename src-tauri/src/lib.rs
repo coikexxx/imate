@@ -82,6 +82,7 @@ pub fn run() {
             commands::create_agent,
             commands::update_agent,
             commands::delete_agent,
+            commands::reset_agent_session,
             commands::list_rules,
             commands::save_rule,
             commands::delete_rule,

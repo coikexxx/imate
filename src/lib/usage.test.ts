@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeCoverage, formatTokens, formatUsd, initialUsage, USAGE_FIELDS, USAGE_NOTE, usageCell, usageReducer } from "./usage";
+import { describeCoverage, formatCompactTokens, formatTokens, formatUsd, initialUsage, USAGE_FIELDS, USAGE_NOTE, usageCell, usageReducer } from "./usage";
 import type { ProjectUsage, UsageSummary, UsageTotal } from "../types";
 
 const total = (value: number, reported: number): UsageTotal => ({ total: value, reported });
@@ -20,8 +20,11 @@ describe("项目用量展示", () => {
     expect(formatUsd(1.25)).toBe("$1.25");
     expect(formatUsd(0.001234)).toBe("$0.0012");
     expect(formatUsd(12.3456789)).toBe("$12.35");
-    // 口径说明：不设费用上限，也不按 token 估算未报告的费用。
-    expect(USAGE_NOTE).toMatch(/不设费用.*上限/);
+    expect(formatCompactTokens(64100)).toBe("64.1k");
+    expect(formatCompactTokens(1450000)).toBe("1.5M");
+    expect(formatCompactTokens(0)).toBeNull();
+    // 口径说明：支持可选单指令已报告费用熔断上限，不按 token 估算未报告的费用。
+    expect(USAGE_NOTE).toMatch(/已报告费用熔断上限/);
     expect(USAGE_NOTE).toMatch(/不按 token 估算/);
   });
 
