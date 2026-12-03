@@ -400,7 +400,14 @@ export default function Project() {
 
             <div className="studio-office">
               <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-ink-muted">正在加载工作室沙盘…</div>}>
-                <OfficeCanvas agents={agents} statuses={agentStatuses} />
+                <OfficeCanvas
+                  agents={agents}
+                  statuses={agentStatuses}
+                  onSelectAgent={(agent) => {
+                    setTab("chat");
+                    setMention(agent.name);
+                  }}
+                />
               </Suspense>
             </div>
 

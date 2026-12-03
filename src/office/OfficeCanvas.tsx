@@ -21,6 +21,7 @@ import { OFFICE_REGIONS, type OfficeRegion, type RegionId } from "./studioMap";
 interface Props {
   agents: Agent[];
   statuses: Record<string, AgentStatus>;
+  onSelectAgent?: (agent: Agent) => void;
 }
 interface OfficeSimulation {
   actors: Map<string, OfficeActor>;
@@ -30,6 +31,7 @@ interface OfficeSimulation {
 function OfficeView({
   agents,
   statuses,
+  onSelectAgent,
   simulation,
   paused = false,
   expanded = false,
@@ -44,6 +46,7 @@ function OfficeView({
 }) {
   const host = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const downPoint = useRef<{ x: number; y: number } | null>(null);
   const latest = useRef({ agents, statuses, paused });
   latest.current = { agents, statuses, paused };
   const camera = useRef({ zoom: 1, center: { x: ROOM_WIDTH / 2, y: ROOM_HEIGHT / 2 } });
@@ -219,6 +222,7 @@ function OfficeView({
       [...hits.current]
         .reverse()
         .find((hit) => x >= hit.x && x <= hit.x + hit.width && y >= hit.y && y <= hit.y + hit.height)?.id ?? null;
+    event.currentTarget.style.cursor = nextHover && onSelectAgent ? "pointer" : "";
     if (nextHover !== hovered.current) {
       hovered.current = nextHover;
       wakeRef.current?.();
@@ -233,6 +237,9 @@ function OfficeView({
   }
 
   function startDrag(event: PointerEvent<HTMLCanvasElement>) {
+    if (event.button === 0) {
+      downPoint.current = { x: event.clientX, y: event.clientY };
+    }
     if (zoom === 1 || event.button !== 0) return;
     setRegionId(null);
     drag.current = { pointer: event.pointerId, x: event.clientX, y: event.clientY, center: { ...camera.current.center } };
@@ -335,10 +342,29 @@ function OfficeView({
           onPointerCancel={() => {
             drag.current = null;
           }}
-          onPointerLeave={() => {
+          onPointerLeave={(event) => {
+            event.currentTarget.style.cursor = "";
             if (hovered.current !== null) {
               hovered.current = null;
               wakeRef.current?.();
+            }
+          }}
+          onClick={(event) => {
+            if (!onSelectAgent) return;
+            const start = downPoint.current;
+            downPoint.current = null;
+            if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 5) return;
+            const bounds = event.currentTarget.getBoundingClientRect();
+            const x = event.clientX - bounds.left;
+            const y = event.clientY - bounds.top;
+            const hitId =
+              [...hits.current]
+                .reverse()
+                .find((hit) => x >= hit.x && x <= hit.x + hit.width && y >= hit.y && y <= hit.y + hit.height)?.id ?? null;
+            const target = hitId ? agents.find((a) => a.id === hitId) : undefined;
+            if (target) {
+              onClose?.();
+              onSelectAgent(target);
             }
           }}
         />
@@ -396,7 +422,7 @@ function OfficeView({
 }
 
 /** 缩略图与展开图消费相同的成员和实时状态，展开不触发任何 Agent 调用。 */
-export function OfficeCanvas({ agents, statuses }: Props) {
+export function OfficeCanvas({ agents, statuses, onSelectAgent }: Props) {
   const [expanded, setExpanded] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const simulation = useRef<OfficeSimulation>({ actors: new Map(), elapsed: 0 });
@@ -408,6 +434,7 @@ export function OfficeCanvas({ agents, statuses }: Props) {
       <OfficeView
         agents={agents}
         statuses={statuses}
+        onSelectAgent={onSelectAgent}
         simulation={simulation.current}
         paused={expanded}
         onExpand={() => setExpanded(true)}
@@ -426,6 +453,7 @@ export function OfficeCanvas({ agents, statuses }: Props) {
             <OfficeView
               agents={agents}
               statuses={statuses}
+              onSelectAgent={onSelectAgent}
               simulation={simulation.current}
               expanded
               onClose={() => dialog.current?.close()}

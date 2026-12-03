@@ -154,7 +154,7 @@ function autoPick(clis: CliInfo[], configs: CliConfig[] | null): CliInfo | null 
 }
 
 export function assistantOptions(clis: CliInfo[], configs: CliConfig[] | null, current: string): { value: string; label: string }[] {
-  const options = [{ value: "", label: "自动选择（按 Claude Code、Codex、Grok、DeepSeek Harness 的顺序取第一个已安装且已启用的）" }];
+  const options = [{ value: "", label: "自动选择（按 Claude Code、Codex、Grok、DeepSeek Harness、Pi、Antigravity 的顺序取第一个已安装且已启用的）" }];
   for (const cli of supportedClis(clis)) options.push({ value: cli.id, label: `${cli.label} · ${status(cli, configs).text}` });
   if (current && !options.some((option) => option.value === current)) options.push({ value: current, label: `${current}（未知，保存时会被拒绝）` });
   return options;

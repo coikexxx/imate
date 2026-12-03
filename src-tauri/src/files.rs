@@ -67,14 +67,111 @@ pub fn relative_key(folder: &Path, path: &Path) -> Option<String> {
     if parts.is_empty() { None } else { Some(parts.join("/")) }
 }
 
+const MAX_SEARCH_SCAN_NODES: usize = 50_000;
+const MAX_SEARCH_MATCHES: usize = 500;
+
+#[cfg(test)]
 pub fn list_files(folder: &Path) -> AppResult<FileListing> {
+    list_files_filtered(folder, None)
+}
+
+pub fn list_files_filtered(folder: &Path, query: Option<&str>) -> AppResult<FileListing> {
     if !folder.is_dir() {
         return Err(AppError::Invalid("项目文件夹不存在".into()));
     }
-    let mut entries = Vec::new();
+    let needle = query.map(str::trim).filter(|q| !q.is_empty()).map(str::to_lowercase);
+    let Some(needle) = needle else {
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        walk(folder, folder, &mut entries, &mut truncated)?;
+        return Ok(FileListing { entries, truncated });
+    };
+    let mut all_matched = Vec::new();
+    let mut scanned = 0usize;
     let mut truncated = false;
-    walk(folder, folder, &mut entries, &mut truncated)?;
+    walk_search(
+        folder,
+        folder,
+        &needle,
+        &mut scanned,
+        &mut all_matched,
+        &mut truncated,
+    )?;
+    // 补齐命中项的祖先目录节点，保证前端 visibleRows 能还原完整目录树层级。
+    let mut seen_dirs = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    for item in all_matched {
+        if let Some((parent_dir, _)) = item.path.rsplit_once('/') {
+            let mut prefix = String::new();
+            for segment in parent_dir.split('/') {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(segment);
+                if seen_dirs.insert(prefix.clone()) {
+                    entries.push(FileEntry {
+                        path: prefix.clone(),
+                        name: segment.to_string(),
+                        is_dir: true,
+                    });
+                }
+            }
+        }
+        if item.is_dir {
+            if seen_dirs.insert(item.path.clone()) {
+                entries.push(item);
+            }
+        } else {
+            entries.push(item);
+        }
+    }
     Ok(FileListing { entries, truncated })
+}
+
+fn walk_search(
+    root: &Path,
+    dir: &Path,
+    needle: &str,
+    scanned: &mut usize,
+    matched: &mut Vec<FileEntry>,
+    truncated: &mut bool,
+) -> AppResult<()> {
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if kind.is_dir() && is_ignored(&name) {
+            continue;
+        }
+        children.push((name, entry.path(), kind.is_dir()));
+    }
+    children.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for (name, path, is_dir) in children {
+        *scanned += 1;
+        if *scanned > MAX_SEARCH_SCAN_NODES || matched.len() >= MAX_SEARCH_MATCHES {
+            *truncated = true;
+            return Ok(());
+        }
+        let Some(key) = relative_key(root, &path) else { continue };
+        if key.to_lowercase().contains(needle) {
+            matched.push(FileEntry { path: key, name, is_dir });
+        }
+        if is_dir {
+            let _ = walk_search(root, &path, needle, scanned, matched, truncated);
+            if *truncated {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn walk(root: &Path, dir: &Path, entries: &mut Vec<FileEntry>, truncated: &mut bool) -> AppResult<()> {
@@ -551,6 +648,22 @@ mod tests {
         let listing = list_files(dir.path()).unwrap();
         assert_eq!(listing.entries.len(), MAX_ENTRIES);
         assert!(listing.truncated);
+
+        // 目录优先排序下，若前序目录已塞满 2,000 项，后续目录在默认列表中会被截断，但关键字检索仍能跨越上限命中
+        let early = dir.path().join("aaa_early");
+        std::fs::create_dir_all(&early).unwrap();
+        for index in 0..(MAX_ENTRIES + 5) {
+            std::fs::write(early.join(format!("e{index:05}.txt")), "").unwrap();
+        }
+        let deep = dir.path().join("zzz_late/deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("needle_target.rs"), "pub fn ok() {}\n").unwrap();
+        let plain = list_files(dir.path()).unwrap();
+        assert!(!plain.entries.iter().any(|e| e.path.contains("needle_target.rs")));
+        let searched = list_files_filtered(dir.path(), Some("needle_target")).unwrap();
+        assert!(searched.entries.iter().any(|e| e.path == "zzz_late" && e.is_dir));
+        assert!(searched.entries.iter().any(|e| e.path == "zzz_late/deep" && e.is_dir));
+        assert!(searched.entries.iter().any(|e| e.path == "zzz_late/deep/needle_target.rs" && !e.is_dir));
     }
 
     #[test]

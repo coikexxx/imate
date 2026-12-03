@@ -5,10 +5,12 @@ import { api } from "../api";
 import { AppShell } from "../components/layout/AppShell";
 import { ProjectCard } from "../components/project/ProjectCard";
 import { Icon } from "../components/ui/Icon";
+import { inputClass } from "../components/ui/ui";
 import type { ProjectSummary } from "../types";
 
 export default function Home() {
   const [projects, setProjects] = useState<ProjectSummary[] | null>(null);
+  const [query, setQuery] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   function reload() {
@@ -35,6 +37,15 @@ export default function Home() {
   }
 
   const list = projects ?? [];
+  const needle = query.trim().toLowerCase();
+  const filtered = needle
+    ? list.filter(
+        (p) =>
+          p.name.toLowerCase().includes(needle) ||
+          p.description.toLowerCase().includes(needle) ||
+          p.folderPath.toLowerCase().includes(needle),
+      )
+    : list;
   const agentTotal = list.reduce((sum, p) => sum + p.agentCount, 0);
   const activeCount = list.filter((p) => p.status === "discussing" || p.status === "executing").length;
 
@@ -67,9 +78,21 @@ export default function Home() {
           </div>
         </section>
 
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-[15px] font-medium text-ink">我的项目</h2>
-          <span className="text-xs text-ink-muted">文件保存在所选本地目录，删除项目不会改动原文件</span>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <h2 className="text-[15px] font-medium text-ink">我的项目</h2>
+            <span className="hidden text-xs text-ink-muted sm:inline">文件保存在所选本地目录，删除项目不会改动原文件</span>
+          </div>
+          {list.length > 0 && (
+            <input
+              type="search"
+              aria-label="搜索项目"
+              placeholder="搜索项目名称、描述或目录…"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              className={`${inputClass} min-h-8 w-56 py-1 text-xs`}
+            />
+          )}
         </div>
 
         {error && (
@@ -79,9 +102,14 @@ export default function Home() {
         )}
 
         <div className="studio-project-grid">
-          {list.map((project) => (
+          {filtered.map((project) => (
             <ProjectCard key={project.id} project={project} onDelete={() => remove(project)} />
           ))}
+          {needle && filtered.length === 0 && (
+            <p className="col-span-full rounded-xl border border-line bg-surface px-4 py-6 text-center text-xs text-ink-muted">
+              没有匹配「{query.trim()}」的项目
+            </p>
+          )}
           <Link to="/new" className="studio-project-new">
             <span className="grid size-9 place-items-center rounded-lg border border-line-strong bg-surface text-ink-secondary">
               <Icon name="plus" width="16" height="16" />

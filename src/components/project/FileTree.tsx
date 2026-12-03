@@ -15,6 +15,7 @@ interface Props {
 /** 只读文件树。点击文件优先在应用内只读预览，未提供回调时回退系统默认程序打开。 */
 export function FileTree({ projectId, changed, tick, onPreviewFile }: Props) {
   const [listing, setListing] = useState<FileListing | null>(null);
+  const [searchListing, setSearchListing] = useState<FileListing | null>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [filter, setFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -37,6 +38,29 @@ export function FileTree({ projectId, changed, tick, onPreviewFile }: Props) {
     };
   }, [projectId, tick]);
 
+  useEffect(() => {
+    const query = filter.trim();
+    if (!query || !listing?.truncated) {
+      setSearchListing(null);
+      return;
+    }
+    let disposed = false;
+    const timer = window.setTimeout(() => {
+      api
+        .listFiles(projectId, query)
+        .then((next) => {
+          if (!disposed) setSearchListing(next);
+        })
+        .catch(() => {
+          if (!disposed) setSearchListing(null);
+        });
+    }, 140);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [projectId, filter, listing?.truncated, tick]);
+
   function toggle(path: string) {
     setCollapsed((current) => {
       const next = new Set(current);
@@ -57,8 +81,9 @@ export function FileTree({ projectId, changed, tick, onPreviewFile }: Props) {
 
   if (error && !listing) return <p className="p-4 text-sm text-danger">{error}</p>;
   if (!listing) return <p className="p-4 text-sm text-ink-secondary">正在读取目录结构…</p>;
-  const rows = visibleRows(listing.entries, collapsed, changed, filter);
   const filtering = filter.trim().length > 0;
+  const activeListing = filtering && listing.truncated && searchListing ? searchListing : listing;
+  const rows = visibleRows(activeListing.entries, collapsed, changed, filter);
 
   return (
     <div className="grid h-full min-h-0 grid-cols-[minmax(0,1fr)_minmax(210px,34%)] text-[13px]">
@@ -149,8 +174,10 @@ export function FileTree({ projectId, changed, tick, onPreviewFile }: Props) {
               </li>
             ))}
           </ul>
-          {listing.truncated && (
-            <p className="px-2 pt-3 text-xs text-ink-muted">文件较多，仅扫描并过滤前 2,000 项</p>
+          {activeListing.truncated && (
+            <p className="px-2 pt-3 text-xs text-ink-muted">
+              {filtering ? "匹配结果较多，仅展示前 500 项（可输入更精确的路径关键字）" : "文件较多，默认展开前 2,000 项（上方搜索可检索全仓文件）"}
+            </p>
           )}
         </div>
       </div>

@@ -131,11 +131,11 @@ export function RuntimeSettingsPanel() {
 
       <section className="space-y-4 border-t border-line pt-6">
         <div>
-          <h3 className="text-sm font-medium text-ink">成本与超时护栏</h3>
+          <h3 className="text-sm font-medium text-ink">成本与回合预算护栏</h3>
           <p className="mt-0.5 text-xs text-ink-secondary">团队指令在开始时冻结这些值；点名和助理起草每次启动时读取最新超时</p>
         </div>
         <div className="grid gap-4 md:grid-cols-2">
-          {LIMIT_FIELDS.map((field) => (
+          {LIMIT_FIELDS.filter((f) => f.unit !== "分钟").map((field) => (
             <label key={field.key} className="block space-y-1.5">
               <span className="block text-[13px] font-medium text-ink-secondary">{field.label}</span>
               <span className="flex items-center gap-2">
@@ -154,7 +154,7 @@ export function RuntimeSettingsPanel() {
               <span className="block text-xs leading-5 text-ink-muted">{field.hint}</span>
             </label>
           ))}
-          <label className="block space-y-1.5 md:col-span-2">
+          <label className="block space-y-1.5">
             <span className="block text-[13px] font-medium text-ink-secondary">单条指令已报告费用上限（可选）</span>
             <span className="flex items-center gap-2">
               <input
@@ -171,10 +171,37 @@ export function RuntimeSettingsPanel() {
               </span>
             </span>
             <span className="block text-xs leading-5 text-ink-muted">
-              留空表示不限制，支持 0.01 到 10000 美元；仅按各 CLI 回合结束后已报告的美元费用在下一回合前熔断（不估算未报告费用、不中断进行中回合）；新指令开始时冻结
+              留空表示不限制，支持 0.01 到 10000 美元；仅按各 CLI 回合结束后已报告的美元费用在下一回合前熔断，不估算未报告费用；新指令开始时冻结
             </span>
           </label>
         </div>
+
+        <details className="rounded-xl border border-line bg-surface-subtle/40 px-4 py-3">
+          <summary className="cursor-pointer select-none text-xs font-medium text-ink-secondary hover:text-ink">
+            高级超时参数（空闲与工具时长阈值，共 5 项，一般保持默认即可）
+          </summary>
+          <div className="mt-4 grid gap-4 md:grid-cols-2">
+            {LIMIT_FIELDS.filter((f) => f.unit === "分钟").map((field) => (
+              <label key={field.key} className="block space-y-1.5">
+                <span className="block text-[13px] font-medium text-ink-secondary">{field.label}</span>
+                <span className="flex items-center gap-2">
+                  <input
+                    className={`${inputClass} tabular-nums`}
+                    inputMode={field.integer ? "numeric" : "decimal"}
+                    aria-label={field.label}
+                    disabled={saving}
+                    value={form.limits[field.key]}
+                    onChange={(event) => edit({ limits: { ...form.limits, [field.key]: event.target.value } })}
+                  />
+                  <span className="shrink-0 rounded-md bg-surface-subtle px-2 py-1 text-xs text-ink-secondary">
+                    {field.unit}
+                  </span>
+                </span>
+                <span className="block text-xs leading-5 text-ink-muted">{field.hint}</span>
+              </label>
+            ))}
+          </div>
+        </details>
       </section>
 
       {error && (

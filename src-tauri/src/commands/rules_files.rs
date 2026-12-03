@@ -56,9 +56,13 @@ pub fn list_persona_templates() -> Vec<PersonaTemplate> {
 }
 
 #[tauri::command]
-pub fn list_files(state: State<'_, AppState>, project_id: String) -> AppResult<crate::files::FileListing> {
+pub fn list_files(
+    state: State<'_, AppState>,
+    project_id: String,
+    query: Option<String>,
+) -> AppResult<crate::files::FileListing> {
     let folder = project_folder(&state, &project_id)?;
-    crate::files::list_files(Path::new(&folder))
+    crate::files::list_files_filtered(Path::new(&folder), query.as_deref())
 }
 
 #[tauri::command]

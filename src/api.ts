@@ -93,7 +93,8 @@ export const api = {
 
   listRuleTemplates: () => invoke<RuleDoc[]>("list_rule_templates"),
   listPersonaTemplates: () => invoke<PersonaTemplate[]>("list_persona_templates"),
-  listFiles: (projectId: string) => invoke<FileListing>("list_files", { projectId }),
+  listFiles: (projectId: string, query?: string) =>
+    invoke<FileListing>("list_files", query?.trim() ? { projectId, query: query.trim() } : { projectId }),
   openFile: (projectId: string, path: string) => invoke<void>("open_file", { projectId, path }),
   readProjectFile: (projectId: string, path: string) =>
     invoke<FilePreview>("read_project_file", { projectId, path }),

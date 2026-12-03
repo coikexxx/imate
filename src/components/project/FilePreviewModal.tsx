@@ -1,6 +1,7 @@
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api";
+import { tokenizeCodeLine, type CodeTokenKind } from "../../lib/codeHighlight";
 import { splitCodeLines } from "../../lib/fileTree";
 import { parseUnifiedDiff } from "../../lib/gitDiff";
 import { useModalLayer } from "../../lib/modalStack";
@@ -22,6 +23,28 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+const TOKEN_CLASS: Record<CodeTokenKind, string> = {
+  plain: "",
+  kw: "tok-kw font-medium text-[#1e5c45]",
+  str: "tok-str text-[#8c4b1f]",
+  cmt: "tok-cmt italic text-ink-muted",
+  num: "tok-num text-[#2b5887]",
+  type: "tok-type text-[#6b3f7a]",
+};
+
+function renderHighlightedLine(line: string, filePath: string) {
+  const tokens = tokenizeCodeLine(line, filePath);
+  return tokens.map((tok, idx) =>
+    tok.kind === "plain" ? (
+      <span key={idx}>{tok.text}</span>
+    ) : (
+      <span key={idx} className={TOKEN_CLASS[tok.kind]}>
+        {tok.text}
+      </span>
+    ),
+  );
 }
 
 /** 应用内文件预览与 Git 变更审阅弹窗：支持工作区变更 Diff（+/- 双行号）、全文预览与单文件安全还原。 */
@@ -325,7 +348,7 @@ export function FilePreviewModal({
                             <span aria-hidden="true" className={`mr-2 inline-block w-3 select-none ${markerClass}`}>
                               {marker}
                             </span>
-                            <span>{row.text || " "}</span>
+                            <span>{renderHighlightedLine(row.text, path)}</span>
                           </td>
                         </tr>
                       );
@@ -356,7 +379,7 @@ export function FilePreviewModal({
                         >
                           {index + 1}
                         </td>
-                        <td className="whitespace-pre px-3 text-ink">{line || " "}</td>
+                        <td className="whitespace-pre px-3 text-ink">{renderHighlightedLine(line, path)}</td>
                       </tr>
                     ))}
                   </tbody>
