@@ -203,7 +203,7 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
             if snapshot.collab_mode == Some(super::protocol::CollabMode::Review) || snapshot.peer_review =>
         {
             format!(
-                "# 风险分级审查（只读把关）\n审查议题：{}\n请只读检查交付产物与汇报，严格按以下两级给出结论：\n\
+                "# 只读交叉审校与风险分级审查\n审查议题：{}\n请只读检查交付产物与汇报，严格按以下两级给出结论：\n\
 1. 【阻断问题】：仅限会导致安全/隐私风险、崩溃、数据错误、核心需求缺失或违背硬性规章的严重问题（若无必须写「【阻断问题】无」）；\n\
 2. 【改进建议】：不阻塞上线的体验、文风、命名或后续边缘优化建议。\n\
 本回合严禁修改任何文件，严禁把次要建议夸大为阻断问题，精炼回复（约 200~400 字）。\n\n当前任务与客观核验事实：\n{}",
@@ -264,7 +264,7 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
             let remaining_discuss = snapshot.discuss_round_limit.saturating_sub(snapshot.discuss_rounds);
             let review_discuss_rule = if remaining_discuss > 0 {
                 format!(
-                    "如需多视角复核重要产出，可使用 discuss（mode=\"review\"）指派其他成员进行只读并行风险审查（当前剩余 {remaining_discuss} 轮讨论/审校额度），审校后回到本阶段拍板。"
+                    "如需多视角复核重要产出，可使用 discuss（mode=\"review\"）指派其他成员进行只读并行交叉审校与风险审查（当前剩余 {remaining_discuss} 轮讨论/审校额度），审校后回到本阶段拍板。"
                 )
             } else {
                 "讨论/审校轮次已用满，请直接用 reply、rework 或 assign 做出验收决定。".to_string()

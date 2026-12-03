@@ -147,7 +147,7 @@ pub(super) fn schedule_discuss(conn: &Connection, instruction: &Instruction) -> 
         } else if is_independent {
             "独立出方案".into()
         } else if collab_mode == Some(super::protocol::CollabMode::Review) || peer_review {
-            "只读风险审查".into()
+            stage_label_for(Stage::Discuss, true, None)
         } else {
             stage_label_for(Stage::Discuss, peer_review, None)
         };
