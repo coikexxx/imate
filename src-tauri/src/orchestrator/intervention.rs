@@ -226,7 +226,24 @@ pub(super) fn arm_next_input(conn: &Connection, instruction: &Instruction) -> Ap
     let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
     let _ = snap.protocol_remedy_phase.take();
     let _ = snap.protocol_remedy_reason.take();
-    let _ = snap.pending_question.take();
+    let answered_question = snap.pending_question.take();
+    // 若用户正在回答组长的 ask 待确认选项，直接留在原组长阶段（triage / decide / review），
+    // 不绕道 intervention 白消耗一轮 reply+continue，让组长立即发起 discuss / assign / reply。
+    if let Some(pq) = answered_question {
+        if input.kind == "supplement"
+            && snap.stashed_text.is_none()
+            && matches!(fresh.phase.as_str(), "triage" | "decide" | "review")
+        {
+            snap.ask_resolution = Some(format!("{}（原问题：{}）", message.content, pq.question));
+            snap.intervention_note = None;
+            save_snapshot(conn, &instruction.id, &snap)?;
+            conn.execute(
+                "UPDATE instructions SET resume_phase = NULL, wait_reason = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, instruction.id],
+            )?;
+            return set_project_status(conn, &instruction.project_id, "discussing");
+        }
+    }
     // 点名与普通补充都要记住当前阶段；暂存的组长动作仍由自身阶段负责恢复。
     if snap.stashed_text.is_none() && fresh.resume_phase.is_none() && !matches!(fresh.phase.as_str(), "intervention" | "direct") {
         conn.execute(
@@ -486,11 +503,11 @@ pub(super) fn replay_action(
                 let auto_note = format!("已按【长任务免确认推进】自动选定：{}", chosen.label);
                 messages::insert(conn, &instruction.project_id, "system", None, "system", &auto_note)?;
                 snap.pending_question = None;
-                snap.intervention_note = Some(format!("{auto_note}（原问题：{question}）"));
+                snap.ask_resolution = Some(format!("{auto_note}（原问题：{question}）"));
                 save_snapshot(conn, &instruction.id, &snap)?;
                 conn.execute(
-                    "UPDATE instructions SET phase = 'intervention', resume_phase = COALESCE(resume_phase, ?1), wait_reason = ?2, updated_at = ?3 WHERE id = ?4",
-                    params![origin_phase, auto_note, now_ms(), instruction.id],
+                    "UPDATE instructions SET phase = ?1, resume_phase = NULL, wait_reason = NULL, updated_at = ?2 WHERE id = ?3",
+                    params![origin_phase, now_ms(), instruction.id],
                 )?;
                 set_project_status(conn, &instruction.project_id, "discussing")
             } else {

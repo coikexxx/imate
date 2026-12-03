@@ -254,6 +254,7 @@ pub(super) fn append_execute_suffix(
     task: &TaskRecord,
     rework_feedback: Option<&str>,
     elevated_reason: Option<&str>,
+    peer_assist_returned: bool,
 ) {
     if let Some(deliverables) = task.deliverables.as_ref().filter(|d| !d.is_empty()) {
         let mut lines = vec!["\n\n# 交付契约（提交后将自动核验）".to_string()];
@@ -290,6 +291,11 @@ pub(super) fn append_execute_suffix(
             "\n\n# 权限提权\n上一个回合因权限被拒：{reason}。本回合已按用户授权使用最高权限，请继续完成原任务；\
              不要重复已经完成的部分，也不要把被拒的步骤当成已完成。"
         ));
+    }
+    if peer_assist_returned {
+        prompt.push_str(
+            "\n\n# 同事协助已回复\n你上一回合发起的同事点名协助已在上方项目消息中得到答复，请结合同事解答继续完成本任务的最终交付与汇报（请勿重复发起协助请求）。",
+        );
     }
 }
 
@@ -356,6 +362,10 @@ pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> 
         } else if stored.active_rework_feedbacks.remove(&task.id).is_some() {
             snapshot_changed = true;
         }
+        let peer_assist_returned = stored.pending_peer_return_tasks.remove(&task.id);
+        if peer_assist_returned {
+            snapshot_changed = true;
+        }
         let mut prompt_agent = assignee.clone();
         if crate::execution_permissions::isolated_elevation(&assignee.cli, assignee.execution_permission.as_deref(), "execute", elevated) {
             prompt_agent.session_id = None;
@@ -366,6 +376,7 @@ pub(super) fn schedule_execute(conn: &Connection, instruction: &Instruction) -> 
             &task,
             rework_feedback.as_deref(),
             if elevated { Some(elevated_reason.as_deref().unwrap_or("权限不足")) } else { None },
+            peer_assist_returned,
         );
         let run_id = insert_run(conn, &assignee, "execute", &instruction.id, Some(&task.id), bound, elevated, &rules_ver)?;
         let mut turn = spec(run_id, assignee.id, &instruction.id, Some(task.id), "execute", prompt, bound, elevated);
@@ -541,6 +552,7 @@ pub(super) fn compose_prompt(
         collab_mode,
         peer_from_name,
         goal_mode: stored_snap.goal_mode,
+        ask_resolution: stored_snap.ask_resolution.as_deref(),
     };
     let prompt = match stage {
         Stage::Discuss | Stage::Execute => prompts::build_member_prompt(stage, &snapshot)?,

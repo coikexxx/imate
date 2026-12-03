@@ -104,12 +104,24 @@ pub(super) struct StoredSnapshot {
     /// 组长发出 `ask` 动作后等待用户点选的问题与候选项。
     #[serde(default)]
     pub(super) pending_question: Option<super::protocol::PendingQuestion>,
+    /// 用户点选或 Goal 模式自动拍板的选项结论，供组长在原阶段下一回合直接推进后清空。
+    #[serde(default)]
+    pub(super) ask_resolution: Option<String>,
     /// 本条指令内已触发的成员互 `@` 协助跳数（上限 3 跳，防止无限乒乓）。
     #[serde(default)]
     pub(super) peer_hops: u32,
-    /// 当前波次成员完成后暂存的同级协助请求 `(from_agent_id, target_agent_ids, question)`，待波次收口时统一调度。
+    /// 当前波次成员完成后暂存的同级协助请求 `(from_agent_id, target_agent_ids, question)`（兼容旧单字段）。
     #[serde(default)]
     pub(super) pending_peer_assist: Option<(String, Vec<String>, String)>,
+    /// 支持并行波次多名成员同时发起同级协助请求的 FIFO 队列。
+    #[serde(default)]
+    pub(super) pending_peer_assists: std::collections::VecDeque<(String, Vec<String>, String)>,
+    /// 本批次内已发起过一次执行期同级协助的任务 ID（防止同一任务无限重复挂起求助）。
+    #[serde(default)]
+    pub(super) peer_assisted_tasks: std::collections::BTreeSet<String>,
+    /// 等待同级协助完成后回流继续收尾的任务 ID（在重新进入执行回合时注入协助回流说明）。
+    #[serde(default)]
+    pub(super) pending_peer_return_tasks: std::collections::BTreeSet<String>,
 }
 
 impl StoredSnapshot {
@@ -170,8 +182,12 @@ impl Default for StoredSnapshot {
             limits: None,
             goal_mode: false,
             pending_question: None,
+            ask_resolution: None,
             peer_hops: 0,
             pending_peer_assist: None,
+            pending_peer_assists: std::collections::VecDeque::new(),
+            peer_assisted_tasks: std::collections::BTreeSet::new(),
+            pending_peer_return_tasks: std::collections::BTreeSet::new(),
         }
     }
 }

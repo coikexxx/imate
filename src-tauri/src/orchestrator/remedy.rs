@@ -98,6 +98,7 @@ pub fn rebuild_turn(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Ap
                     &task,
                     rework_feedback,
                     if run.elevated { Some(pre_remedy_denial.as_deref().unwrap_or("权限不足")) } else { None },
+                    false,
                 );
                 (prompt, bound, rules_ver)
             }

@@ -88,6 +88,8 @@ pub struct TeamSnapshot<'a> {
     pub peer_from_name: Option<&'a str>,
     /// 是否处于「长任务免确认推进」（Goal 锁定）模式。
     pub goal_mode: bool,
+    /// 用户点选或 Goal 自动选定的选项拍板结论，供组长在原阶段无缝继续推进。
+    pub ask_resolution: Option<&'a str>,
 }
 
 pub fn build_leader_prompt(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
@@ -179,13 +181,23 @@ fn render_inline_mentions(goal: &str, roster: &[Agent]) -> String {
     )
 }
 
+fn render_ask_resolution(ask_resolution: Option<&str>) -> String {
+    let Some(note) = ask_resolution.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    format!(
+        "\n# 已确认的选项决策\n{note}\n请直接基于该决策在当前阶段继续推进（可直接发起 discuss / assign / reply，切勿就同一问题重复输出 ask）。"
+    )
+}
+
 fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
     let goal_hint = render_goal_lock(snapshot.goal_mode);
+    let ask_note = render_ask_resolution(snapshot.ask_resolution);
     let body = match stage {
         Stage::Triage => {
             let mention_hint = render_inline_mentions(snapshot.goal, snapshot.roster);
             format!(
-                "# 组长研判\n当前目标：{}{mention_hint}{goal_hint}\n单人快通道：能直接答复就使用 reply；目标单一明确时可直接一步 assign 给最合适的一名成员，不要为了显得忙而发起多余讨论。\n\
+                "# 组长研判\n当前目标：{}{mention_hint}{goal_hint}{ask_note}\n单人快通道：能直接答复就使用 reply；目标单一明确时可直接一步 assign 给最合适的一名成员，不要为了显得忙而发起多余讨论。\n\
 需要多视角碰撞大方案时，优先用 discuss 设 mode=\"independent\" 让多名成员盲出独立方案（系统会自动隔离你的初稿）；只需挑刺补漏时用 mode=\"advisor\"。\n\
 派工时每个任务的 detail 要写清要做什么、交付什么、怎样算完成，必要时附带 deliverables（files/requiredHeadings/criteria/checkCommand）供系统自动核验；\
 把互不冲突的不同文件任务分给不同成员并声明 deliverables.files 时，系统会自动并行执行以提速。\n\
@@ -223,7 +235,7 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
         Stage::Decide => {
             let remaining = snapshot.discuss_round_limit.saturating_sub(snapshot.discuss_rounds);
             let mut text = format!(
-                "# 组长裁定\n当前是第 {} 轮，已用 {} 轮，剩余 {} 轮。{goal_hint}",
+                "# 组长裁定\n当前是第 {} 轮，已用 {} 轮，剩余 {} 轮。{goal_hint}{ask_note}",
                 snapshot.round_index, snapshot.discuss_rounds, remaining
             );
             if remaining == 0 {
@@ -270,7 +282,7 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
                 "讨论/审校轮次已用满，请直接用 reply、rework 或 assign 做出验收决定。".to_string()
             };
             format!(
-                "# 组长验收\n对照项目规章、客观产物核验结果和各成员的边界检查。{goal_hint}\n{rework_rule}\n{review_discuss_rule}\n\
+                "# 组长验收\n对照项目规章、客观产物核验结果和各成员的边界检查。{goal_hint}{ask_note}\n{rework_rule}\n{review_discuss_rule}\n\
 状态 blocked 表示任务因权限受阻没有完成，不算完成；它需要用户授权后才能重跑。\n\
 需要新派工时同样把活拆小：单个执行任务控制在十分钟左右。\n{}\n\n{PROTOCOL}",
                 format_tasks(snapshot.tasks)
@@ -397,6 +409,7 @@ mod tests {
             collab_mode: None,
             peer_from_name: None,
             goal_mode: false,
+            ask_resolution: None,
         }
     }
 

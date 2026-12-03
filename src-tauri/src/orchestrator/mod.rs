@@ -2616,9 +2616,69 @@ mod tests {
         )
         .unwrap();
 
-        // 已达 3 跳上限：第 4 次互 @ 自动收敛，直接进入组长 Review 阶段！
+        // 已达 3 跳上限：第 4 次互 @ 自动收敛，回流原执行阶段让后端大师根据同事答复完成最终交付！
+        let back_to_caller = instructions::get(&conn, &inst.id).unwrap();
+        assert_eq!(back_to_caller.phase, "execute");
+        let caller_resume = advance(&conn, &project_id).unwrap().remove(0);
+        assert_eq!(caller_resume.agent_id, agents[2].id, "应回流原执行成员后端大师完成收尾");
+        assert!(
+            caller_resume.prompt.contains("同事协助已回复") && caller_resume.prompt.contains("完全合规"),
+            "回流执行提示词应带上同事答复上下文：{}",
+            caller_resume.prompt
+        );
+        apply_outcome(&conn, &caller_resume.run_id, &ok_text("已按审查官意见采用 200 幂等返回并完成 deduct.rs")).unwrap();
         let back_to_leader = instructions::get(&conn, &inst.id).unwrap();
         assert_eq!(back_to_leader.phase, "review");
+        let tasks = instructions::list_tasks(&conn, &inst.id).unwrap();
+        assert_eq!(tasks[0].status, "done");
+        assert_eq!(tasks[0].rework_count, 0, "同级协助回流不应消耗返工配额");
+    }
+
+    #[test]
+    fn parallel_execute_wave_queues_multiple_peer_assists_without_dropping() {
+        let (conn, project_id, agents) = setup(&["点子王", "后端大师", "审查官"]);
+        let inst = begin_user_instruction(&conn, &project_id, "并行完成前后端改造").unwrap();
+        let triage = advance(&conn, &project_id).unwrap().remove(0);
+        apply_outcome(
+            &conn,
+            &triage.run_id,
+            &ok_text(&fence(
+                "前后端互不重叠并行执行。",
+                r#"{"action":"assign","decision":"并行派工","tasks":[
+                    {"to":"点子王","title":"前端页面","detail":"写 ui.tsx","deliverables":{"files":["src/ui.tsx"]}},
+                    {"to":"后端大师","title":"后端接口","detail":"写 api.rs","deliverables":{"files":["src/api.rs"]}}
+                ]}"#,
+            )),
+        )
+        .unwrap();
+
+        let wave = advance(&conn, &project_id).unwrap();
+        assert_eq!(wave.len(), 2, "互不重叠文件应并行调度 2 个执行任务");
+        apply_outcome(&conn, &wave[0].run_id, &ok_text("前端草稿就绪。\n协助请求：@审查官｜按钮禁用态文案是否合规")).unwrap();
+        apply_outcome(&conn, &wave[1].run_id, &ok_text("后端草稿就绪。\n协助请求：@审查官｜错误码字段命名是否符合审计规范")).unwrap();
+
+        // 第 1 个协助请求启动
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().phase, "discuss");
+        let assist1 = advance(&conn, &project_id).unwrap().remove(0);
+        assert_eq!(assist1.agent_id, agents[3].id);
+        assert!(assist1.prompt.contains("按钮禁用态文案"));
+        apply_outcome(&conn, &assist1.run_id, &ok_text("禁用态文案合规。")).unwrap();
+
+        // 第 2 个并行成员的协助请求未被丢弃，紧接着调度
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().phase, "discuss");
+        let assist2 = advance(&conn, &project_id).unwrap().remove(0);
+        assert_eq!(assist2.agent_id, agents[3].id);
+        assert!(assist2.prompt.contains("错误码字段命名"));
+        apply_outcome(&conn, &assist2.run_id, &ok_text("统一用 audit_error_code。")).unwrap();
+
+        // 两个协助请求均完成后回流 execute，两名原成员继续收尾并交付
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().phase, "execute");
+        let resume_wave = advance(&conn, &project_id).unwrap();
+        assert_eq!(resume_wave.len(), 2);
+        for spec in resume_wave {
+            apply_outcome(&conn, &spec.run_id, &ok_text("已根据审查官回复完成最终实现")).unwrap();
+        }
+        assert_eq!(instructions::get(&conn, &inst.id).unwrap().phase, "review");
     }
 
     #[test]
@@ -2642,16 +2702,27 @@ mod tests {
         assert_eq!(pq.options.len(), 2);
         assert!(pq.options[0].recommended);
 
-        // 用户点选第一项后恢复运行，pending_question 清空，组长收到用户选择继续推进
+        // 用户点选第一项后直接恢复原阶段（triage），无需绕道 intervention 白烧一轮即可直接发起 independent 讨论！
         let resumed = resume_instruction(&conn, &inst1.id, "supplement", Some("已选择选项：双模型盲出独立方案")).unwrap();
         assert_eq!(resumed.status, "running");
+        assert_eq!(resumed.phase, "triage", "回答 ask 后应直接留在原阶段而非绕道 intervention");
         assert!(resumed.pending_question.is_none());
         let after_choice = advance(&conn, &project_id).unwrap().remove(0);
         assert!(after_choice.prompt.contains("已选择选项：双模型盲出独立方案"), "{}", after_choice.prompt);
+        apply_outcome(
+            &conn,
+            &after_choice.run_id,
+            &ok_text(&fence(
+                "按用户确认启动双模型盲出独立方案。",
+                r#"{"action":"discuss","mode":"independent","to":["点子王","后端大师"],"topic":"各自独立给出结算重构方案"}"#,
+            )),
+        )
+        .unwrap();
+        assert_eq!(instructions::get(&conn, &inst1.id).unwrap().phase, "discuss");
         stop_instruction(&conn, &project_id).unwrap();
         resume_instruction(&conn, &inst1.id, "abandon", None).unwrap();
 
-        // 2. 开启【长任务免确认推进】（goal_mode == true）：提示词注入免阻断锁，且即便模型仍输出 ask 也自动采纳推荐项无缝继续！
+        // 2. 开启【长任务免确认推进】（goal_mode == true）：提示词注入免阻断锁，且即便模型仍输出 ask 也自动采纳推荐项留在原阶段直接推进！
         projects::set_goal_mode_enabled(&conn, &project_id, true).unwrap();
         assert!(projects::goal_mode_enabled(&conn, &project_id).unwrap());
 
@@ -2668,9 +2739,20 @@ mod tests {
 
         let still_running = instructions::get(&conn, &inst2.id).unwrap();
         assert_eq!(still_running.status, "running", "Goal 免确认模式下 ask 绝不能阻断进入 waiting_user");
+        assert_eq!(still_running.phase, "triage", "Goal 自动拍板后应留在原阶段直接允许 assign/discuss");
         assert!(still_running.pending_question.is_none());
         let next_turn = advance(&conn, &project_id).unwrap().remove(0);
         assert!(next_turn.prompt.contains("激进重构（推荐）"), "应自动注入被采纳的推荐选项：{}", next_turn.prompt);
+        apply_outcome(
+            &conn,
+            &next_turn.run_id,
+            &ok_text(&fence(
+                "按自动选定的激进重构路线直接派工。",
+                r#"{"action":"assign","decision":"激进重构解耦","tasks":[{"to":"后端大师","title":"解耦结算","detail":"重写 core.rs"}]}"#,
+            )),
+        )
+        .unwrap();
+        assert_eq!(instructions::get(&conn, &inst2.id).unwrap().phase, "execute");
     }
 }
 

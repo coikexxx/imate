@@ -171,6 +171,21 @@ pub(super) async fn drive_team(app: tauri::AppHandle, project_id: String, mut pe
                             let state = app.state::<AppState>();
                             let target = spec.task_id.as_deref().and_then(|task_id| {
                                 let conn = state.db_lock().ok()?;
+                                let roster = agents::list(&conn, &project_id).ok()?;
+                                if crate::chat::parse_peer_assist(&outcome.final_text, &spec.agent_id, &roster).is_some() {
+                                    // 若本轮发起首次同级协助，orchestrator 会暂挂任务等待同事答复，跳过中间态门禁执行。
+                                    if let Ok(inst) = crate::store::instructions::get(&conn, &spec.instruction_id) {
+                                        let already_assisted = inst
+                                            .context_snapshot_json
+                                            .as_deref()
+                                            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                                            .and_then(|v| v.get("peerAssistedTasks")?.as_array().cloned())
+                                            .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(task_id)));
+                                        if !already_assisted {
+                                            return None;
+                                        }
+                                    }
+                                }
                                 let task = crate::store::instructions::get_task(&conn, task_id).ok()?;
                                 let project = projects::get(&conn, &project_id).ok()?;
                                 let allow_command = agents::get(&conn, &spec.agent_id)

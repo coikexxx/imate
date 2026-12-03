@@ -166,6 +166,15 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
             messages::set_run(conn, inserted.decision_message_id, &run.id)?;
             let tx = conn.unchecked_transaction()?;
             save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
+            let mut snap = load_snapshot(&instructions::get(&tx, &instruction.id)?.context_snapshot_json)?;
+            if snap.ask_resolution.take().is_some()
+                || !snap.peer_assisted_tasks.is_empty()
+                || !snap.pending_peer_return_tasks.is_empty()
+            {
+                snap.peer_assisted_tasks.clear();
+                snap.pending_peer_return_tasks.clear();
+                save_snapshot(&tx, &instruction.id, &snap)?;
+            }
             tx.execute("UPDATE instructions SET phase = 'execute', wait_reason = NULL, updated_at = ?1 WHERE id = ?2", params![now_ms(), instruction.id])?;
             set_project_status(&tx, &instruction.project_id, "executing")?;
             finish_run(&tx, &run.id, outcome, "ok")?;
@@ -224,6 +233,8 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
                 elevated_agents: prev.elevated_agents,
                 goal_mode: prev.goal_mode,
                 peer_hops: prev.peer_hops,
+                peer_assisted_tasks: prev.peer_assisted_tasks,
+                pending_peer_return_tasks: prev.pending_peer_return_tasks,
                 ..StoredSnapshot::default()
             };
             tx.execute(
@@ -248,13 +259,12 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
                 save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
                 let auto_note = format!("已按【长任务免确认推进】自动选定：{}", chosen.label);
                 messages::insert(&tx, &instruction.project_id, "system", None, "system", &auto_note)?;
-                let origin = instruction.phase.clone();
                 snap.pending_question = None;
-                snap.intervention_note = Some(format!("{auto_note}（原问题：{question}）"));
+                snap.ask_resolution = Some(format!("{auto_note}（原问题：{question}）"));
                 save_snapshot(&tx, &instruction.id, &snap)?;
                 tx.execute(
-                    "UPDATE instructions SET phase = 'intervention', resume_phase = COALESCE(resume_phase, ?1), wait_reason = ?2, updated_at = ?3 WHERE id = ?4",
-                    params![origin, auto_note, now_ms(), instruction.id],
+                    "UPDATE instructions SET wait_reason = NULL, updated_at = ?1 WHERE id = ?2",
+                    params![now_ms(), instruction.id],
                 )?;
                 set_project_status(&tx, &instruction.project_id, "discussing")?;
                 finish_run(&tx, &run.id, outcome, "ok")?;
@@ -283,6 +293,10 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
             let tx = conn.unchecked_transaction()?;
             save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
             queue_reworks(&tx, instruction, &items)?;
+            let mut snap = load_snapshot(&instructions::get(&tx, &instruction.id)?.context_snapshot_json)?;
+            if snap.ask_resolution.take().is_some() {
+                save_snapshot(&tx, &instruction.id, &snap)?;
+            }
             finish_run(&tx, &run.id, outcome, "ok")?;
             remember_agent(&tx, run, agent, outcome)?;
             tx.commit()?;
@@ -320,6 +334,33 @@ pub(super) fn apply_execute(
     let mut failed_this_task = false;
     let mut snap = load_snapshot(&instructions::get(conn, &instruction.id)?.context_snapshot_json)?;
     let mut snap_dirty = snap.active_rework_feedbacks.remove(&task_id).is_some();
+
+    // 若执行成员在正常输出末尾发起了同级协助请求（且本任务尚未挂起求助过、总跳数未满），
+    // 保持本任务为 pending 待续（不提前标 done、不跑交付门禁、不消耗返工额度），等波次收口触发只读协助后再回流原成员完成收尾。
+    let queued_count = snap.pending_peer_assists.len() + usize::from(snap.pending_peer_assist.is_some());
+    if outcome.status == "ok"
+        && !snap.requeued_in_wave.contains(&task_id)
+        && !snap.peer_assisted_tasks.contains(&task_id)
+        && (snap.peer_hops as usize + queued_count) < MAX_PEER_HOPS as usize
+    {
+        let roster = agents::list(conn, &instruction.project_id)?;
+        if let Some(assist) = crate::chat::parse_peer_assist(&content, &agent.id, &roster) {
+            conn.execute(
+                "UPDATE tasks SET status = 'pending', report_message_id = ?1, finished_at = NULL WHERE id = ?2",
+                params![report.id, task_id],
+            )?;
+            snap.peer_assisted_tasks.insert(task_id.clone());
+            snap.pending_peer_return_tasks.insert(task_id.clone());
+            snap.requeued_in_wave.insert(task_id);
+            snap.pending_peer_assists
+                .push_back((agent.id.clone(), assist.target_agent_ids, assist.question));
+            save_snapshot(conn, &instruction.id, &snap)?;
+            finish_run(conn, &run.id, outcome, &outcome.status)?;
+            remember_agent(conn, run, agent, outcome)?;
+            return finish_execute_wave(conn, instruction);
+        }
+    }
+
     if outcome.status == "ok" {
         if let Some(check_report) = verification {
             instructions::set_task_verification(conn, &task_id, &check_report)?;
@@ -371,17 +412,6 @@ pub(super) fn apply_execute(
     if failed_this_task && !snap.wave_failed {
         snap.wave_failed = true;
         snap_dirty = true;
-    } else if outcome.status == "ok"
-        && !failed_this_task
-        && !snap.requeued_in_wave.contains(&task_id)
-        && snap.peer_hops < MAX_PEER_HOPS
-        && snap.pending_peer_assist.is_none()
-    {
-        let roster = agents::list(conn, &instruction.project_id)?;
-        if let Some(assist) = crate::chat::parse_peer_assist(&content, &agent.id, &roster) {
-            snap.pending_peer_assist = Some((agent.id.clone(), assist.target_agent_ids, assist.question));
-            snap_dirty = true;
-        }
     }
     if snap_dirty {
         save_snapshot(conn, &instruction.id, &snap)?;
@@ -472,14 +502,29 @@ fn finish_execute_wave(conn: &Connection, instruction: &Instruction) -> AppResul
         arm_next_input(conn, &fresh)?;
         return Ok(());
     }
-    if next_phase == "review" {
-        if !wave_failed && snap.peer_hops < MAX_PEER_HOPS {
-            if let Some((from_id, targets, question)) = snap.pending_peer_assist.take() {
-                return launch_peer_assist(conn, &fresh.id, &fresh.project_id, &mut snap, from_id, targets, question, "review");
-            }
+    if !wave_failed && snap.peer_hops < MAX_PEER_HOPS {
+        if let Some((from_id, targets, question)) = snap
+            .pending_peer_assist
+            .take()
+            .or_else(|| snap.pending_peer_assists.pop_front())
+        {
+            return launch_peer_assist(
+                conn,
+                &fresh.id,
+                &fresh.project_id,
+                &mut snap,
+                from_id,
+                targets,
+                question,
+                next_phase,
+            );
         }
-        snap.pending_peer_assist = None;
+    }
+    if snap.pending_peer_assist.take().is_some() || !snap.pending_peer_assists.is_empty() {
+        snap.pending_peer_assists.clear();
         save_snapshot(conn, &fresh.id, &snap)?;
+    }
+    if next_phase == "review" {
         set_phase(conn, &fresh.id, "review")?;
         set_project_status(conn, &fresh.project_id, "discussing")?;
     } else {
@@ -578,10 +623,12 @@ pub(super) fn apply_member_discuss(conn: &Connection, instruction: &Instruction,
     }
     if outcome.status == "ok" && !run.isolated_session {
         let mut snap = load_snapshot(&instructions::get(conn, &instruction.id)?.context_snapshot_json)?;
-        if snap.peer_hops < MAX_PEER_HOPS && snap.pending_peer_assist.is_none() {
+        let queued_count = snap.pending_peer_assists.len() + usize::from(snap.pending_peer_assist.is_some());
+        if (snap.peer_hops as usize + queued_count) < MAX_PEER_HOPS as usize {
             let roster = agents::list(conn, &instruction.project_id)?;
             if let Some(assist) = crate::chat::parse_peer_assist(&outcome.final_text, &agent.id, &roster) {
-                snap.pending_peer_assist = Some((agent.id.clone(), assist.target_agent_ids, assist.question));
+                snap.pending_peer_assists
+                    .push_back((agent.id.clone(), assist.target_agent_ids, assist.question));
                 save_snapshot(conn, &instruction.id, &snap)?;
             }
         }
@@ -590,23 +637,55 @@ pub(super) fn apply_member_discuss(conn: &Connection, instruction: &Instruction,
         let fresh = instructions::get(conn, &instruction.id)?;
         let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
         let return_phase = match &snap.pending {
-            Some(StoredPending::Discuss { return_phase, .. }) if return_phase == "review" => "review",
-            _ => "decide",
+            Some(StoredPending::Discuss { return_phase, .. })
+                if matches!(return_phase.as_str(), "review" | "execute") =>
+            {
+                return_phase.clone()
+            }
+            _ => "decide".to_string(),
         };
         if has_queued(conn, &instruction.id)? {
             snap.pending_peer_assist = None;
+            snap.pending_peer_assists.clear();
             save_snapshot(conn, &instruction.id, &snap)?;
-            ensure_resume_phase(conn, &instruction.id, return_phase)?;
+            ensure_resume_phase(conn, &instruction.id, &return_phase)?;
             let fresh = instructions::get(conn, &instruction.id)?;
             arm_next_input(conn, &fresh)?;
-        } else if snap.peer_hops < MAX_PEER_HOPS && snap.pending_peer_assist.is_some() {
-            let (from_id, targets, question) = snap.pending_peer_assist.take().unwrap();
-            launch_peer_assist(conn, &instruction.id, &instruction.project_id, &mut snap, from_id, targets, question, return_phase)?;
+        } else if snap.peer_hops < MAX_PEER_HOPS {
+            if let Some((from_id, targets, question)) = snap
+                .pending_peer_assist
+                .take()
+                .or_else(|| snap.pending_peer_assists.pop_front())
+            {
+                launch_peer_assist(
+                    conn,
+                    &instruction.id,
+                    &instruction.project_id,
+                    &mut snap,
+                    from_id,
+                    targets,
+                    question,
+                    &return_phase,
+                )?;
+            } else {
+                set_phase(conn, &instruction.id, &return_phase)?;
+                set_project_status(
+                    conn,
+                    &instruction.project_id,
+                    if return_phase == "execute" { "executing" } else { "discussing" },
+                )?;
+            }
         } else {
-            if snap.pending_peer_assist.take().is_some() {
+            if snap.pending_peer_assist.take().is_some() || !snap.pending_peer_assists.is_empty() {
+                snap.pending_peer_assists.clear();
                 save_snapshot(conn, &instruction.id, &snap)?;
             }
-            set_phase(conn, &instruction.id, return_phase)?;
+            set_phase(conn, &instruction.id, &return_phase)?;
+            set_project_status(
+                conn,
+                &instruction.project_id,
+                if return_phase == "execute" { "executing" } else { "discussing" },
+            )?;
         }
     }
     Ok(())
