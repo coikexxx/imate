@@ -3,6 +3,7 @@ import { api } from "../../api";
 import { defaultModelHint, memberModelOptions, selectableClis } from "../../lib/cliConfig";
 import { normalizeName } from "../../lib/mentions";
 import { composePersona, emptyPersona, parsePersona } from "../../lib/persona";
+import { recommendedReadonlyPermission } from "../../lib/instructionActions";
 import { keepEffortForCli, reasoningOptions, supportsReasoningEffort } from "../../lib/reasoning";
 import { validateAgent } from "../../lib/wizard";
 import type { AgentInput, CliConfig, CliInfo, DraftInput, PersonaTemplate } from "../../types";
@@ -98,6 +99,10 @@ export function AgentForm({
     const match = templates.find((t) => t.role === next.trim());
     const personaIsBlank = Object.values(parsePersona(persona)).every((text) => text === "");
     if (match && personaIsBlank) setPersona(match.persona);
+    if (!initial && !permissionLocked && permission === "") {
+      const readonlyPerm = recommendedReadonlyPermission(next, permissions);
+      if (readonlyPerm) setPermission(readonlyPerm);
+    }
   }
 
   async function submit() {

@@ -1,3 +1,4 @@
+import { isReadonlyPermission } from "../../lib/instructionActions";
 import { MAX_AGENTS } from "../../lib/wizard";
 import { shirtColor } from "../../office/layout";
 import type { Agent, AgentStatus, CliInfo } from "../../types";
@@ -53,6 +54,11 @@ export function MemberList({ agents, clis, onAdd, onEdit, statuses = {}, onMenti
                     {agent.isLeader && (
                       <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent">
                         组长
+                      </span>
+                    )}
+                    {isReadonlyPermission(agent.executionPermission) && (
+                      <span className="shrink-0 rounded border border-line bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium leading-none text-ink-secondary">
+                        只读
                       </span>
                     )}
                     <span className={`ml-auto inline-flex shrink-0 items-center gap-1 text-[11px] font-normal ${meta.color}`}>

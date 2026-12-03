@@ -232,6 +232,17 @@ export interface FileListing { entries: FileEntry[]; truncated: boolean }
 export interface FilesChanged { projectId: string; paths: string[]; changed: string[] }
 export interface RulesChanged { projectId: string; version: string }
 
+export interface AskOption {
+  label: string;
+  description: string;
+  recommended: boolean;
+}
+
+export interface PendingQuestion {
+  question: string;
+  options: AskOption[];
+}
+
 export interface Instruction {
   id: string;
   projectId: string;
@@ -250,6 +261,8 @@ export interface Instruction {
   updatedAt: number;
   finishedAt: number | null;
   elevatedAllowed: boolean;
+  goalMode?: boolean;
+  pendingQuestion?: PendingQuestion | null;
 }
 
 export interface TaskDeliverables {

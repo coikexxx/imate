@@ -62,6 +62,9 @@ export const api = {
   getProjectElevation: (projectId: string) => invoke<boolean>("get_project_elevation", { projectId }),
   saveProjectElevation: (projectId: string, allowed: boolean) =>
     invoke<boolean>("save_project_elevation", { projectId, allowed }),
+  getProjectGoalMode: (projectId: string) => invoke<boolean>("get_project_goal_mode", { projectId }),
+  saveProjectGoalMode: (projectId: string, enabled: boolean) =>
+    invoke<boolean>("save_project_goal_mode", { projectId, enabled }),
   listTasks: (instructionId: string) => invoke<TaskItem[]>("list_tasks", { instructionId }),
   getProjectRuntime: (projectId: string) => invoke<ProjectRuntime>("get_project_runtime", { projectId }),
   confirmRuntimeCleanup: (runId: string) => invoke<void>("confirm_runtime_cleanup", { runId }),

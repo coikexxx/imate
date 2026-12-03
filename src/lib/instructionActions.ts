@@ -1,3 +1,5 @@
+import type { AskOption, ExecutionPermissions } from "../types";
+
 /** 等待用户时才显示重试、补充、放弃。补充内容去掉空白后仍为空则不提交。 */
 export function instructionBarState(input: {
   projectStatus: string;
@@ -6,6 +8,40 @@ export function instructionBarState(input: {
 }): { showActions: boolean; submitSupplement: boolean } {
   const showActions = input.projectStatus === "waiting_user" && input.instructionStatus === "waiting_user";
   return { showActions, submitSupplement: showActions && input.supplement.trim().length > 0 };
+}
+
+/** 将用户点击的组长候选项格式化为回传给组长的明确决策指令。 */
+export function formatChosenOption(option: AskOption): string {
+  const label = option.label.trim();
+  const desc = option.description.trim();
+  return desc ? `已选择选项：${label}（${desc}）` : `已选择选项：${label}`;
+}
+
+const READONLY_PERMISSION_IDS = new Set(["plan", "read-only", "read"]);
+
+export function isReadonlyPermission(permission: string | null | undefined): boolean {
+  return Boolean(permission && READONLY_PERMISSION_IDS.has(permission.trim()));
+}
+
+const READONLY_ADVISORY_ROLES = new Set([
+  "审校",
+  "审查官",
+  "合规官",
+  "法务",
+  "研究员",
+  "核查员",
+  "点子王",
+  "顾问",
+]);
+
+/** 新建顾问、审查、合规或核查类角色时，若所选 CLI 提供只读权限档位，自动推荐只读档位。 */
+export function recommendedReadonlyPermission(
+  role: string,
+  permissions: ExecutionPermissions | null | undefined,
+): string | null {
+  if (!permissions || !READONLY_ADVISORY_ROLES.has(role.trim())) return null;
+  const found = permissions.options.find((opt) => READONLY_PERMISSION_IDS.has(opt.id));
+  return found ? found.id : null;
 }
 
 const TASK_STATUS_LABELS: Record<string, string> = {

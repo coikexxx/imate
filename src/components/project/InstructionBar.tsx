@@ -1,5 +1,5 @@
 import { errorHint } from "../../lib/errorHint";
-import { instructionBarState } from "../../lib/instructionActions";
+import { formatChosenOption, instructionBarState } from "../../lib/instructionActions";
 import { describeWaitReason } from "../../lib/runErrors";
 import { activeInstructionBanner } from "../../lib/verification";
 import type { Instruction, TaskItem } from "../../types";
@@ -18,6 +18,7 @@ interface Props {
   onSupplement: () => void;
   onAbandon: () => void;
   onAuthorizeElevated: (taskId: string) => void;
+  onChooseOption?: (answer: string) => void;
 }
 
 export function InstructionBar({
@@ -33,6 +34,7 @@ export function InstructionBar({
   onSupplement,
   onAbandon,
   onAuthorizeElevated,
+  onChooseOption,
 }: Props) {
   const actions = instructionBarState({
     projectStatus,
@@ -52,8 +54,71 @@ export function InstructionBar({
           <span className="inline-flex items-center rounded-md border border-line bg-surface px-1.5 py-0.5 text-[11px] font-medium text-ink">
             {activeBanner.label}
           </span>
+          {instruction?.goalMode && (
+            <span className="inline-flex items-center rounded-md border border-accent-border bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent">
+              免确认推进
+            </span>
+          )}
           <span className="min-w-0 flex-1 break-words">{activeBanner.detail}</span>
         </p>
+      </div>
+    );
+  }
+
+  const pendingQuestion = instruction?.status === "waiting_user" ? instruction.pendingQuestion : null;
+  if (pendingQuestion && pendingQuestion.options.length > 0) {
+    return (
+      <div className="border-t border-accent-border bg-accent-soft/35 px-4 py-3">
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-medium leading-5 text-ink">
+              <span className="mr-2 inline-flex items-center rounded bg-accent px-1.5 py-0.5 text-[11px] font-medium text-white">
+                待确认选项
+              </span>
+              {pendingQuestion.question}
+            </p>
+          </div>
+          <div className="grid gap-1.5 sm:grid-cols-2" role="group" aria-label="组长候选项">
+            {pendingQuestion.options.map((opt, idx) => (
+              <button
+                key={opt.label}
+                type="button"
+                disabled={busy || cleanupRequired}
+                onClick={() => onChooseOption?.(formatChosenOption(opt))}
+                className="flex flex-col items-start gap-0.5 rounded-xl border border-line bg-surface px-3 py-2 text-left transition hover:border-accent hover:bg-paper disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <span className="flex w-full items-center gap-1.5 text-xs font-medium text-ink">
+                  <span className="font-mono text-[11px] text-ink-muted">{idx + 1}.</span>
+                  <span className="truncate">{opt.label}</span>
+                  {opt.recommended && (
+                    <span className="ml-auto shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                      推荐
+                    </span>
+                  )}
+                </span>
+                {opt.description && (
+                  <span className="text-[11px] leading-4 text-ink-secondary">{opt.description}</span>
+                )}
+              </button>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <input
+              className={`${inputClass} flex-1`}
+              aria-label="补充内容"
+              placeholder="或者直接输入自定义方案要求交给组长…"
+              value={supplement}
+              disabled={busy}
+              onChange={(event) => onSupplementChange(event.target.value)}
+            />
+            <Button variant="primary" disabled={busy || cleanupRequired || !actions.submitSupplement} onClick={onSupplement}>
+              发送自定义要求
+            </Button>
+            <Button variant="danger" disabled={busy} onClick={onAbandon}>
+              放弃
+            </Button>
+          </div>
+        </div>
       </div>
     );
   }

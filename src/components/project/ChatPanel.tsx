@@ -14,6 +14,7 @@ import type { Agent, Instruction, ProjectStatus, TaskItem } from "../../types";
 import { Icon } from "../ui/Icon";
 import { Switch } from "../ui/Switch";
 import { Button } from "../ui/ui";
+import { GoalModeSwitch } from "./GoalModeSwitch";
 import { InstructionBar } from "./InstructionBar";
 import { LiveActivityStrip } from "./LiveActivityStrip";
 import { MessageContent } from "./MessageContent";
@@ -544,6 +545,7 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
           onSupplement={() => void resume("supplement", supplement)}
           onAbandon={() => void resume("abandon")}
           onAuthorizeElevated={(taskId) => void authorizeElevated(taskId)}
+          onChooseOption={(answer) => void resume("supplement", answer)}
         />
       )}
 
@@ -613,6 +615,7 @@ export function ChatPanel({ projectId, agents, folderPath, folderExists, mention
                   </p>
                 </Tips>
               </span>
+              <GoalModeSwitch projectId={projectId} disabled={!folderExists} />
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
