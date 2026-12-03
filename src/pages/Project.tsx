@@ -1,23 +1,28 @@
 import { confirm, open } from "@tauri-apps/plugin-dialog";
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router";
 import { useStore } from "zustand";
 import { api } from "../api";
 import { AppShell } from "../components/layout/AppShell";
-import { AgentForm } from "../components/project/AgentForm";
 import { ChatPanel } from "../components/project/ChatPanel";
-import { FilePreviewModal } from "../components/project/FilePreviewModal";
-import { FileTree } from "../components/project/FileTree";
 import { MemberList } from "../components/project/MemberList";
-import { ProjectUsagePanel } from "../components/project/ProjectUsagePanel";
-import { RulesPanel } from "../components/project/RulesPanel";
 import { TrajectoryPanel } from "../components/project/TrajectoryPanel";
 import { Icon } from "../components/ui/Icon";
 import { Button, Modal } from "../components/ui/ui";
 import { closedCliIds } from "../lib/cliConfig";
 import { assistantAvailable } from "../lib/clis";
-import { OfficeCanvas } from "../office/OfficeCanvas";
 import { projectStore } from "../stores/project";
+
+const AgentForm = lazy(() => import("../components/project/AgentForm").then((m) => ({ default: m.AgentForm })));
+const FilePreviewModal = lazy(() =>
+  import("../components/project/FilePreviewModal").then((m) => ({ default: m.FilePreviewModal })),
+);
+const FileTree = lazy(() => import("../components/project/FileTree").then((m) => ({ default: m.FileTree })));
+const ProjectUsagePanel = lazy(() =>
+  import("../components/project/ProjectUsagePanel").then((m) => ({ default: m.ProjectUsagePanel })),
+);
+const RulesPanel = lazy(() => import("../components/project/RulesPanel").then((m) => ({ default: m.RulesPanel })));
+const OfficeCanvas = lazy(() => import("../office/OfficeCanvas").then((m) => ({ default: m.OfficeCanvas })));
 import {
   STATUS_LABELS,
   type Agent,
@@ -53,6 +58,7 @@ export default function Project() {
   const [projectRules, setProjectRules] = useState<RuleDoc[]>([]);
   const [editing, setEditing] = useState<Editing>(null);
   const [tab, setTab] = useState<"chat" | "files" | "rules" | "usage">("chat");
+  const [rulesVisited, setRulesVisited] = useState(false);
   const [teamTab, setTeamTab] = useState<"trajectory" | "members">("trajectory");
   const [usageTick, setUsageTick] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -89,6 +95,7 @@ export default function Project() {
     setDetail(null);
     setError(null);
     setEditing(null);
+    setRulesVisited(false);
     api.getProject(id)
       .then((next) => { if (!disposed) setDetail(next); })
       .catch((e) => { if (!disposed) setError(String(e)); });
@@ -105,7 +112,6 @@ export default function Project() {
           if (!disposed) setClis(list);
         });
       });
-    api.listPersonaTemplates().then((list) => { if (!disposed) setTemplates(list); });
     return () => {
       disposed = true;
     };
@@ -209,7 +215,12 @@ export default function Project() {
 
   async function openAgentForm(target: Editing) {
     try {
-      setProjectRules(await api.listRules(id));
+      const [rulesList, personaList] = await Promise.all([
+        api.listRules(id),
+        templates.length > 0 ? Promise.resolve(templates) : api.listPersonaTemplates(),
+      ]);
+      setProjectRules(rulesList);
+      if (templates.length === 0) setTemplates(personaList);
       setEditing(target);
     } catch (failure) {
       setError(String(failure));
@@ -247,7 +258,10 @@ export default function Project() {
                 id={`project-tab-${key}`}
                 aria-controls={`project-panel-${key}`}
                 aria-selected={tab === key}
-                onClick={() => setTab(key)}
+                onClick={() => {
+                  if (key === "rules") setRulesVisited(true);
+                  setTab(key);
+                }}
               >
                 <Icon name={key} width="15" height="15" />
                 {TAB_LABELS[key]}
@@ -308,15 +322,19 @@ export default function Project() {
                 团队共同遵守的工作约定，修改保存后从下一回合自动注入通知
               </div>
               <div className="min-h-0 flex-1">
-                <RulesPanel
-                  key={`${detail.folderExists}:${project.folderPath}`}
-                  projectId={id}
-                  project={project}
-                  agents={agents}
-                  clis={clis}
-                  closedCliIds={closedClis}
-                  refreshTick={rulesTick}
-                />
+                {(rulesVisited || tab === "rules") && (
+                  <Suspense fallback={<div className="p-5 text-sm text-ink-secondary">正在载入规章面板…</div>}>
+                    <RulesPanel
+                      key={`${detail.folderExists}:${project.folderPath}`}
+                      projectId={id}
+                      project={project}
+                      agents={agents}
+                      clis={clis}
+                      closedCliIds={closedClis}
+                      refreshTick={rulesTick}
+                    />
+                  </Suspense>
+                )}
               </div>
             </div>
 
@@ -327,13 +345,15 @@ export default function Project() {
                 </div>
                 <div className="min-h-0 flex-1">
                   {detail.folderExists ? (
-                    <FileTree
-                      key={project.folderPath}
-                      projectId={id}
-                      changed={changedFiles}
-                      tick={filesTick}
-                      onPreviewFile={setPreviewFile}
-                    />
+                    <Suspense fallback={<div className="p-5 text-sm text-ink-secondary">正在载入项目文件…</div>}>
+                      <FileTree
+                        key={project.folderPath}
+                        projectId={id}
+                        changed={changedFiles}
+                        tick={filesTick}
+                        onPreviewFile={setPreviewFile}
+                      />
+                    </Suspense>
                   ) : (
                     <p className="p-5 text-sm text-ink-muted">项目文件夹不存在，无法列出文件。</p>
                   )}
@@ -347,7 +367,9 @@ export default function Project() {
                   按成员与项目汇总已结束回合的真实回报用量 · 每次回合结束后自动刷新
                 </div>
                 <div className="min-h-0 flex-1 overflow-y-auto">
-                  <ProjectUsagePanel projectId={id} clis={clis} refreshTick={usageTick} />
+                  <Suspense fallback={<div className="p-5 text-sm text-ink-secondary">正在载入用量明细…</div>}>
+                    <ProjectUsagePanel projectId={id} clis={clis} refreshTick={usageTick} />
+                  </Suspense>
                 </div>
               </div>
             )}
@@ -364,7 +386,9 @@ export default function Project() {
             </div>
 
             <div className="studio-office">
-              <OfficeCanvas agents={agents} statuses={agentStatuses} />
+              <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-ink-muted">正在加载工作室沙盘…</div>}>
+                <OfficeCanvas agents={agents} statuses={agentStatuses} />
+              </Suspense>
             </div>
 
             <div className="studio-team-tabs" role="tablist" aria-label="团队现场视图">
@@ -411,41 +435,43 @@ export default function Project() {
 
         {editing && (
           <Modal title={editingAgent ? `编辑成员：${editingAgent.name}` : "添加成员"} onClose={() => setEditing(null)}>
-            <AgentForm
-              key={editingAgent?.id ?? "new"}
-              initial={editingAgent ?? undefined}
-              permissionLocked={Boolean(editingAgent && (activeRunId || project.status !== "idle"))}
-              clis={clis}
-              templates={templates}
-              takenNames={agents.filter((a) => a.id !== editingAgent?.id).map((a) => a.name)}
-              forceLeader={editingAgent ? editingAgent.isLeader : agents.length === 0}
-              submitLabel={editingAgent ? "保存" : "添加"}
-              onSubmit={saveAgent}
-              onCancel={() => setEditing(null)}
-              draftContext={
-                detail.folderExists && assistantReady
-                  ? {
-                      projectId: id,
-                      folderPath: project.folderPath,
-                      projectName: project.name,
-                      description: project.description,
-                      rules: projectRules,
-                      members: agents.map((agent) => ({
-                        name: agent.name,
-                        role: agent.role,
-                        persona: agent.persona,
-                      })),
-                    }
-                  : undefined
-              }
-              assistantUnavailableReason={
-                !detail.folderExists
-                  ? "项目文件夹不存在，无法起草"
-                  : !assistantReady
-                    ? "没有已安装且已接入的 CLI"
+            <Suspense fallback={<div className="py-6 text-sm text-ink-secondary">正在载入成员表单…</div>}>
+              <AgentForm
+                key={editingAgent?.id ?? "new"}
+                initial={editingAgent ?? undefined}
+                permissionLocked={Boolean(editingAgent && (activeRunId || project.status !== "idle"))}
+                clis={clis}
+                templates={templates}
+                takenNames={agents.filter((a) => a.id !== editingAgent?.id).map((a) => a.name)}
+                forceLeader={editingAgent ? editingAgent.isLeader : agents.length === 0}
+                submitLabel={editingAgent ? "保存" : "添加"}
+                onSubmit={saveAgent}
+                onCancel={() => setEditing(null)}
+                draftContext={
+                  detail.folderExists && assistantReady
+                    ? {
+                        projectId: id,
+                        folderPath: project.folderPath,
+                        projectName: project.name,
+                        description: project.description,
+                        rules: projectRules,
+                        members: agents.map((agent) => ({
+                          name: agent.name,
+                          role: agent.role,
+                          persona: agent.persona,
+                        })),
+                      }
                     : undefined
-              }
-            />
+                }
+                assistantUnavailableReason={
+                  !detail.folderExists
+                    ? "项目文件夹不存在，无法起草"
+                    : !assistantReady
+                      ? "没有已安装且已接入的 CLI"
+                      : undefined
+                }
+              />
+            </Suspense>
             {editingAgent && !editingAgent.isLeader && (
               <div className="mt-4 border-t border-line pt-4">
                 <Button variant="danger" onClick={() => removeAgent(editingAgent)}>
@@ -457,15 +483,17 @@ export default function Project() {
         )}
 
         {previewFile && (
-          <FilePreviewModal
-            key={previewFile}
-            projectId={id}
-            folderPath={project.folderPath}
-            path={previewFile}
-            projectBusy={Boolean(activeRunId) || effectiveStatus === "discussing" || effectiveStatus === "executing"}
-            onSelectPath={setPreviewFile}
-            onClose={() => setPreviewFile(null)}
-          />
+          <Suspense fallback={null}>
+            <FilePreviewModal
+              key={previewFile}
+              projectId={id}
+              folderPath={project.folderPath}
+              path={previewFile}
+              projectBusy={Boolean(activeRunId) || effectiveStatus === "discussing" || effectiveStatus === "executing"}
+              onSelectPath={setPreviewFile}
+              onClose={() => setPreviewFile(null)}
+            />
+          </Suspense>
         )}
       </div>
     </AppShell>
