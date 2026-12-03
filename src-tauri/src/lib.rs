@@ -64,6 +64,8 @@ pub fn run() {
             commands::list_tasks,
             commands::get_project_elevation,
             commands::save_project_elevation,
+            commands::get_project_goal_mode,
+            commands::save_project_goal_mode,
             commands::retry_blocked_task,
             commands::get_project_runtime,
             commands::confirm_runtime_cleanup,

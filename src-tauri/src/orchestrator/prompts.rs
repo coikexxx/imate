@@ -16,8 +16,14 @@ const CONSTRAINTS: &str = "\
 
 const PROTOCOL: &str = "\
 # 指令协议\n\
-回复末尾只能有一个闭合的 imates 代码块，之前的文字是发言。代码块内必须是合法 JSON 对象且必填 action 字段（reply / discuss / assign / rework）。\n\
-reply 需要 message。discuss 需要 to 和 topic。assign 需要 decision 和 tasks，每项含 to、title、detail，可选 replaces_task_id 与 deliverables（files、requiredHeadings、criteria、checkCommand，用于自动核验客观产物）。\n\
+回复末尾只能有一个闭合的 imates 代码块，之前的文字是发言。代码块内必须是合法 JSON 对象且必填 action 字段（reply / discuss / assign / rework / ask）。\n\
+reply 需要 message。\n\
+discuss 需要 to（可同时指定多名成员显示名数组）和 topic，可选 mode 字段区分三种协作逻辑：\n\
+- \"independent\"（独立出方案）：系统自动盲隔离组长初稿与历史讨论，让多名成员背靠背各自产出独立方案；\n\
+- \"advisor\"（顾问评议）：在已有方案或上下文基础上补充盲点与意见，不重写平行全文；\n\
+- \"review\"（风险审查）：按【阻断问题】与【改进建议】两级把关交付风险。\n\
+ask 需要 question 与 options（2~5 项数组，每项含 label、可选 description、可选 recommended 布尔值），用于在路线分歧时输出选项请用户拍板确认（仅在未开启长任务免确认推进时使用）。\n\
+assign 需要 decision 和 tasks，每项含 to、title、detail，可选 replaces_task_id 与 deliverables（files、requiredHeadings、criteria、checkCommand，用于自动核验客观产物）。\n\
 to 字段必须精确填写上方花名册中的成员显示名（如花名册第一列所示），严禁自造英文代号或未登记的 ID。\n\
 rework 可打回单个任务（task_id、feedback），也可使用 tasks: [{\"task_id\":\"...\",\"feedback\":\"...\"}] 一次并行打回多个互不冲突的任务。\n\
 replaces_task_id 只能引用本条指令内尚未被替代的 failed/cancelled 任务，同一批不能重复替代；跨指令重试请新建任务，不要填写 replaces_task_id。旧消息里的任务编号不代表本条指令的任务。\n\
@@ -76,6 +82,12 @@ pub struct TeamSnapshot<'a> {
     pub delivered_rules_version: Option<&'a str>,
     /// 为 true 表示当前 Discuss 回合由组长在验收阶段发起，用于只读交叉审校产出。
     pub peer_review: bool,
+    /// 显式协作模式（`independent` / `advisor` / `review`）。
+    pub collab_mode: Option<super::protocol::CollabMode>,
+    /// 若为成员互 `@` 触发的同级协助回合，记录呼叫方显示名。
+    pub peer_from_name: Option<&'a str>,
+    /// 是否处于「长任务免确认推进」（Goal 锁定）模式。
+    pub goal_mode: bool,
 }
 
 pub fn build_leader_prompt(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
@@ -144,28 +156,74 @@ fn render(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
     Ok(sections.join("\n\n"))
 }
 
+fn render_goal_lock(goal_mode: bool) -> &'static str {
+    if goal_mode {
+        "\n【长任务免确认推进（Goal 模式）已锁定】：本条指令全程免人工确认阻断。严禁输出 ask 动作停下等待用户选择；遇到协作模式（independent / advisor / review）或技术路线取舍时，请自主选定最优方案并直接推进；审查阶段无阻断级问题时直接合并建议签收，一鼓作气跑完整个任务。"
+    } else {
+        "\n若存在影响全局方向的关键协作方式（如是否需要多模型盲出独立方案 vs 快通道直接执行）或架构分歧，可使用 ask 输出 2~4 个清晰候选项（首项标 recommended: true）交用户确认后再推进。"
+    }
+}
+
+fn render_inline_mentions(goal: &str, roster: &[Agent]) -> String {
+    let mentioned = crate::chat::extract_inline_mentions(goal, roster);
+    if mentioned.is_empty() {
+        return String::new();
+    }
+    let list = mentioned
+        .iter()
+        .map(|a| format!("@{}（{}）", a.name.trim(), a.role.trim()))
+        .collect::<Vec<_>>()
+        .join("、");
+    format!(
+        "\n# 用户点名协作要求\n用户在原指令中按序点名了：{list}。请严格尊重用户指定的角色分工与先后顺序，通过 discuss（independent / advisor / review）与 assign 调度这些角色完成协作。"
+    )
+}
+
 fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
+    let goal_hint = render_goal_lock(snapshot.goal_mode);
     let body = match stage {
-        Stage::Triage => format!(
-            "# 组长研判\n当前目标：{}\n单人快通道：能直接答复就使用 reply；目标单一明确时可直接一步 assign 给最合适的一名成员，不要为了显得忙而发起多余讨论。\n\
+        Stage::Triage => {
+            let mention_hint = render_inline_mentions(snapshot.goal, snapshot.roster);
+            format!(
+                "# 组长研判\n当前目标：{}{mention_hint}{goal_hint}\n单人快通道：能直接答复就使用 reply；目标单一明确时可直接一步 assign 给最合适的一名成员，不要为了显得忙而发起多余讨论。\n\
+需要多视角碰撞大方案时，优先用 discuss 设 mode=\"independent\" 让多名成员盲出独立方案（系统会自动隔离你的初稿）；只需挑刺补漏时用 mode=\"advisor\"。\n\
 派工时每个任务的 detail 要写清要做什么、交付什么、怎样算完成，必要时附带 deliverables（files/requiredHeadings/criteria/checkCommand）供系统自动核验；\
 把互不冲突的不同文件任务分给不同成员并声明 deliverables.files 时，系统会自动并行执行以提速。\n\
 把活拆小：单个执行任务控制在十分钟左右，预计更久的拆成多个可独立验证的任务。快速给出简洁结论与合法指令块。\n\n{PROTOCOL}",
-            snapshot.goal.trim()
+                snapshot.goal.trim()
+            )
+        }
+        Stage::Discuss if snapshot.peer_from_name.is_some() => format!(
+            "# 同事点名协助（来自 @{}）\n原项目目标：{}\n协助问题：{}\n请站在你的职责视角给出只读专业解答、核查结论或接口约定建议。本回合严禁修改任何文件；直奔问题核心（约 150~350 字）。\n如需再请另一位同事补充核对，可在末尾单独一行写：协助请求：@成员名｜<具体问题>。",
+            snapshot.peer_from_name.unwrap_or("成员"),
+            snapshot.goal.trim(),
+            snapshot.topic.trim()
         ),
-        Stage::Discuss if snapshot.peer_review => format!(
-            "# 只读交叉审校\n审校议题：{}\n请只读检查当前批次任务的交付产物与汇报，指出具体缺口、风险或给出放行结论。\n本回合严禁修改任何文件；聚焦关键交付物，精炼回复（约 200~400 字）。\n\n当前任务与客观核验事实：\n{}",
-            snapshot.topic.trim(),
-            format_tasks(snapshot.tasks)
+        Stage::Discuss
+            if snapshot.collab_mode == Some(super::protocol::CollabMode::Review) || snapshot.peer_review =>
+        {
+            format!(
+                "# 风险分级审查（只读把关）\n审查议题：{}\n请只读检查交付产物与汇报，严格按以下两级给出结论：\n\
+1. 【阻断问题】：仅限会导致安全/隐私风险、崩溃、数据错误、核心需求缺失或违背硬性规章的严重问题（若无必须写「【阻断问题】无」）；\n\
+2. 【改进建议】：不阻塞上线的体验、文风、命名或后续边缘优化建议。\n\
+本回合严禁修改任何文件，严禁把次要建议夸大为阻断问题，精炼回复（约 200~400 字）。\n\n当前任务与客观核验事实：\n{}",
+                snapshot.topic.trim(),
+                format_tasks(snapshot.tasks)
+            )
+        }
+        Stage::Discuss if snapshot.collab_mode == Some(super::protocol::CollabMode::Independent) => format!(
+            "# 独立出方案（盲隔离提案）\n原始目标：{}\n方案议题：{}\n系统已刻意隔离其他模型的初稿以保护你的独立思考框架。请结合项目规章与你的专业定位，独立给出一套完整、可直接落地的方案（含核心思路、关键取舍与风险点，约 250~500 字）。本回合不得修改任何文件。",
+            snapshot.goal.trim(),
+            snapshot.topic.trim()
         ),
         Stage::Discuss => format!(
-            "# 成员讨论\n议题：{}\n请给出立场和理由，可以反驳他人。本回合不得修改文件；直奔重点、精炼发言（约 200~400 字），非必要不扫描无关目录或联网检索。",
+            "# 顾问评议与讨论\n议题：{}\n请在已有上下文或初稿基础上指出盲点、风险与增量改进意见（可反驳他人，不要推倒重写平行全文）。本回合不得修改文件；直奔重点、精炼发言（约 200~400 字），非必要不扫描无关目录或联网检索。\n如需点名其他成员补充核对，可在末尾单独一行写：协助请求：@成员名｜<具体问题>。",
             snapshot.topic.trim()
         ),
         Stage::Decide => {
             let remaining = snapshot.discuss_round_limit.saturating_sub(snapshot.discuss_rounds);
             let mut text = format!(
-                "# 组长裁定\n当前是第 {} 轮，已用 {} 轮，剩余 {} 轮。",
+                "# 组长裁定\n当前是第 {} 轮，已用 {} 轮，剩余 {} 轮。{goal_hint}",
                 snapshot.round_index, snapshot.discuss_rounds, remaining
             );
             if remaining == 0 {
@@ -186,6 +244,7 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
 开始前先做权限预检：仅在需要外部命令/环境时用一条几秒钟的只读命令确认关键工具可用（例如 npm --version、psql --version、which docker），再开始耗时的改动。\n\
 如果某个操作被权限拦截且无法绕过，不要声称它已经完成，也不要反复重试或绕路；立即收尾，\
 在汇报末尾单独一行写：受阻：<操作>｜<原文摘要>。\n\
+如需其他成员提供只读核对或顾问协助（不得转包本职编码/写作），可在汇报末尾单独一行写：协助请求：@成员名｜<具体问题>。\n\
 完成后给出简短汇报：做了什么、改了哪些文件、还有什么遗留问题。\n\
 你只汇报自己的任务，不能宣布整条指令完成。",
                 task.id, task.title, task.detail.trim()
@@ -196,21 +255,22 @@ fn stage_body(stage: Stage, snapshot: &TeamSnapshot<'_>) -> AppResult<String> {
                 "本条指令不允许返工：不要使用 rework，违反规章或越界时用 assign 重新派工或 reply 说明。".to_string()
             } else {
                 format!(
-                    "违反规章或越界时，可用 rework 打回当前有效批次中未被替代的 done/failed 任务。\
-必须写任务编号，每个任务最多返工 {} 次；若多个不同文件的任务同时需要修订，优先用 rework.tasks 一次并行打回，避免多轮串行等待。需要处理其他未完成的工作时，用 assign 派发新任务。",
+                    "违反规章、客观门禁失败或存在【阻断问题】时，可用 rework 打回当前有效批次中未被替代的 done/failed 任务。\
+必须写任务编号，每个任务最多返工 {} 次；若多个不同文件的任务同时需要修订，优先用 rework.tasks 一次并行打回，避免多轮串行等待。\
+注意分级放行原则：若审查仅提出非阻断的【改进建议】（无安全/崩溃/数据错误/硬规章违背），严禁消耗返工轮次打回，请将有价值的建议整理附在 reply 交付说明中直接签收！需要处理其他未完成的工作时，用 assign 派发新任务。",
                     snapshot.rework_limit
                 )
             };
             let remaining_discuss = snapshot.discuss_round_limit.saturating_sub(snapshot.discuss_rounds);
             let review_discuss_rule = if remaining_discuss > 0 {
                 format!(
-                    "如需多视角复核重要产出，可使用 discuss 指派其他成员进行只读并行交叉审校（当前剩余 {remaining_discuss} 轮讨论/审校额度），审校后回到本阶段拍板。"
+                    "如需多视角复核重要产出，可使用 discuss（mode=\"review\"）指派其他成员进行只读并行风险审查（当前剩余 {remaining_discuss} 轮讨论/审校额度），审校后回到本阶段拍板。"
                 )
             } else {
                 "讨论/审校轮次已用满，请直接用 reply、rework 或 assign 做出验收决定。".to_string()
             };
             format!(
-                "# 组长验收\n对照项目规章、客观产物核验结果和各成员的边界检查。{rework_rule}\n{review_discuss_rule}\n\
+                "# 组长验收\n对照项目规章、客观产物核验结果和各成员的边界检查。{goal_hint}\n{rework_rule}\n{review_discuss_rule}\n\
 状态 blocked 表示任务因权限受阻没有完成，不算完成；它需要用户授权后才能重跑。\n\
 需要新派工时同样把活拆小：单个执行任务控制在十分钟左右。\n{}\n\n{PROTOCOL}",
                 format_tasks(snapshot.tasks)
@@ -334,6 +394,9 @@ mod tests {
             intervention_note: "用户补充了验收标准", recovery: false, fresh_session: false,
             delivered_rules_version: None,
             peer_review: false,
+            collab_mode: None,
+            peer_from_name: None,
+            goal_mode: false,
         }
     }
 

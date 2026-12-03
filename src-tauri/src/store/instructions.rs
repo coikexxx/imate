@@ -81,6 +81,12 @@ pub struct Instruction {
     pub finished_at: Option<i64>,
     /// 用户允许这条指令在权限受阻时自动用最高权限重跑。
     pub elevated_allowed: bool,
+    /// 这条指令创建时冻结的「长任务免确认推进」（Goal 模式）状态。
+    #[serde(default)]
+    pub goal_mode: bool,
+    /// 当组长发出 `ask` 交互确认且处于等待用户状态时，携带结构化问题与候选项。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<crate::orchestrator::protocol::PendingQuestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -151,6 +157,19 @@ fn invalid(message: impl Into<String>) -> AppError {
 }
 
 fn instruction_from_row(row: &Row) -> rusqlite::Result<Instruction> {
+    let context_snapshot_json: Option<String> = row.get(11)?;
+    let (goal_mode, pending_question) = context_snapshot_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .map(|val| {
+            let gm = val.get("goalMode").and_then(|v| v.as_bool()).unwrap_or(false);
+            let pq = val
+                .get("pendingQuestion")
+                .filter(|v| !v.is_null())
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            (gm, pq)
+        })
+        .unwrap_or((false, None));
     Ok(Instruction {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -163,12 +182,14 @@ fn instruction_from_row(row: &Row) -> rusqlite::Result<Instruction> {
         turn_count: row.get(8)?,
         current_batch: row.get(9)?,
         resume_phase: row.get(10)?,
-        context_snapshot_json: row.get(11)?,
+        context_snapshot_json,
         wait_reason: row.get(12)?,
         created_at: row.get(13)?,
         updated_at: row.get(14)?,
         finished_at: row.get(15)?,
         elevated_allowed: row.get(16)?,
+        goal_mode,
+        pending_question,
     })
 }
 

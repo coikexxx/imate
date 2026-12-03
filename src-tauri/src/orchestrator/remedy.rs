@@ -108,6 +108,11 @@ pub fn rebuild_turn(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Ap
                 (prompt, bound, String::new())
             }
         }
+    } else if instruction.phase == "direct" {
+        let content = load_snapshot(&instruction.context_snapshot_json)?.mention
+            .map(|mention| mention.content).ok_or_else(|| invalid("点名内容已经不在了"))?;
+        let (prompt, bound) = compose_mention(&tx, &instruction, &agent, &content)?;
+        (prompt, bound, String::new())
     } else if run.is_leader.unwrap_or(agent.is_leader) {
         let stage = match instruction.phase.as_str() {
             "decide" => Stage::Decide,
@@ -124,9 +129,21 @@ pub fn rebuild_turn(conn: &Connection, run_id: &str, outcome: &RunOutcome) -> Ap
         compose_prompt(&tx, &instruction, &agent, Stage::Discuss, None, &topic, None)?
     };
     // 同一逻辑回合只补救一次：会话重建后的回合不再触发协议重发。
-    let new_run = insert_run_with(&tx, &agent, &run.mode, &instruction.id, run.task_id.as_deref(), bound, run.elevated, true, &rules_ver)?;
+    let new_run = super::state::insert_run_full(
+        &tx,
+        &agent,
+        &run.mode,
+        &instruction.id,
+        run.task_id.as_deref(),
+        bound,
+        run.elevated,
+        true,
+        run.isolated_session,
+        &rules_ver,
+    )?;
     tx.commit()?;
     let mut rebuilt = spec(new_run, agent.id, &instruction.id, run.task_id.clone(), &run.mode, prompt, bound, run.elevated);
+    rebuilt.isolated_session = run.isolated_session;
     rebuilt.stage_label = if run.mode == "execute" {
         if let Some(task_id) = run.task_id.as_deref() {
             let title = instructions::get_task(conn, task_id).ok().map(|t| t.title);

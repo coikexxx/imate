@@ -369,7 +369,7 @@ pub(super) async fn run_orchestrated(
             .map_err(|_| "无法读取应用配置")?;
         let project = projects::get(&conn, project_id).map_err(|_| "项目不存在")?;
         let folder = Path::new(&project.folder_path).canonicalize().map_err(|_| "项目目录不存在或无法读取")?;
-        let session = if crate::execution_permissions::isolated_elevation(&agent.cli, agent.execution_permission.as_deref(), &spec.mode, spec.elevated) {
+        let session = if spec.isolated_session || crate::execution_permissions::isolated_elevation(&agent.cli, agent.execution_permission.as_deref(), &spec.mode, spec.elevated) {
             None
         } else {
             runs::resumable_session(&conn, &agent, &spec.mode)
@@ -611,6 +611,19 @@ pub fn save_project_elevation(state: State<'_, AppState>, project_id: String, al
     Ok(allowed)
 }
 
+#[tauri::command]
+pub fn get_project_goal_mode(state: State<'_, AppState>, project_id: String) -> AppResult<bool> {
+    let conn = lock(&state)?;
+    projects::goal_mode_enabled(&conn, &project_id)
+}
+
+#[tauri::command]
+pub fn save_project_goal_mode(state: State<'_, AppState>, project_id: String, enabled: bool) -> AppResult<bool> {
+    let conn = lock(&state)?;
+    projects::set_goal_mode_enabled(&conn, &project_id, enabled)?;
+    Ok(enabled)
+}
+
 impl AppState {
     pub(super) fn accept_team_message(&self, project_id: &str, text: &str) -> AppResult<AcceptedMessage> {
         let runtime = self.runtime_lock()?;
@@ -627,7 +640,10 @@ impl AppState {
             return Ok(AcceptedMessage::Queued(SendMessageResponse { run_id, user_message, agent_message_id: 0 }));
         }
         runtime.ensure_project_idle(project_id)?;
-        if text.starts_with('@') && active.is_none() { return Ok(AcceptedMessage::Direct); }
+        let roster = agents::list(&conn, project_id)?;
+        if crate::chat::is_single_direct_mention(text, &roster) && active.is_none() {
+            return Ok(AcceptedMessage::Direct);
+        }
         let instruction = crate::orchestrator::begin_user_instruction(&conn, project_id, text)?;
         Ok(AcceptedMessage::Instruction(instruction))
     }

@@ -40,7 +40,7 @@ pub fn apply_outcome_with_verification(
     }
     let agent = agents::get(conn, &run.agent_id)?;
     let is_leader = run.is_leader.unwrap_or(agent.is_leader);
-    if run.mode == "execute" && run.task_id.is_none() {
+    if instruction.phase == "direct" || (run.mode == "execute" && run.task_id.is_none()) {
         apply_mention(conn, &run, &instruction, &agent, outcome)
     } else if run.mode == "execute" {
         apply_execute(conn, &run, &instruction, &agent, outcome, verification)
@@ -188,15 +188,42 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
             remember_agent(&tx, run, agent, outcome)?;
             tx.commit()?;
         }
-        ActionKind::Discuss { to, topic } => {
+        ActionKind::Discuss { to, topic, mode } => {
             let tx = conn.unchecked_transaction()?;
             save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
+            let effective_mode = mode.unwrap_or(if instruction.phase == "review" {
+                super::protocol::CollabMode::Review
+            } else {
+                super::protocol::CollabMode::Advisor
+            });
+            let names = to
+                .iter()
+                .filter_map(|id| roster.iter().find(|m| m.id == *id).map(|m| format!("@{}", m.name.trim())))
+                .collect::<Vec<_>>()
+                .join(" ");
+            messages::insert(
+                &tx,
+                &instruction.project_id,
+                "system",
+                None,
+                "system",
+                &format!("组长点名【{}】：{} —— {}", effective_mode.label(), names, topic.trim()),
+            )?;
             let return_phase = if instruction.phase == "review" { "review" } else { "decide" }.to_string();
             let prev = load_snapshot(&instruction.context_snapshot_json)?;
             let stored = StoredSnapshot {
-                pending: Some(StoredPending::Discuss { agent_ids: to, topic, launched: false, return_phase }),
+                pending: Some(StoredPending::Discuss {
+                    agent_ids: to,
+                    topic,
+                    launched: false,
+                    return_phase,
+                    collab_mode: Some(effective_mode),
+                    peer_from_agent_id: None,
+                }),
                 limits: prev.limits,
                 elevated_agents: prev.elevated_agents,
+                goal_mode: prev.goal_mode,
+                peer_hops: prev.peer_hops,
                 ..StoredSnapshot::default()
             };
             tx.execute(
@@ -207,6 +234,50 @@ pub(super) fn apply_leader(conn: &Connection, run: &RunRow, instruction: &Instru
             finish_run(&tx, &run.id, outcome, "ok")?;
             remember_agent(&tx, run, agent, outcome)?;
             tx.commit()?;
+        }
+        ActionKind::Ask { question, options } => {
+            let mut snap = load_snapshot(&instruction.context_snapshot_json)?;
+            if snap.goal_mode {
+                let chosen = options
+                    .iter()
+                    .find(|o| o.recommended)
+                    .or_else(|| options.first())
+                    .cloned()
+                    .ok_or_else(|| invalid("ask 缺少候选项"))?;
+                let tx = conn.unchecked_transaction()?;
+                save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
+                let auto_note = format!("已按【长任务免确认推进】自动选定：{}", chosen.label);
+                messages::insert(&tx, &instruction.project_id, "system", None, "system", &auto_note)?;
+                let origin = instruction.phase.clone();
+                snap.pending_question = None;
+                snap.intervention_note = Some(format!("{auto_note}（原问题：{question}）"));
+                save_snapshot(&tx, &instruction.id, &snap)?;
+                tx.execute(
+                    "UPDATE instructions SET phase = 'intervention', resume_phase = COALESCE(resume_phase, ?1), wait_reason = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![origin, auto_note, now_ms(), instruction.id],
+                )?;
+                set_project_status(&tx, &instruction.project_id, "discussing")?;
+                finish_run(&tx, &run.id, outcome, "ok")?;
+                remember_agent(&tx, run, agent, outcome)?;
+                tx.commit()?;
+            } else {
+                let tx = conn.unchecked_transaction()?;
+                save_speech(&tx, instruction, agent, &run.id, &parsed.speech)?;
+                snap.pending_question = Some(super::protocol::PendingQuestion {
+                    question: question.clone(),
+                    options,
+                });
+                save_snapshot(&tx, &instruction.id, &snap)?;
+                let wait_reason = format!("待确认选项：{question}");
+                tx.execute(
+                    "UPDATE instructions SET status = 'waiting_user', wait_reason = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![wait_reason, now_ms(), instruction.id],
+                )?;
+                set_project_status(&tx, &instruction.project_id, "waiting_user")?;
+                finish_run(&tx, &run.id, outcome, "ok")?;
+                remember_agent(&tx, run, agent, outcome)?;
+                tx.commit()?;
+            }
         }
         ActionKind::Rework { items } => {
             let tx = conn.unchecked_transaction()?;
@@ -300,6 +371,17 @@ pub(super) fn apply_execute(
     if failed_this_task && !snap.wave_failed {
         snap.wave_failed = true;
         snap_dirty = true;
+    } else if outcome.status == "ok"
+        && !failed_this_task
+        && !snap.requeued_in_wave.contains(&task_id)
+        && snap.peer_hops < MAX_PEER_HOPS
+        && snap.pending_peer_assist.is_none()
+    {
+        let roster = agents::list(conn, &instruction.project_id)?;
+        if let Some(assist) = crate::chat::parse_peer_assist(&content, &agent.id, &roster) {
+            snap.pending_peer_assist = Some((agent.id.clone(), assist.target_agent_ids, assist.question));
+            snap_dirty = true;
+        }
     }
     if snap_dirty {
         save_snapshot(conn, &instruction.id, &snap)?;
@@ -307,6 +389,51 @@ pub(super) fn apply_execute(
     finish_run(conn, &run.id, outcome, &outcome.status)?;
     remember_agent(conn, run, agent, outcome)?;
     finish_execute_wave(conn, instruction)
+}
+
+const MAX_PEER_HOPS: u32 = 3;
+
+fn launch_peer_assist(
+    conn: &Connection,
+    instruction_id: &str,
+    project_id: &str,
+    snap: &mut StoredSnapshot,
+    from_id: String,
+    targets: Vec<String>,
+    question: String,
+    return_phase: &str,
+) -> AppResult<()> {
+    let roster = agents::list(conn, project_id)?;
+    let from_name = roster
+        .iter()
+        .find(|m| m.id == from_id)
+        .map(|m| m.name.trim())
+        .unwrap_or("成员");
+    let to_names = targets
+        .iter()
+        .filter_map(|id| roster.iter().find(|m| m.id == *id).map(|m| format!("@{}", m.name.trim())))
+        .collect::<Vec<_>>()
+        .join(" ");
+    messages::insert(
+        conn,
+        project_id,
+        "system",
+        None,
+        "system",
+        &format!("@{from_name} 呼叫 {to_names} 协助：{question}"),
+    )?;
+    snap.peer_hops += 1;
+    snap.pending = Some(StoredPending::Discuss {
+        agent_ids: targets,
+        topic: question,
+        launched: false,
+        return_phase: return_phase.to_string(),
+        collab_mode: Some(super::protocol::CollabMode::Advisor),
+        peer_from_agent_id: Some(from_id),
+    });
+    save_snapshot(conn, instruction_id, snap)?;
+    set_phase(conn, instruction_id, "discuss")?;
+    set_project_status(conn, project_id, "discussing")
 }
 
 /// 并行/串行执行波次的统一收口：只要同波次还有其他任务在跑，先等待全部落库，
@@ -346,6 +473,13 @@ fn finish_execute_wave(conn: &Connection, instruction: &Instruction) -> AppResul
         return Ok(());
     }
     if next_phase == "review" {
+        if !wave_failed && snap.peer_hops < MAX_PEER_HOPS {
+            if let Some((from_id, targets, question)) = snap.pending_peer_assist.take() {
+                return launch_peer_assist(conn, &fresh.id, &fresh.project_id, &mut snap, from_id, targets, question, "review");
+            }
+        }
+        snap.pending_peer_assist = None;
+        save_snapshot(conn, &fresh.id, &snap)?;
         set_phase(conn, &fresh.id, "review")?;
         set_project_status(conn, &fresh.project_id, "discussing")?;
     } else {
@@ -439,17 +573,39 @@ pub(super) fn apply_member_discuss(conn: &Connection, instruction: &Instruction,
         messages::insert(conn, &instruction.project_id, "system", None, "system", &format!("{} 本轮未发言：{reason}", agent.name))?;
         finish_run(conn, &run.id, outcome, &outcome.status)?;
     }
-    remember_agent(conn, &run, agent, outcome)?;
+    if !run.isolated_session {
+        remember_agent(conn, &run, agent, outcome)?;
+    }
+    if outcome.status == "ok" && !run.isolated_session {
+        let mut snap = load_snapshot(&instructions::get(conn, &instruction.id)?.context_snapshot_json)?;
+        if snap.peer_hops < MAX_PEER_HOPS && snap.pending_peer_assist.is_none() {
+            let roster = agents::list(conn, &instruction.project_id)?;
+            if let Some(assist) = crate::chat::parse_peer_assist(&outcome.final_text, &agent.id, &roster) {
+                snap.pending_peer_assist = Some((agent.id.clone(), assist.target_agent_ids, assist.question));
+                save_snapshot(conn, &instruction.id, &snap)?;
+            }
+        }
+    }
     if running_count(conn, &instruction.id)? == 0 {
-        let return_phase = match load_snapshot(&instruction.context_snapshot_json)?.pending {
+        let fresh = instructions::get(conn, &instruction.id)?;
+        let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
+        let return_phase = match &snap.pending {
             Some(StoredPending::Discuss { return_phase, .. }) if return_phase == "review" => "review",
             _ => "decide",
         };
         if has_queued(conn, &instruction.id)? {
+            snap.pending_peer_assist = None;
+            save_snapshot(conn, &instruction.id, &snap)?;
             ensure_resume_phase(conn, &instruction.id, return_phase)?;
             let fresh = instructions::get(conn, &instruction.id)?;
             arm_next_input(conn, &fresh)?;
+        } else if snap.peer_hops < MAX_PEER_HOPS && snap.pending_peer_assist.is_some() {
+            let (from_id, targets, question) = snap.pending_peer_assist.take().unwrap();
+            launch_peer_assist(conn, &instruction.id, &instruction.project_id, &mut snap, from_id, targets, question, return_phase)?;
         } else {
+            if snap.pending_peer_assist.take().is_some() {
+                save_snapshot(conn, &instruction.id, &snap)?;
+            }
             set_phase(conn, &instruction.id, return_phase)?;
         }
     }

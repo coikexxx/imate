@@ -1,7 +1,7 @@
 //! 组长回合最终文本末尾的 `imates` 指令块。
 //! 只认唯一、闭合、位于末尾的围栏；围栏前的文字是发言，不参与调度。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
@@ -68,13 +68,52 @@ pub struct ReworkItem {
     pub feedback: String,
 }
 
+/// 三种协作语义：`independent`（盲出独立方案）、`advisor`（当顾问评议）、`review`（风险分级审查）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CollabMode {
+    Independent,
+    Advisor,
+    Review,
+}
+
+impl CollabMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Independent => "独立出方案",
+            Self::Advisor => "顾问评议",
+            Self::Review => "风险审查",
+        }
+    }
+}
+
+/// 组长向用户发起选项确认时的单个候选项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AskOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// 挂起等待用户点选的组长确认问题。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingQuestion {
+    pub question: String,
+    pub options: Vec<AskOption>,
+}
+
 /// 已绑定成员 ID 的动作。`to` 是 Agent ID，不再是显示名。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionKind {
     Reply { message: String },
-    Discuss { to: Vec<String>, topic: String },
+    Discuss { to: Vec<String>, topic: String, mode: Option<CollabMode> },
     Assign { decision: String, tasks: Vec<AssignedTask> },
     Rework { items: Vec<ReworkItem> },
+    Ask { question: String, options: Vec<AskOption> },
 }
 
 /// 派工清单中的一项。`to` 是绑定后的 Agent ID。
@@ -226,11 +265,19 @@ fn parse_action(json: &str, agents: &[Agent]) -> AppResult<ProtocolAction> {
             ActionKind::Reply { message: require_text(obj.get("message"), "message", LONG_MAX)? }
         }
         "discuss" => {
-            expect_keys(obj, &["action", "to", "topic", "disposition"])?;
+            expect_keys(obj, &["action", "to", "topic", "mode", "disposition"])?;
+            let mode = parse_collab_mode(obj.get("mode"))?;
             ActionKind::Discuss {
                 to: bind_members(obj.get("to"), agents)?,
                 topic: require_text(obj.get("topic"), "topic", TOPIC_MAX)?,
+                mode,
             }
+        }
+        "ask" => {
+            expect_keys(obj, &["action", "question", "options", "disposition"])?;
+            let question = require_text(obj.get("question"), "question", 500)?;
+            let options = parse_ask_options(obj.get("options"))?;
+            ActionKind::Ask { question, options }
         }
         "assign" => {
             expect_keys(obj, &["action", "decision", "tasks", "disposition"])?;
@@ -266,6 +313,50 @@ fn expect_keys(obj: &serde_json::Map<String, Value>, allowed: &[&str]) -> AppRes
         }
     }
     Ok(())
+}
+
+fn parse_collab_mode(value: Option<&Value>) -> AppResult<Option<CollabMode>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => match raw.trim() {
+            "independent" => Ok(Some(CollabMode::Independent)),
+            "advisor" => Ok(Some(CollabMode::Advisor)),
+            "review" => Ok(Some(CollabMode::Review)),
+            other => Err(invalid(format!("未知 discuss.mode：{other}（仅允许 independent、advisor 或 review）"))),
+        },
+        Some(_) => Err(invalid("mode 类型不符")),
+    }
+}
+
+fn parse_ask_options(value: Option<&Value>) -> AppResult<Vec<AskOption>> {
+    let Some(Value::Array(items)) = value else {
+        return Err(invalid("options 必须是包含 2 到 5 个候选项的数组"));
+    };
+    if !(2..=5).contains(&items.len()) {
+        return Err(invalid("ask.options 须提供 2 到 5 个候选项"));
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for item in items {
+        let mut opt: AskOption = serde_json::from_value(item.clone())
+            .map_err(|err| invalid(format!("ask.options 项格式无效：{err}")))?;
+        opt.label = opt.label.trim().to_string();
+        opt.description = opt.description.trim().to_string();
+        if opt.label.is_empty() || opt.label.chars().count() > 120 {
+            return Err(invalid("ask.options.label 须为 1 到 120 个字符"));
+        }
+        if opt.description.chars().count() > 400 {
+            return Err(invalid("ask.options.description 不能超过 400 个字符"));
+        }
+        if !seen.insert(opt.label.to_lowercase()) {
+            return Err(invalid(format!("ask.options 存在重复选项：{}", opt.label)));
+        }
+        parsed.push(opt);
+    }
+    if !parsed.iter().any(|opt| opt.recommended) {
+        parsed[0].recommended = true;
+    }
+    Ok(parsed)
 }
 
 fn parse_disposition(value: Option<&Value>) -> AppResult<Option<Disposition>> {
@@ -505,17 +596,20 @@ fn validate_phase(phase: Phase, action: &ProtocolAction, limits: &LimitContext) 
     }
     match phase {
         Phase::Triage => match &action.kind {
-            ActionKind::Reply { .. } | ActionKind::Discuss { .. } | ActionKind::Assign { .. } => Ok(()),
+            ActionKind::Reply { .. }
+            | ActionKind::Discuss { .. }
+            | ActionKind::Assign { .. }
+            | ActionKind::Ask { .. } => Ok(()),
             ActionKind::Rework { .. } => Err(invalid("研判阶段不能使用 rework")),
         },
         Phase::Decide => match &action.kind {
-            ActionKind::Reply { .. } | ActionKind::Assign { .. } => Ok(()),
+            ActionKind::Reply { .. } | ActionKind::Assign { .. } | ActionKind::Ask { .. } => Ok(()),
             ActionKind::Discuss { .. } if limits.discuss_rounds < limits.discuss_round_limit => Ok(()),
             ActionKind::Discuss { .. } => Err(invalid(format!("讨论已达 {} 轮，裁定必须使用 assign 或 reply", limits.discuss_round_limit))),
             ActionKind::Rework { .. } => Err(invalid("裁定阶段不能使用 rework")),
         },
         Phase::Review => match &action.kind {
-            ActionKind::Reply { .. } | ActionKind::Assign { .. } => Ok(()),
+            ActionKind::Reply { .. } | ActionKind::Assign { .. } | ActionKind::Ask { .. } => Ok(()),
             ActionKind::Rework { items } => validate_rework(items, limits),
             ActionKind::Discuss { .. } if limits.discuss_rounds < limits.discuss_round_limit => Ok(()),
             ActionKind::Discuss { .. } => Err(invalid(format!(
@@ -692,9 +786,10 @@ mod tests {
         assert_eq!(parsed.speech, "先说结论。");
         assert!(!parsed.speech.contains("action"));
         match parsed.action.kind {
-            ActionKind::Discuss { to, topic } => {
+            ActionKind::Discuss { to, topic, mode } => {
                 assert_eq!(to, vec!["a".to_string(), "b".to_string()]);
                 assert_eq!(topic, "登录校验");
+                assert_eq!(mode, None);
             }
             other => panic!("意外动作：{other:?}"),
         }
@@ -811,5 +906,29 @@ mod tests {
 
         let file_only = "派工。\n```imates\n{\"action\":\"assign\",\"decision\":\"审校\",\"tasks\":[{\"to\":\"只读审校\",\"title\":\"审阅文档\",\"detail\":\"只读检查\",\"deliverables\":{\"files\":[\"docs/a.md\"]}}]}\n```";
         assert!(parse_final(file_only, Phase::Triage, &agents, &lim).is_ok());
+    }
+
+    #[test]
+    fn parses_collab_modes_and_ask_options_rejecting_invalid_inputs() {
+        let agents = vec![agent("a", "点子王"), agent("b", "后端大师")];
+        let lim = limits(0, None);
+
+        for mode in ["independent", "advisor", "review"] {
+            let text = format!(
+                "发起协作。\n```imates\n{{\"action\":\"discuss\",\"mode\":\"{mode}\",\"to\":[\"点子王\",\"后端大师\"],\"topic\":\"动效方案\"}}\n```"
+            );
+            assert!(parse_final(&text, Phase::Triage, &agents, &lim).is_ok(), "{mode}");
+        }
+        let bad_mode = "发起协作。\n```imates\n{\"action\":\"discuss\",\"mode\":\"unknown\",\"to\":[\"点子王\"],\"topic\":\"动效\"}\n```";
+        assert!(parse_final(bad_mode, Phase::Triage, &agents, &lim).is_err());
+
+        let ask = "请确认协作模式。\n```imates\n{\"action\":\"ask\",\"question\":\"本次希望采用哪种协作方式？\",\"options\":[{\"label\":\"双模型独立盲出方案\",\"description\":\"隔离上下文背靠背出方案\"},{\"label\":\"单人快通道\",\"description\":\"直接派工\"}]}\n```";
+        assert!(parse_final(ask, Phase::Triage, &agents, &lim).is_ok());
+        assert!(parse_final(ask, Phase::Decide, &agents, &lim).is_ok());
+        assert!(parse_final(ask, Phase::Review, &agents, &lim).is_ok());
+        assert!(parse_final(ask, Phase::Intervention, &agents, &lim).is_err());
+
+        let single_opt = "提问。\n```imates\n{\"action\":\"ask\",\"question\":\"怎么选？\",\"options\":[{\"label\":\"唯一选项\"}]}\n```";
+        assert!(parse_final(single_opt, Phase::Triage, &agents, &lim).is_err());
     }
 }

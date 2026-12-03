@@ -2482,5 +2482,195 @@ mod tests {
         let abandoned = super::intervention::resume_instruction(&conn, &paused.id, "abandon", None).unwrap();
         assert_eq!(abandoned.status, "abandoned");
     }
+
+    #[test]
+    fn collab_modes_enforce_independent_blind_isolation_and_graded_review() {
+        let (conn, project_id, agents) = setup(&["点子王", "后端大师", "审查官"]);
+        agents::set_session(&conn, &agents[1].id, Some("existing-idea-session")).unwrap();
+        messages::insert(&conn, &project_id, "agent", Some(&agents[2].id), "discussion", "历史先入为主锚定文本_SECRET_ANCHOR").unwrap();
+
+        begin_user_instruction(&conn, &project_id, "优化实时扣费流水表的动效与接口性能").unwrap();
+        let triage = advance(&conn, &project_id).unwrap().remove(0);
+        let leader_turn = fence(
+            "我初步倾向于直接砍掉过渡动画改纯静态表格_LEADER_DRAFT_SECRET。",
+            r#"{"action":"discuss","mode":"independent","to":["点子王","后端大师"],"topic":"围绕实时扣费流水表给出优化方案"}"#,
+        );
+        apply_outcome(&conn, &triage.run_id, &ok_text(&leader_turn)).unwrap();
+
+        let blind_specs = advance(&conn, &project_id).unwrap();
+        assert_eq!(blind_specs.len(), 2);
+        for spec in &blind_specs {
+            assert!(spec.isolated_session, "independent 模式必须启用会话盲隔离");
+            assert!(spec.prompt.contains("独立出方案"), "提示词应标明独立出方案语义：{}", spec.prompt);
+            assert!(!spec.prompt.contains("LEADER_DRAFT_SECRET"), "严禁把组长初稿泄漏给独立方案模型：{}", spec.prompt);
+            assert!(!spec.prompt.contains("SECRET_ANCHOR"), "严禁把历史他人发言泄漏给独立方案模型：{}", spec.prompt);
+        }
+        // 群聊应留下可见的组长多角色 @ 调度轨迹
+        let chat_list = messages::list(&conn, &project_id, None, 20).unwrap();
+        assert!(
+            chat_list.iter().any(|m| m.content.contains("@点子王") && m.content.contains("@后端大师") && m.content.contains("独立出方案")),
+            "群聊应记录组长多角色 @ 轨迹：{chat_list:?}"
+        );
+
+        let mut idea_out = ok_text("独立方案甲：用 CSS 硬件加速微动效");
+        idea_out.session_id = Some("temp-isolated-session".into());
+        apply_outcome(&conn, &blind_specs[0].run_id, &idea_out).unwrap();
+        apply_outcome(&conn, &blind_specs[1].run_id, &ok_text("独立方案乙：后端批量聚合游标推送")).unwrap();
+
+        // 盲隔离回合不得污染成员原本的主会话 ID
+        let idea_after = agents::get(&conn, &agents[1].id).unwrap();
+        assert_eq!(idea_after.session_id.as_deref(), Some("existing-idea-session"));
+
+        // 裁定阶段组长再请审查官以 review 模式做风险分级审查
+        let decide = advance(&conn, &project_id).unwrap().remove(0);
+        apply_outcome(
+            &conn,
+            &decide.run_id,
+            &ok_text(&fence(
+                "合并两套方案前请审查官把关。",
+                r#"{"action":"discuss","mode":"review","to":["审查官"],"topic":"审查动效与游标聚合方案的上线风险"}"#,
+            )),
+        )
+        .unwrap();
+        let review_spec = advance(&conn, &project_id).unwrap().remove(0);
+        assert!(!review_spec.isolated_session);
+        assert!(review_spec.prompt.contains("【阻断问题】") && review_spec.prompt.contains("【改进建议】"), "{}", review_spec.prompt);
+    }
+
+    #[test]
+    fn multi_mention_choreography_readonly_direct_and_bounded_peer_assist() {
+        let (conn, project_id, agents) = setup(&["点子王", "后端大师", "审查官"]);
+        // 将审查官配置为只读权限档位（codex -> read-only）
+        conn.execute("UPDATE agents SET execution_permission = 'read-only' WHERE id = ?1", [&agents[3].id]).unwrap();
+
+        // 1. 单点 @ 只读角色：ChatService::request 应自动使用 RunMode::Discuss（只读），而非可写 Execute
+        let direct_msg = messages::insert(&conn, &project_id, "user", None, "chat", "@审查官 帮我检查一下税率精度规则").unwrap();
+        let prepared = crate::chat::ChatService::send(&conn, &project_id, direct_msg.id, false).unwrap();
+        let req = crate::chat::ChatService::request(&prepared, std::path::PathBuf::from("/tmp/site"));
+        assert_eq!(req.mode, crate::adapters::RunMode::Discuss, "只读角色被点名时必须以只读 Discuss 模式运行");
+
+        // 2. 单条消息内嵌多角色 @ 编排（即使以 @ 开头！）：必须走组长负责制并向组长注入点名顺序约束
+        let inst = begin_user_instruction(
+            &conn,
+            &project_id,
+            "@点子王 一起出个动效方案，然后后端交给@后端大师 实现，最后@审查官 审一下",
+        )
+        .unwrap();
+        assert_eq!(inst.kind, "team", "包含多个 @ 角色的编排消息应进入组长负责制");
+        let triage = advance(&conn, &project_id).unwrap().remove(0);
+        assert!(
+            triage.prompt.contains("@点子王") && triage.prompt.contains("@后端大师") && triage.prompt.contains("@审查官"),
+            "组长 Triage 提示词应注入用户显式 @ 编排清单：{}",
+            triage.prompt
+        );
+
+        // 3. 角色互相 @（成员执行完成后发起协助请求 -> 唤醒被 @ 同事只读答复 -> 回流组长 Review，且受 3 跳上限保护）
+        apply_outcome(
+            &conn,
+            &triage.run_id,
+            &ok_text(&fence(
+                "先派后端实现接口。",
+                r#"{"action":"assign","decision":"派发后端接口","tasks":[{"to":"后端大师","title":"实现扣费接口","detail":"编写 deduct.rs"}]}"#,
+            )),
+        )
+        .unwrap();
+        let exec_spec = advance(&conn, &project_id).unwrap().remove(0);
+        apply_outcome(
+            &conn,
+            &exec_spec.run_id,
+            &ok_text("接口草稿已完成。\n协助请求：@审查官｜请确认幂等重放返回 200 还是 409 更合规"),
+        )
+        .unwrap();
+
+        // 应进入同级协助只读回合，且不消耗组长 discuss_rounds
+        let after_exec = instructions::get(&conn, &inst.id).unwrap();
+        assert_eq!(after_exec.phase, "discuss");
+        assert_eq!(after_exec.discuss_rounds, 0);
+        let peer_specs = advance(&conn, &project_id).unwrap();
+        assert_eq!(peer_specs.len(), 1);
+        assert_eq!(peer_specs[0].agent_id, agents[3].id);
+        assert_eq!(peer_specs[0].mode, "discuss");
+        assert!(peer_specs[0].prompt.contains("同事点名协助") && peer_specs[0].prompt.contains("后端大师"), "{}", peer_specs[0].prompt);
+
+        // 审查官在同级协助中连续再 @ 点子王（第 2 跳）-> 点子王再 @ 审查官（第 3 跳）-> 第 4 跳触顶不再派生，直接回流组长 Review
+        apply_outcome(
+            &conn,
+            &peer_specs[0].run_id,
+            &ok_text("建议返回 200 附幂等标记。\n协助请求：@点子王｜交互提示文案怎么写更自然"),
+        )
+        .unwrap();
+        let hop2 = advance(&conn, &project_id).unwrap().remove(0);
+        assert_eq!(hop2.agent_id, agents[1].id);
+        apply_outcome(
+            &conn,
+            &hop2.run_id,
+            &ok_text("提示『已为您核对上次扣费结果』。\n协助请求：@审查官｜这句文案合规吗"),
+        )
+        .unwrap();
+        let hop3 = advance(&conn, &project_id).unwrap().remove(0);
+        assert_eq!(hop3.agent_id, agents[3].id);
+        apply_outcome(
+            &conn,
+            &hop3.run_id,
+            &ok_text("完全合规。\n协助请求：@点子王｜再确认一次字号"),
+        )
+        .unwrap();
+
+        // 已达 3 跳上限：第 4 次互 @ 自动收敛，直接进入组长 Review 阶段！
+        let back_to_leader = instructions::get(&conn, &inst.id).unwrap();
+        assert_eq!(back_to_leader.phase, "review");
+    }
+
+    #[test]
+    fn leader_ask_options_pause_for_user_choice_unless_goal_mode_auto_resolves() {
+        let (conn, project_id, _agents) = setup(&["点子王", "后端大师"]);
+
+        // 1. 默认模式（goal_mode == false）：组长输出 ask 后挂起等待用户选择选项
+        let inst1 = begin_user_instruction(&conn, &project_id, "重构计费结算中心").unwrap();
+        assert!(!inst1.goal_mode);
+        let triage1 = advance(&conn, &project_id).unwrap().remove(0);
+        let ask_turn = fence(
+            "存在两种推进路径，请确认：",
+            r#"{"action":"ask","question":"本次重构希望采用哪种协作路径？","options":[{"label":"双模型盲出独立方案","description":"隔离初稿背靠背提案","recommended":true},{"label":"单人快通道","description":"直接由后端实现"}]}"#,
+        );
+        apply_outcome(&conn, &triage1.run_id, &ok_text(&ask_turn)).unwrap();
+
+        let waiting = instructions::get(&conn, &inst1.id).unwrap();
+        assert_eq!(waiting.status, "waiting_user");
+        let pq = waiting.pending_question.expect("应携带结构化待确认问题");
+        assert_eq!(pq.question, "本次重构希望采用哪种协作路径？");
+        assert_eq!(pq.options.len(), 2);
+        assert!(pq.options[0].recommended);
+
+        // 用户点选第一项后恢复运行，pending_question 清空，组长收到用户选择继续推进
+        let resumed = resume_instruction(&conn, &inst1.id, "supplement", Some("已选择选项：双模型盲出独立方案")).unwrap();
+        assert_eq!(resumed.status, "running");
+        assert!(resumed.pending_question.is_none());
+        let after_choice = advance(&conn, &project_id).unwrap().remove(0);
+        assert!(after_choice.prompt.contains("已选择选项：双模型盲出独立方案"), "{}", after_choice.prompt);
+        stop_instruction(&conn, &project_id).unwrap();
+        resume_instruction(&conn, &inst1.id, "abandon", None).unwrap();
+
+        // 2. 开启【长任务免确认推进】（goal_mode == true）：提示词注入免阻断锁，且即便模型仍输出 ask 也自动采纳推荐项无缝继续！
+        projects::set_goal_mode_enabled(&conn, &project_id, true).unwrap();
+        assert!(projects::goal_mode_enabled(&conn, &project_id).unwrap());
+
+        let inst2 = begin_user_instruction(&conn, &project_id, "一镜到底完成全套结算改造").unwrap();
+        assert!(inst2.goal_mode);
+        let triage2 = advance(&conn, &project_id).unwrap().remove(0);
+        assert!(triage2.prompt.contains("长任务免确认推进"), "{}", triage2.prompt);
+
+        let ask_in_goal = fence(
+            "尝试提问：",
+            r#"{"action":"ask","question":"怎么选？","options":[{"label":"保守路径","description":""},{"label":"激进重构（推荐）","description":"彻底解耦","recommended":true}]}"#,
+        );
+        apply_outcome(&conn, &triage2.run_id, &ok_text(&ask_in_goal)).unwrap();
+
+        let still_running = instructions::get(&conn, &inst2.id).unwrap();
+        assert_eq!(still_running.status, "running", "Goal 免确认模式下 ask 绝不能阻断进入 waiting_user");
+        assert!(still_running.pending_question.is_none());
+        let next_turn = advance(&conn, &project_id).unwrap().remove(0);
+        assert!(next_turn.prompt.contains("激进重构（推荐）"), "应自动注入被采纳的推荐选项：{}", next_turn.prompt);
+    }
 }
 

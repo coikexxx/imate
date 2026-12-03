@@ -29,6 +29,8 @@ pub struct TurnSpec {
     pub lightweight_stage: bool,
     /// 指令冻结的护栏；runner 的超时配置从这里取。
     pub limits: RuntimeLimits,
+    /// 为 true 时强制使用无历史盲隔离新会话（不读取、不覆盖成员主会话）。
+    pub isolated_session: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +98,18 @@ pub(super) struct StoredSnapshot {
     /// 首次启动时冻结的运行设置护栏。旧快照没有这一项，按原默认值处理。
     #[serde(default)]
     pub(super) limits: Option<RuntimeLimits>,
+    /// 创建指令时冻结的「长任务免确认推进」（Goal 锁定）开关。
+    #[serde(default)]
+    pub(super) goal_mode: bool,
+    /// 组长发出 `ask` 动作后等待用户点选的问题与候选项。
+    #[serde(default)]
+    pub(super) pending_question: Option<super::protocol::PendingQuestion>,
+    /// 本条指令内已触发的成员互 `@` 协助跳数（上限 3 跳，防止无限乒乓）。
+    #[serde(default)]
+    pub(super) peer_hops: u32,
+    /// 当前波次成员完成后暂存的同级协助请求 `(from_agent_id, target_agent_ids, question)`，待波次收口时统一调度。
+    #[serde(default)]
+    pub(super) pending_peer_assist: Option<(String, Vec<String>, String)>,
 }
 
 impl StoredSnapshot {
@@ -154,6 +168,10 @@ impl Default for StoredSnapshot {
             protocol_remedy_phase: None,
             protocol_remedy_reason: None,
             limits: None,
+            goal_mode: false,
+            pending_question: None,
+            peer_hops: 0,
+            pending_peer_assist: None,
         }
     }
 }
@@ -172,6 +190,12 @@ pub(super) enum StoredPending {
         /// 讨论结束后的返回阶段："decide"（常规讨论）或 "review"（验收期只读交叉审校）。
         #[serde(default = "default_return_phase")]
         return_phase: String,
+        /// 显式协作语义：`independent` / `advisor` / `review`。
+        #[serde(default)]
+        collab_mode: Option<super::protocol::CollabMode>,
+        /// 若由成员互 `@` 触发同级协助，记录发起成员 ID。
+        #[serde(default)]
+        peer_from_agent_id: Option<String>,
     },
 }
 
@@ -191,6 +215,8 @@ pub(super) struct RunRow {
     pub(super) is_leader: Option<bool>,
     /// 该回合本身是否为协议纠错重发回合。
     pub(super) protocol_retry: bool,
+    /// 是否属于 `independent` 盲隔离会话（结束时不覆盖成员主会话）。
+    pub(super) isolated_session: bool,
 }
 
 
@@ -464,7 +490,7 @@ pub(super) fn insert_run(
     elevated: bool,
     rules_version: &str,
 ) -> AppResult<String> {
-    insert_run_with(conn, agent, mode, instruction_id, task_id, bound, elevated, false, rules_version)
+    insert_run_full(conn, agent, mode, instruction_id, task_id, bound, elevated, false, false, rules_version)
 }
 
 pub(super) fn insert_run_with(
@@ -478,13 +504,30 @@ pub(super) fn insert_run_with(
     protocol_retry: bool,
     rules_version: &str,
 ) -> AppResult<String> {
+    insert_run_full(conn, agent, mode, instruction_id, task_id, bound, elevated, protocol_retry, false, rules_version)
+}
+
+pub(super) fn insert_run_full(
+    conn: &Connection,
+    agent: &Agent,
+    mode: &str,
+    instruction_id: &str,
+    task_id: Option<&str>,
+    bound: i64,
+    elevated: bool,
+    protocol_retry: bool,
+    isolated_session: bool,
+    rules_version: &str,
+) -> AppResult<String> {
     let id = new_id();
-    let resumed_session = if crate::execution_permissions::isolated_elevation(
-        &agent.cli,
-        agent.execution_permission.as_deref(),
-        mode,
-        elevated,
-    ) {
+    let resumed_session = if isolated_session
+        || crate::execution_permissions::isolated_elevation(
+            &agent.cli,
+            agent.execution_permission.as_deref(),
+            mode,
+            elevated,
+        )
+    {
         None
     } else {
         crate::store::runs::resumable_session(conn, agent, mode)?
@@ -497,6 +540,7 @@ pub(super) fn insert_run_with(
         "personaMark": persona_mark(&agent.persona),
         "isLeader": agent.is_leader,
         "protocolRetry": protocol_retry,
+        "isolatedSession": isolated_session,
         "rulesVersion": rules_version,
     }).to_string();
     conn.execute(
@@ -570,6 +614,7 @@ pub(super) fn load_run(conn: &Connection, run_id: &str) -> AppResult<RunRow> {
                 persona_mark: facts["personaMark"].as_str().unwrap_or_default().to_string(),
                 is_leader: facts["isLeader"].as_bool(),
                 protocol_retry: facts["protocolRetry"].as_bool().unwrap_or(false),
+                isolated_session: facts["isolatedSession"].as_bool().unwrap_or(false),
             })
         },
     )
@@ -682,6 +727,7 @@ pub(super) fn spec(run_id: String, agent_id: String, instruction_id: &str, task_
         stage_label,
         lightweight_stage,
         limits: RuntimeLimits::default(),
+        isolated_session: false,
     }
 }
 

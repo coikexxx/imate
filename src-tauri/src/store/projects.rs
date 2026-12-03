@@ -31,6 +31,7 @@ pub struct ProjectSummary {
 
 const COLUMNS: &str = "id, name, description, folder_path, status, created_at, updated_at";
 const ELEVATION_PREFIX: &str = "project_elevation:";
+const GOAL_MODE_PREFIX: &str = "project_goal_mode:";
 
 fn from_row(row: &Row) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -153,6 +154,24 @@ pub fn set_elevation_allowed(conn: &Connection, project_id: &str, allowed: bool)
     Ok(())
 }
 
+/// 项目默认是否开启「长任务免确认推进」（Goal 模式）。默认关闭。
+pub fn goal_mode_enabled(conn: &Connection, project_id: &str) -> AppResult<bool> {
+    let value: Option<String> = conn
+        .query_row("SELECT value FROM settings WHERE key = ?1", [format!("{GOAL_MODE_PREFIX}{project_id}")], |row| row.get(0))
+        .optional()?;
+    Ok(value.as_deref() == Some("1"))
+}
+
+/// 保存项目的「长任务免确认推进」开关。只影响之后新建的指令。
+pub fn set_goal_mode_enabled(conn: &Connection, project_id: &str, enabled: bool) -> AppResult<()> {
+    get(conn, project_id)?;
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![format!("{GOAL_MODE_PREFIX}{project_id}"), if enabled { "1" } else { "0" }],
+    )?;
+    Ok(())
+}
+
 /// 只删除应用内的记录（成员等随外键级联删除），不动项目文件夹。
 pub fn delete(conn: &Connection, id: &str) -> AppResult<()> {
     let changed = conn.execute("DELETE FROM projects WHERE id = ?1", [id])?;
@@ -160,6 +179,7 @@ pub fn delete(conn: &Connection, id: &str) -> AppResult<()> {
         return Err(AppError::NotFound(format!("项目 {id}")));
     }
     conn.execute("DELETE FROM settings WHERE key = ?1", [format!("{ELEVATION_PREFIX}{id}")])?;
+    conn.execute("DELETE FROM settings WHERE key = ?1", [format!("{GOAL_MODE_PREFIX}{id}")])?;
     Ok(())
 }
 

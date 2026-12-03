@@ -41,7 +41,7 @@ pub fn begin_user_instruction(conn: &Connection, project_id: &str, content: &str
             return Err(invalid("该项目已有进行中的指令"));
         }
     }
-    let mentioned = text.starts_with('@');
+    let mentioned = crate::chat::is_single_direct_mention(text, &roster);
     let message = messages::insert(&tx, project_id, "user", None, if mentioned { "chat" } else { "instruction" }, text)?;
     if let Some(active) = instructions::active_instruction(&tx, project_id)? {
         if active.status == "running" {
@@ -56,11 +56,19 @@ pub fn begin_user_instruction(conn: &Connection, project_id: &str, content: &str
     let target = if mentioned { Some(agent.id.as_str()) } else { None };
     // 项目开关在指令创建时快照：之后改设置不影响这条指令。
     let elevated_allowed = projects::elevation_allowed(&tx, project_id)?;
+    let goal_mode = projects::goal_mode_enabled(&tx, project_id)?;
+    let initial_snap = if goal_mode {
+        let mut snap = StoredSnapshot::default();
+        snap.goal_mode = true;
+        Some(serde_json::to_string(&snap).map_err(|e| invalid(e.to_string()))?)
+    } else {
+        None
+    };
     tx.execute(
         "INSERT INTO instructions (id, project_id, source_message_id, kind, target_agent_id, phase, status, \
-         discuss_rounds, turn_count, elevated_allowed, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', 0, 0, ?7, ?8, ?8)",
-        params![id, project_id, message.id, kind, target, phase, elevated_allowed, now],
+         discuss_rounds, turn_count, elevated_allowed, context_snapshot_json, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', 0, 0, ?7, ?8, ?9, ?9)",
+        params![id, project_id, message.id, kind, target, phase, elevated_allowed, initial_snap, now],
     )?;
     tx.commit()?;
     instructions::get(conn, &id)
@@ -218,6 +226,7 @@ pub(super) fn arm_next_input(conn: &Connection, instruction: &Instruction) -> Ap
     let mut snap = load_snapshot(&fresh.context_snapshot_json)?;
     let _ = snap.protocol_remedy_phase.take();
     let _ = snap.protocol_remedy_reason.take();
+    let _ = snap.pending_question.take();
     // 点名与普通补充都要记住当前阶段；暂存的组长动作仍由自身阶段负责恢复。
     if snap.stashed_text.is_none() && fresh.resume_phase.is_none() && !matches!(fresh.phase.as_str(), "intervention" | "direct") {
         conn.execute(
@@ -436,13 +445,27 @@ pub(super) fn replay_action(
             )?;
             set_project_status(conn, &instruction.project_id, "idle")
         }
-        ActionKind::Discuss { to, topic } => {
+        ActionKind::Discuss { to, topic, mode } => {
+            let effective_mode = mode.unwrap_or(if origin_phase == "review" {
+                protocol::CollabMode::Review
+            } else {
+                protocol::CollabMode::Advisor
+            });
             let return_phase = if origin_phase == "review" { "review" } else { "decide" }.to_string();
             let prev = load_snapshot(&instruction.context_snapshot_json)?;
             let stored = StoredSnapshot {
-                pending: Some(StoredPending::Discuss { agent_ids: to, topic, launched: false, return_phase }),
+                pending: Some(StoredPending::Discuss {
+                    agent_ids: to,
+                    topic,
+                    launched: false,
+                    return_phase,
+                    collab_mode: Some(effective_mode),
+                    peer_from_agent_id: None,
+                }),
                 limits: prev.limits,
                 elevated_agents: prev.elevated_agents,
+                goal_mode: prev.goal_mode,
+                peer_hops: prev.peer_hops,
                 ..StoredSnapshot::default()
             };
             conn.execute(
@@ -450,6 +473,39 @@ pub(super) fn replay_action(
                 params![serde_json::to_string(&stored).map_err(|error| invalid(error.to_string()))?, now_ms(), instruction.id],
             )?;
             set_project_status(conn, &instruction.project_id, "discussing")
+        }
+        ActionKind::Ask { question, options } => {
+            let mut snap = load_snapshot(&instruction.context_snapshot_json)?;
+            if snap.goal_mode {
+                let chosen = options
+                    .iter()
+                    .find(|o| o.recommended)
+                    .or_else(|| options.first())
+                    .cloned()
+                    .ok_or_else(|| invalid("ask 缺少候选项"))?;
+                let auto_note = format!("已按【长任务免确认推进】自动选定：{}", chosen.label);
+                messages::insert(conn, &instruction.project_id, "system", None, "system", &auto_note)?;
+                snap.pending_question = None;
+                snap.intervention_note = Some(format!("{auto_note}（原问题：{question}）"));
+                save_snapshot(conn, &instruction.id, &snap)?;
+                conn.execute(
+                    "UPDATE instructions SET phase = 'intervention', resume_phase = COALESCE(resume_phase, ?1), wait_reason = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![origin_phase, auto_note, now_ms(), instruction.id],
+                )?;
+                set_project_status(conn, &instruction.project_id, "discussing")
+            } else {
+                snap.pending_question = Some(protocol::PendingQuestion {
+                    question: question.clone(),
+                    options,
+                });
+                save_snapshot(conn, &instruction.id, &snap)?;
+                let wait_reason = format!("待确认选项：{question}");
+                conn.execute(
+                    "UPDATE instructions SET status = 'waiting_user', wait_reason = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![wait_reason, now_ms(), instruction.id],
+                )?;
+                set_project_status(conn, &instruction.project_id, "waiting_user")
+            }
         }
         ActionKind::Rework { .. } => Err(invalid("暂存返工须在清除暂存的事务中执行")),
     }

@@ -150,6 +150,19 @@ pub fn allows_host_check_command(cli: &str, selected: Option<&str>, elevated: bo
     !matches!(effective, "plan" | "read-only" | "dontAsk" | "read" | "read,edit,write")
 }
 
+/// 判断成员是否显式配置为只读把关职位（如 `plan` / `read-only` / `read`）。
+/// 只读职位在被 `@` 直接点名时自动使用 `RunMode::Discuss` 只读通道启动。
+pub fn is_readonly_member(cli: &str, selected: Option<&str>) -> bool {
+    let Some(prof) = profile(cli) else {
+        return false;
+    };
+    let Ok(norm) = normalize(cli, selected) else {
+        return false;
+    };
+    let effective = prof.for_turn(RunMode::Execute, norm, false);
+    matches!(effective, "plan" | "read-only" | "read")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

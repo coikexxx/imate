@@ -44,12 +44,13 @@ impl AppState {
             runtime.reserve_session(&prepared.agent.cli, request.session_id.as_deref(), &reservation)?;
             let baseline = request.session_id.as_deref().map(|id| runs::latest_usage(&tx, &prepared.agent.id, id)).transpose()?.flatten()
                 .and_then(|value| serde_json::from_value(value).ok());
-            let mut adapter = make_adapter(cli, RunMode::Execute, baseline.clone())?;
+            let mode_str = if request.mode == RunMode::Discuss { "discuss" } else { "execute" };
+            let mut adapter = make_adapter(cli, request.mode, baseline.clone())?;
             configure_member_adapter(adapter.as_mut(), &prepared.agent, false)?;
             let spec = adapter.build_command(&request);
             let command = serde_json::to_string(&json!({"program":spec.program, "args":spec.args}))
                 .map_err(|e| AppError::Invalid(e.to_string()))?;
-            let run = runs::insert_running(&tx, Some(&prepared.agent.id), "execute", &command, request.session_id.as_deref())?;
+            let run = runs::insert_running(&tx, Some(&prepared.agent.id), mode_str, &command, request.session_id.as_deref())?;
             runs::set_requested_model(&tx, &run.id, request.model.as_deref())?;
             let placeholder = messages::insert(&tx, project_id, "assistant", Some(&prepared.agent.id), "chat", "")?;
             messages::set_run(&tx, placeholder.id, &run.id)?;
@@ -101,11 +102,12 @@ impl AppState {
             runtime.reserve_session(&prepared.agent.cli, request.session_id.as_deref(), &reservation)?;
             let baseline = request.session_id.as_deref().map(|id| runs::latest_usage(&tx, &prepared.agent.id, id)).transpose()?.flatten()
                 .and_then(|value| serde_json::from_value(value).ok());
-            let mut adapter = make_adapter(cli, RunMode::Execute, baseline.clone())?;
+            let mode_str = if request.mode == RunMode::Discuss { "discuss" } else { "execute" };
+            let mut adapter = make_adapter(cli, request.mode, baseline.clone())?;
             configure_member_adapter(adapter.as_mut(), &prepared.agent, false)?;
             let spec = adapter.build_command(&request);
             let command = serde_json::to_string(&json!({"program": spec.program, "args": spec.args})).map_err(|e| AppError::Invalid(e.to_string()))?;
-            let run = runs::insert_running(&tx, Some(&prepared.agent.id), "execute", &command, request.session_id.as_deref())?;
+            let run = runs::insert_running(&tx, Some(&prepared.agent.id), mode_str, &command, request.session_id.as_deref())?;
             runs::set_requested_model(&tx, &run.id, request.model.as_deref())?;
             let placeholder = messages::insert(&tx, project_id, "assistant", Some(&prepared.agent.id), "chat", "")?;
             messages::set_run(&tx, placeholder.id, &run.id)?;
@@ -238,10 +240,11 @@ impl AppState {
         tx.execute("UPDATE projects SET status='idle' WHERE id=?1", [project_id])?;
         let prepared = ChatService::send(&tx, project_id, started.user_message.id, true)?;
         let request = ChatService::request(&prepared, started.request.cwd.clone());
-        let mut adapter = make_adapter(cli, RunMode::Execute, None)?;
+        let mode_str = if request.mode == RunMode::Discuss { "discuss" } else { "execute" };
+        let mut adapter = make_adapter(cli, request.mode, None)?;
         configure_member_adapter(adapter.as_mut(), &prepared.agent, false)?;
         let spec = adapter.build_command(&request);
-        let run = runs::insert_running(&tx, Some(&prepared.agent.id), "execute",
+        let run = runs::insert_running(&tx, Some(&prepared.agent.id), mode_str,
             &serde_json::to_string(&json!({"program":spec.program,"args":spec.args})).map_err(|e| AppError::Invalid(e.to_string()))?, None)?;
         runs::set_requested_model(&tx, &run.id, request.model.as_deref())?;
         // 占位消息之后由新运行产出，改链到新运行，不再指向失败的旧运行。
@@ -275,7 +278,6 @@ pub fn list_messages(state: State<'_, AppState>, project_id: String, before_id: 
 pub async fn send_message(app: tauri::AppHandle, state: State<'_, AppState>, project_id: String, content: String) -> AppResult<SendMessageResponse> {
     let text = content.trim().to_string();
     if text.is_empty() { return Err(AppError::Invalid("消息不能为空".into())); }
-    let mentioned = text.starts_with('@');
     let instruction = match state.accept_team_message(&project_id, &text)? {
         AcceptedMessage::Queued(response) => {
             emit_events(&app, vec![("message:new", json!({"projectId": project_id, "runId": response.run_id, "message": &response.user_message}))]);
@@ -284,7 +286,7 @@ pub async fn send_message(app: tauri::AppHandle, state: State<'_, AppState>, pro
         AcceptedMessage::Instruction(instruction) => instruction,
         AcceptedMessage::Direct => return launch_direct_message(app, state, project_id, text).await,
     };
-    if mentioned {
+    if instruction.kind == "direct" {
         let launch_result: AppResult<SendMessageResponse> = async {
             let cli_id = {
                 let conn = state.db_lock()?;
@@ -404,7 +406,7 @@ pub(super) async fn execute_project(
                 super::runtime::record_requested_model(&app.state::<AppState>(), &started.run_id, Some(&local));
             }
         }
-        let adapter = match app.state::<AppState>().make_member_runtime_adapter(&cli, RunMode::Execute, started.baseline.clone(), &started.prepared.agent, false) {
+        let adapter = match app.state::<AppState>().make_member_runtime_adapter(&cli, started.request.mode, started.baseline.clone(), &started.prepared.agent, false) {
             Ok(adapter) => adapter,
             Err(error) => {
                 let outcome = crate::runner::RunOutcome { status: "failed".into(), session_id: started.request.session_id.clone(),

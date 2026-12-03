@@ -98,7 +98,15 @@ pub(super) fn schedule_leader(conn: &Connection, instruction: &Instruction, stag
 
 pub(super) fn schedule_discuss(conn: &Connection, instruction: &Instruction) -> AppResult<Vec<TurnSpec>> {
     let mut stored = load_snapshot(&instruction.context_snapshot_json)?;
-    let Some(StoredPending::Discuss { agent_ids, topic, launched, return_phase }) = stored.pending.clone() else {
+    let Some(StoredPending::Discuss {
+        agent_ids,
+        topic,
+        launched,
+        return_phase,
+        collab_mode,
+        peer_from_agent_id,
+    }) = stored.pending.clone()
+    else {
         return Err(invalid("讨论阶段缺少成员和议题"));
     };
     if launched {
@@ -114,18 +122,46 @@ pub(super) fn schedule_discuss(conn: &Connection, instruction: &Instruction) -> 
     let roster = agents::list(conn, &instruction.project_id)?;
     let bound = message_bound(conn, &instruction.project_id)?;
     let mut specs = Vec::with_capacity(agent_ids.len());
-    let peer_review = return_phase == "review";
+    let peer_review = return_phase == "review" && peer_from_agent_id.is_none();
+    let is_independent = collab_mode == Some(super::protocol::CollabMode::Independent) && peer_from_agent_id.is_none();
     for agent_id in &agent_ids {
         let agent = roster.iter().find(|agent| agent.id == *agent_id).cloned()
             .ok_or_else(|| invalid(format!("成员 {agent_id} 不在花名册中")))?;
         let (prompt, prompt_bound, rules_ver) = compose_prompt(conn, instruction, &agent, Stage::Discuss, None, &topic, None)?;
-        let run_id = insert_run(conn, &agent, "discuss", &instruction.id, None, prompt_bound, false, &rules_ver)?;
+        let run_id = super::state::insert_run_full(
+            conn,
+            &agent,
+            "discuss",
+            &instruction.id,
+            None,
+            prompt_bound,
+            false,
+            false,
+            is_independent,
+            &rules_ver,
+        )?;
         let mut turn = spec(run_id, agent.id, &instruction.id, None, "discuss", prompt, prompt_bound, false);
-        turn.stage_label = stage_label_for(Stage::Discuss, peer_review, None);
-        turn.lightweight_stage = true;
+        turn.isolated_session = is_independent;
+        turn.stage_label = if peer_from_agent_id.is_some() {
+            "同事点名协助".into()
+        } else if is_independent {
+            "独立出方案".into()
+        } else if collab_mode == Some(super::protocol::CollabMode::Review) || peer_review {
+            "只读风险审查".into()
+        } else {
+            stage_label_for(Stage::Discuss, peer_review, None)
+        };
+        turn.lightweight_stage = !is_independent;
         specs.push(turn);
     }
-    stored.pending = Some(StoredPending::Discuss { agent_ids, topic, launched: true, return_phase });
+    stored.pending = Some(StoredPending::Discuss {
+        agent_ids,
+        topic,
+        launched: true,
+        return_phase,
+        collab_mode,
+        peer_from_agent_id,
+    });
     stored.message_bound = Some(bound);
     save_snapshot(conn, &instruction.id, &stored)?;
     set_project_status(conn, &instruction.project_id, "discussing")?;
@@ -386,14 +422,16 @@ pub(super) fn schedule_mention(conn: &Connection, instruction: &Instruction) -> 
         return Ok(Vec::new());
     }
     let agent = agents::get(conn, &mention.agent_id)?;
+    let readonly = crate::execution_permissions::is_readonly_member(&agent.cli, agent.execution_permission.as_deref());
+    let mode = if readonly { "discuss" } else { "execute" };
     let (prompt, bound) = compose_mention(conn, instruction, &agent, &mention.content)?;
-    let run_id = insert_run(conn, &agent, "execute", &instruction.id, None, bound, false, "")?;
+    let run_id = insert_run(conn, &agent, mode, &instruction.id, None, bound, false, "")?;
     stored.mention = Some(StoredMention { launched: true, ..mention });
     save_snapshot(conn, &instruction.id, &stored)?;
-    set_project_status(conn, &instruction.project_id, "executing")?;
-    let mut turn = spec(run_id, agent.id, &instruction.id, None, "execute", prompt, bound, false);
-    turn.stage_label = "点名执行".into();
-    turn.lightweight_stage = false;
+    set_project_status(conn, &instruction.project_id, if readonly { "discussing" } else { "executing" })?;
+    let mut turn = spec(run_id, agent.id, &instruction.id, None, mode, prompt, bound, false);
+    turn.stage_label = if readonly { "只读点名咨询".into() } else { "点名执行".into() };
+    turn.lightweight_stage = readonly;
     Ok(vec![turn])
 }
 
@@ -438,32 +476,50 @@ pub(super) fn compose_prompt(
     let recent = messages::list(conn, &instruction.project_id, Some(bound + 1), 20)?;
     let rules_version = rules_version(&rules);
     let roster_version = roster_version(&roster);
+    let stored_snap = load_snapshot(&instruction.context_snapshot_json)?;
+    let (collab_mode, peer_from_id, peer_review) = match &stored_snap.pending {
+        Some(StoredPending::Discuss {
+            return_phase,
+            collab_mode,
+            peer_from_agent_id,
+            ..
+        }) if stage == Stage::Discuss => (
+            *collab_mode,
+            peer_from_agent_id.as_deref(),
+            return_phase == "review" && peer_from_agent_id.is_none(),
+        ),
+        _ => (None, None, false),
+    };
+    let peer_from_name = peer_from_id.and_then(|id| roster.iter().find(|m| m.id == id).map(|m| m.name.as_str()));
+    let is_independent = stage == Stage::Discuss && collab_mode == Some(super::protocol::CollabMode::Independent) && peer_from_id.is_none();
+
     let mode = if stage == Stage::Execute { "execute" } else { "discuss" };
-    let resumable = crate::store::runs::resumable_session(conn, agent, mode)?;
-    let fresh = resumable.is_none();
+    let resumable = if is_independent {
+        None
+    } else {
+        crate::store::runs::resumable_session(conn, agent, mode)?
+    };
+    let fresh = is_independent || resumable.is_none();
     let delivered_rules = match resumable {
         Some(session_id) => super::state::delivered_rules_version(conn, &agent.id, session_id)?,
         None => None,
     };
     let rounds = instruction.discuss_rounds.max(0) as u32;
     let guard = instruction_limits(instruction)?;
-    let stored_snap = load_snapshot(&instruction.context_snapshot_json)?;
-    let peer_review = stage == Stage::Discuss
-        && matches!(
-            stored_snap.pending,
-            Some(StoredPending::Discuss { ref return_phase, .. }) if return_phase == "review"
-        );
     let intervention_note = stored_snap
         .intervention_note
         .as_deref()
         .or(instruction.wait_reason.as_deref())
         .unwrap_or("");
+    let effective_unread: &[crate::store::messages::Message] = if is_independent { &[] } else { &unread };
+    let effective_recent: &[crate::store::messages::Message] = if is_independent { &[] } else { &recent };
+    let effective_decision = if is_independent { None } else { decision.as_deref() };
     let snapshot = TeamSnapshot {
         message_bound: bound,
         rules_version: &rules_version,
         roster_version: &roster_version,
-        unread: &unread,
-        recent: &recent,
+        unread: effective_unread,
+        recent: effective_recent,
         project: &project,
         rules: &rules,
         agent,
@@ -474,14 +530,17 @@ pub(super) fn compose_prompt(
         discuss_rounds: rounds,
         discuss_round_limit: guard.discuss_rounds,
         rework_limit: guard.reworks_per_task,
-        decision: decision.as_deref(),
+        decision: effective_decision,
         tasks: &briefs,
         current_task: current_brief,
         intervention_note,
-        recovery: fresh,
+        recovery: fresh && !is_independent,
         fresh_session: fresh,
         delivered_rules_version: delivered_rules.as_deref(),
         peer_review,
+        collab_mode,
+        peer_from_name,
+        goal_mode: stored_snap.goal_mode,
     };
     let prompt = match stage {
         Stage::Discuss | Stage::Execute => prompts::build_member_prompt(stage, &snapshot)?,

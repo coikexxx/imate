@@ -40,10 +40,118 @@ pub fn resolve_recipient<'a>(
     Ok((leader, text))
 }
 
+fn strip_code_fences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 按文本出现顺序提取围栏外引用的 `@成员名`（最长名称优先，大小写不敏感，按成员 ID 去重）。
+pub fn extract_inline_mentions<'a>(text: &str, agents: &'a [Agent]) -> Vec<&'a Agent> {
+    let clean = strip_code_fences(text);
+    let mut candidates: Vec<(&Agent, String)> = agents
+        .iter()
+        .map(|a| (a, a.name.trim().to_lowercase()))
+        .filter(|(_, name)| !name.is_empty())
+        .collect();
+    candidates.sort_by_key(|(_, name)| std::cmp::Reverse(name.chars().count()));
+
+    let mut found: Vec<&'a Agent> = Vec::new();
+    for (at_idx, ch) in clean.char_indices() {
+        if ch != '@' && ch != '＠' {
+            continue;
+        }
+        let rest = &clean[at_idx + ch.len_utf8()..];
+        let rest_lower = rest.to_lowercase();
+        for (agent, name_lower) in &candidates {
+            if rest_lower.starts_with(name_lower) {
+                let after = rest_lower[name_lower.len()..].chars().next();
+                let ascii_word_tail = name_lower.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+                    && after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                if !ascii_word_tail {
+                    if !found.iter().any(|existing| existing.id == agent.id) {
+                        found.push(*agent);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// 判断用户输入是否属于「单人直达点名」：以 `@` 开头且全文未同时点名第 2 位不同成员。
+/// 若在一条消息中编排了多个 `@角色`，交由组长负责制统一拆解调度。
+pub fn is_single_direct_mention(text: &str, agents: &[Agent]) -> bool {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('@') {
+        return false;
+    }
+    extract_inline_mentions(trimmed, agents).len() <= 1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerAssistRequest {
+    pub target_agent_ids: Vec<String>,
+    pub question: String,
+}
+
+/// 解析成员在讨论或执行回复末尾发起的同级协助请求：`协助请求：@成员甲 @成员乙｜具体问题`。
+pub fn parse_peer_assist(text: &str, sender_id: &str, agents: &[Agent]) -> Option<PeerAssistRequest> {
+    let clean = strip_code_fences(text);
+    for raw_line in clean.lines().rev() {
+        let line = raw_line.trim();
+        let body = line
+            .strip_prefix("协助请求：")
+            .or_else(|| line.strip_prefix("协助请求:"))
+            .map(str::trim);
+        let Some(body) = body else { continue };
+        let mentioned: Vec<String> = extract_inline_mentions(body, agents)
+            .into_iter()
+            .filter(|a| a.id != sender_id && !a.is_leader)
+            .take(2)
+            .map(|a| a.id.clone())
+            .collect();
+        if mentioned.is_empty() {
+            continue;
+        }
+        let question = if let Some((_, rhs)) = body.split_once('｜').or_else(|| body.split_once('|')) {
+            rhs.trim().to_string()
+        } else {
+            let mut rem = body.to_string();
+            for agent in agents {
+                let pat1 = format!("@{}", agent.name.trim());
+                let pat2 = format!("＠{}", agent.name.trim());
+                rem = rem.replace(&pat1, "").replace(&pat2, "");
+            }
+            rem.trim_matches(|c: char| c.is_whitespace() || matches!(c, '：' | ':' | '，' | ',' | '—' | '-'))
+                .to_string()
+        };
+        if !question.is_empty() {
+            return Some(PeerAssistRequest {
+                target_agent_ids: mentioned,
+                question,
+            });
+        }
+    }
+    None
+}
+
 pub struct PreparedTurn {
     pub agent: Agent,
     pub prompt: String,
     pub snapshot_message_id: i64,
+    pub mode: RunMode,
     #[cfg(test)]
     pub unread: Vec<Message>,
     pub recovery: bool,
@@ -64,8 +172,11 @@ impl ChatService {
         if !crate::cli_registry::is_supported(&agent.cli) {
             return Err(AppError::Invalid(format!("CLI {} 尚未接入", agent.cli)));
         }
+        let readonly = crate::execution_permissions::is_readonly_member(&agent.cli, agent.execution_permission.as_deref());
+        let mode_str = if readonly { "discuss" } else { "execute" };
+        let run_mode = if readonly { RunMode::Discuss } else { RunMode::Execute };
         let recovery = recovery || (agent.session_id.is_some()
-            && crate::store::runs::resumable_session(conn, agent, "execute")?.is_none());
+            && crate::store::runs::resumable_session(conn, agent, mode_str)?.is_none());
         let rules = crate::rules::list(std::path::Path::new(&project.folder_path))?;
         let mut unread = Vec::new();
         let mut page_before = Some(user_message_id);
@@ -88,6 +199,7 @@ impl ChatService {
             agent: prepared_agent,
             prompt,
             snapshot_message_id: user_message_id,
+            mode: run_mode,
             #[cfg(test)]
             unread,
             recovery,
@@ -95,7 +207,7 @@ impl ChatService {
     }
     pub fn request(prepared: &PreparedTurn, cwd: std::path::PathBuf) -> TurnRequest {
         TurnRequest { prompt: prepared.prompt.clone(), session_id: if prepared.recovery { None } else { prepared.agent.session_id.clone() }, cwd,
-            mode: RunMode::Execute, model: prepared.agent.model.clone() }
+            mode: prepared.mode, model: prepared.agent.model.clone() }
     }
     pub fn on_event(conn: &Connection, prepared: &PreparedTurn, run_id: &str, event: &AgentEvent) -> AppResult<()> {
         match event {
